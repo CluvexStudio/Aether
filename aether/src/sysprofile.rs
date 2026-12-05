@@ -17,6 +17,10 @@ pub struct Tuning {
     pub netstack_tcp_rx_buf: usize,
     pub netstack_tcp_tx_buf: usize,
     pub netstack_udp_buf: usize,
+    pub tunnel_tcp_rx_buf: usize,
+    pub tunnel_tcp_tx_buf: usize,
+    pub tunnel_udp_buf: usize,
+    pub tunnel_udp_meta: usize,
     pub channel_capacity: usize,
     pub h2_stream_window: u32,
     pub h2_connection_window: u32,
@@ -125,26 +129,40 @@ fn total_mem_mb() -> Option<u64> {
     None
 }
 
-fn detect_tier(cpus: usize, mem_mb: Option<u64>) -> Tier {
-    if let Ok(v) = crate::settings::var("AETHER_PERF_PROFILE") {
-        match v.trim().to_lowercase().as_str() {
-            "low" => return Tier::Low,
-            "medium" | "mid" => return Tier::Medium,
-            "high" => return Tier::High,
-            _ => {}
-        }
+fn profile_override() -> Option<Tier> {
+    let v = crate::settings::var("AETHER_PERF_PROFILE").ok()?;
+    match v.trim().to_lowercase().as_str() {
+        "low" => Some(Tier::Low),
+        "medium" | "mid" => Some(Tier::Medium),
+        "high" => Some(Tier::High),
+        _ => None,
     }
+}
 
-    let mem_low = mem_mb.map(|m| m <= 384).unwrap_or(false);
-    let mem_medium = mem_mb.map(|m| m <= 1536).unwrap_or(false);
-
-    if cpus <= 2 || mem_low {
+fn cpu_tier(cpus: usize) -> Tier {
+    if cpus <= 2 {
         Tier::Low
-    } else if cpus <= 4 || mem_medium {
+    } else if cpus <= 4 {
         Tier::Medium
     } else {
         Tier::High
     }
+}
+
+fn memory_tier(cpus: usize, mem_mb: Option<u64>) -> Tier {
+    match mem_mb {
+        Some(m) if m <= 384 => Tier::Low,
+        Some(m) if m <= 1536 => Tier::Medium,
+        Some(_) => Tier::High,
+        None => cpu_tier(cpus),
+    }
+}
+
+fn detect_tiers(cpus: usize, mem_mb: Option<u64>) -> (Tier, Tier) {
+    if let Some(forced) = profile_override() {
+        return (forced, forced);
+    }
+    (memory_tier(cpus, mem_mb), cpu_tier(cpus))
 }
 
 /// Reads a buffer size in bytes from the environment, ignoring anything
@@ -160,35 +178,35 @@ fn buffer_override(key: &str, fallback: usize) -> usize {
 fn build_tuning() -> Tuning {
     let cpus = detected_cpus();
     let mem_mb = total_mem_mb();
-    let tier = detect_tier(cpus, mem_mb);
+    let (tier, concurrency_tier) = detect_tiers(cpus, mem_mb);
 
-    let (scan_concurrency_cap, udp_socket_buf, netstack_udp_buf, channel_capacity) = match tier {
-        Tier::Low => (4usize, 256 * 1024, 32 * 1024, 128usize),
-        Tier::Medium => (10usize, 2 * 1024 * 1024, 64 * 1024, 512usize),
-        Tier::High => (usize::MAX, 7 * 1024 * 1024, 128 * 1024, 1024usize),
+    let scan_concurrency_cap = match concurrency_tier {
+        Tier::Low => 4usize,
+        Tier::Medium => 10usize,
+        Tier::High => usize::MAX,
     };
 
-    // smoltcp advertises whatever room is left in a socket's receive buffer as
-    // that connection's TCP window, so this buffer is the second ceiling on a
-    // download, again at window / round-trip-time. 256 KiB over a 110 ms round
-    // trip is about 2.3 MB/s, which is what a tunnel settles at once the
-    // carrier underneath it stops being the narrow part. Both halves are paid
-    // for up front on every connection, so the receive side, which is where the
-    // traffic is, gets the room and the send side stays modest.
+    let (udp_socket_buf, netstack_udp_buf, channel_capacity) = match tier {
+        Tier::Low => (256 * 1024, 64 * 1024, 128usize),
+        Tier::Medium => (2 * 1024 * 1024, 256 * 1024, 512usize),
+        Tier::High => (7 * 1024 * 1024, 512 * 1024, 1024usize),
+    };
+
     let (netstack_tcp_rx_buf, netstack_tcp_tx_buf) = match tier {
         Tier::Low => (256 * 1024, 128 * 1024),
-        Tier::Medium => (1024 * 1024, 256 * 1024),
-        Tier::High => (2 * 1024 * 1024, 512 * 1024),
+        Tier::Medium => (1024 * 1024, 512 * 1024),
+        Tier::High => (2 * 1024 * 1024, 1024 * 1024),
+    };
+
+    let (tunnel_tcp_rx_buf, tunnel_tcp_tx_buf, tunnel_udp_buf, tunnel_udp_meta) = match tier {
+        Tier::Low => (512 * 1024, 256 * 1024, 256 * 1024, 128usize),
+        Tier::Medium => (2 * 1024 * 1024, 1024 * 1024, 1024 * 1024, 512usize),
+        Tier::High => (4 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024, 1024usize),
     };
 
     let netstack_tcp_rx_buf = buffer_override("AETHER_NETSTACK_TCP_RX", netstack_tcp_rx_buf);
     let netstack_tcp_tx_buf = buffer_override("AETHER_NETSTACK_TCP_TX", netstack_tcp_tx_buf);
 
-    // How much unacknowledged data the HTTP/2 edge may have on its way to us.
-    // It is a promise rather than a reservation, but it does bound how much
-    // arrives before we have drained it, so it follows the tier like the rest.
-    // The ceiling it sets on a download is window / round-trip-time, which is
-    // why the 64 KiB the h2 crate defaults to caps a 130 ms link at ~500 KB/s.
     let (h2_stream_window, h2_connection_window) = match tier {
         Tier::Low => (2 * 1024 * 1024, 4 * 1024 * 1024),
         Tier::Medium => (8 * 1024 * 1024, 16 * 1024 * 1024),
@@ -204,6 +222,10 @@ fn build_tuning() -> Tuning {
         netstack_tcp_rx_buf,
         netstack_tcp_tx_buf,
         netstack_udp_buf,
+        tunnel_tcp_rx_buf,
+        tunnel_tcp_tx_buf,
+        tunnel_udp_buf,
+        tunnel_udp_meta,
         channel_capacity,
         h2_stream_window,
         h2_connection_window,
@@ -352,4 +374,34 @@ pub fn h2_stream_window_bytes() -> u32 {
 
 pub fn h2_connection_window_bytes() -> u32 {
     tuning().h2_connection_window
+}
+
+pub fn tunnel_tcp_rx_buf_bytes() -> usize {
+    tuning().tunnel_tcp_rx_buf
+}
+
+pub fn tunnel_tcp_tx_buf_bytes() -> usize {
+    tuning().tunnel_tcp_tx_buf
+}
+
+pub fn tunnel_udp_buf_bytes() -> usize {
+    tuning().tunnel_udp_buf
+}
+
+pub fn tunnel_udp_meta_count() -> usize {
+    tuning().tunnel_udp_meta
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_and_cpu_tiers_are_decoupled() {
+        assert_eq!(detect_tiers(2, Some(4096)), (Tier::High, Tier::Low));
+        assert_eq!(detect_tiers(2, Some(1024)), (Tier::Medium, Tier::Low));
+        assert_eq!(detect_tiers(8, Some(256)), (Tier::Low, Tier::High));
+        assert_eq!(detect_tiers(2, None), (Tier::Low, Tier::Low));
+        assert_eq!(detect_tiers(8, None), (Tier::High, Tier::High));
+    }
 }
