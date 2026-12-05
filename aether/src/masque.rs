@@ -1,5 +1,6 @@
 use std::net::Ipv4Addr;
 
+use bytes::{Buf, BytesMut};
 use octets::{Octets, OctetsMut};
 use quiche::h3;
 use rand::RngExt;
@@ -142,32 +143,58 @@ pub fn encode_datagram_capsule(ip_packet: &[u8]) -> Vec<u8> {
     encode_capsule(CAPSULE_DATAGRAM, ip_packet)
 }
 
+pub fn append_capsule_bytes(out: &mut BytesMut, kind: u64, value: &[u8]) {
+    let start = out.len();
+    out.resize(start + capsule_len(kind, value), 0);
+
+    let mut b = OctetsMut::with_slice(&mut out[start..]);
+    let _ = b.put_varint(kind);
+    let _ = b.put_varint(value.len() as u64);
+    let _ = b.put_bytes(value);
+}
+
+pub fn append_datagram_capsule_bytes(out: &mut BytesMut, ip_packet: &[u8]) {
+    append_capsule_bytes(out, CAPSULE_DATAGRAM, ip_packet);
+}
+
 pub fn append_datagram_capsule(out: &mut Vec<u8>, ip_packet: &[u8]) {
     append_capsule(out, CAPSULE_DATAGRAM, ip_packet)
 }
 
-pub fn strip_datagram_context(payload: &[u8]) -> Option<Vec<u8>> {
+pub fn strip_datagram_context_owned(mut payload: Vec<u8>) -> Option<Vec<u8>> {
     if payload.is_empty() {
         return None;
     }
 
-    let mut b = Octets::with_slice(payload);
-    if let Ok(ctx) = b.get_varint() {
-        if ctx == consts::CONNECT_IP_CONTEXT_ID {
-            let rest = b.cap();
-            let consumed = payload.len() - rest;
-            let inner = &payload[consumed..];
-            if looks_like_ip_packet(inner) {
-                return Some(inner.to_vec());
+    let consumed = {
+        let mut b = Octets::with_slice(&payload);
+        match b.get_varint() {
+            Ok(ctx) if ctx == consts::CONNECT_IP_CONTEXT_ID => {
+                let consumed = payload.len() - b.cap();
+                if looks_like_ip_packet(&payload[consumed..]) {
+                    Some(consumed)
+                } else {
+                    None
+                }
             }
+            _ => None,
         }
+    };
+
+    if let Some(consumed) = consumed {
+        payload.drain(0..consumed);
+        return Some(payload);
     }
 
-    if looks_like_ip_packet(payload) {
-        return Some(payload.to_vec());
+    if looks_like_ip_packet(&payload) {
+        return Some(payload);
     }
 
     None
+}
+
+pub fn strip_datagram_context(payload: &[u8]) -> Option<Vec<u8>> {
+    strip_datagram_context_owned(payload.to_vec())
 }
 
 fn looks_like_ip_packet(data: &[u8]) -> bool {
@@ -178,23 +205,28 @@ fn looks_like_ip_packet(data: &[u8]) -> bool {
 }
 
 pub struct CapsuleParser {
-    buf: Vec<u8>,
+    buf: BytesMut,
 }
 
 const MAX_CAPSULE_BUF: usize = 256 * 1024;
+const MAX_CAPSULE_LEN: usize = 64 * 1024;
 
 impl CapsuleParser {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: BytesMut::new(),
+        }
     }
 
-    pub fn push(&mut self, data: &[u8]) {
+    pub fn push(&mut self, data: &[u8]) -> Result<()> {
         if self.buf.len().saturating_add(data.len()) > MAX_CAPSULE_BUF {
-            log::warn!("capsule parser buffer exceeded {MAX_CAPSULE_BUF} bytes; resetting");
             self.buf.clear();
-            return;
+            return Err(AetherError::Capsule(format!(
+                "capsule parser buffer exceeded {MAX_CAPSULE_BUF} bytes"
+            )));
         }
         self.buf.extend_from_slice(data);
+        Ok(())
     }
 
     pub fn next_capsule(&mut self) -> Result<Option<Capsule>> {
@@ -204,17 +236,25 @@ impl CapsuleParser {
             Ok(v) => v,
             Err(_) => return Ok(None),
         };
-        let len = match b.get_varint() {
-            Ok(v) => v as usize,
+        let raw_len = match b.get_varint() {
+            Ok(v) => v,
             Err(_) => return Ok(None),
         };
+        let len = usize::try_from(raw_len).map_err(|_| {
+            AetherError::Capsule(format!("capsule length {raw_len} exceeds addressable size"))
+        })?;
+        if len > MAX_CAPSULE_LEN {
+            return Err(AetherError::Capsule(format!(
+                "capsule length {len} exceeds maximum {MAX_CAPSULE_LEN}"
+            )));
+        }
         if b.cap() < len {
             return Ok(None);
         }
 
         let value = b.get_bytes(len).map_err(oct)?.to_vec();
         let consumed = b.off();
-        self.buf.drain(0..consumed);
+        self.buf.advance(consumed);
 
         let capsule = match kind {
             CAPSULE_ADDRESS_ASSIGN => Capsule::AddressAssign(parse_address_assign(&value)?),
@@ -401,7 +441,7 @@ mod tests {
         );
 
         let mut parser = CapsuleParser::new();
-        parser.push(&batch);
+        parser.push(&batch).expect("push within limit");
 
         let mut seen = Vec::new();
         while let Ok(Some(capsule)) = parser.next_capsule() {
@@ -447,5 +487,44 @@ mod tests {
             .expect("h3 decoding")
             .expect("payload");
         assert_eq!(decoded, packet);
+    }
+
+    #[test]
+    fn capsule_parser_rejects_oversized_length_and_buffer_overflow() {
+        let mut parser = CapsuleParser::new();
+        let mut bad = vec![0u8; 16];
+        let mut b = OctetsMut::with_slice(&mut bad);
+        b.put_varint(CAPSULE_DATAGRAM).unwrap();
+        b.put_varint((MAX_CAPSULE_LEN + 1) as u64).unwrap();
+        let used = b.off();
+        parser.push(&bad[..used]).unwrap();
+        assert!(parser.next_capsule().is_err());
+
+        let mut parser = CapsuleParser::new();
+        let chunk = vec![0u8; MAX_CAPSULE_BUF / 2 + 1];
+        parser.push(&chunk).unwrap();
+        assert!(parser.push(&chunk).is_err());
+    }
+
+    #[test]
+    fn capsule_parser_round_trips_byte_by_byte_and_bytes_mut_batch() {
+        let first = ip_packet();
+        let mut second = ip_packet();
+        second[19] = 42;
+        let mut batch = BytesMut::new();
+        append_datagram_capsule_bytes(&mut batch, &first);
+        append_datagram_capsule_bytes(&mut batch, &second);
+
+        let mut parser = CapsuleParser::new();
+        let mut seen = Vec::new();
+        for byte in batch.as_ref() {
+            parser.push(&[*byte]).unwrap();
+            while let Some(capsule) = parser.next_capsule().unwrap() {
+                if let Capsule::Datagram(payload) = capsule {
+                    seen.push(strip_datagram_context_owned(payload).unwrap());
+                }
+            }
+        }
+        assert_eq!(seen, vec![first, second]);
     }
 }

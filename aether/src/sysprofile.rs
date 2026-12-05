@@ -20,6 +20,7 @@ pub struct Tuning {
     pub channel_capacity: usize,
     pub h2_stream_window: u32,
     pub h2_connection_window: u32,
+    pub h2_max_send_buffer: usize,
 }
 
 static TUNING: OnceLock<Tuning> = OnceLock::new();
@@ -189,10 +190,10 @@ fn build_tuning() -> Tuning {
     // arrives before we have drained it, so it follows the tier like the rest.
     // The ceiling it sets on a download is window / round-trip-time, which is
     // why the 64 KiB the h2 crate defaults to caps a 130 ms link at ~500 KB/s.
-    let (h2_stream_window, h2_connection_window) = match tier {
-        Tier::Low => (2 * 1024 * 1024, 4 * 1024 * 1024),
-        Tier::Medium => (8 * 1024 * 1024, 16 * 1024 * 1024),
-        Tier::High => (16 * 1024 * 1024, 32 * 1024 * 1024),
+    let (h2_stream_window, h2_connection_window, h2_max_send_buffer) = match tier {
+        Tier::Low => (2 * 1024 * 1024, 4 * 1024 * 1024, 1024 * 1024),
+        Tier::Medium => (8 * 1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024),
+        Tier::High => (16 * 1024 * 1024, 32 * 1024 * 1024, 8 * 1024 * 1024),
     };
 
     Tuning {
@@ -207,6 +208,7 @@ fn build_tuning() -> Tuning {
         channel_capacity,
         h2_stream_window,
         h2_connection_window,
+        h2_max_send_buffer,
     }
 }
 
@@ -352,4 +354,8 @@ pub fn h2_stream_window_bytes() -> u32 {
 
 pub fn h2_connection_window_bytes() -> u32 {
     tuning().h2_connection_window
+}
+
+pub fn h2_max_send_buffer_bytes() -> usize {
+    tuning().h2_max_send_buffer
 }
