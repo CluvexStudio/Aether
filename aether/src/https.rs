@@ -621,6 +621,7 @@ mod tests {
         let headers = headers();
         let fragment = FragmentConfig {
             enabled: true,
+            mode: crate::fragment::FragmentMode::Tcp,
             size_min: 64,
             size_max: 64,
             delay_min_ms: 50,
