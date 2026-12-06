@@ -390,9 +390,15 @@ async fn query_https(
         headers: &headers,
         body: Some(&query),
     };
-    let response = crate::https::send(&request, fingerprint, None, ECH_LOOKUP_TIMEOUT)
-        .await
-        .map_err(|e| AetherError::Ech(e.to_string()))?;
+    let response = crate::https::send_fragmented(
+        &request,
+        fingerprint,
+        None,
+        ECH_LOOKUP_TIMEOUT,
+        crate::fragment::FragmentConfig::from_env(),
+    )
+    .await
+    .map_err(|e| AetherError::Ech(e.to_string()))?;
     if !(200..300).contains(&response.status) {
         return Err(AetherError::Ech(format!("answered {}", response.status)));
     }
