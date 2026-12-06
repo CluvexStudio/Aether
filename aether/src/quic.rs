@@ -119,6 +119,19 @@ pub struct Internals {
 }
 
 impl Internals {
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        outbound_rx: mpsc::Receiver<Vec<u8>>,
+        inbound_tx: mpsc::Sender<Vec<u8>>,
+        ctrl_rx: mpsc::Receiver<Control>,
+    ) -> Self {
+        Self {
+            outbound_rx,
+            inbound_tx,
+            ctrl_rx,
+        }
+    }
+
     pub fn into_parts(
         self,
     ) -> (
@@ -639,7 +652,7 @@ fn poll_h3(
                     if n == 0 {
                         break;
                     }
-                    capsules.push(&body[..n]);
+                    capsules.push(&body[..n])?;
                 }
                 drain_capsules(capsules, addr_tx);
             }
