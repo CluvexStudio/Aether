@@ -129,7 +129,7 @@ MASQUE-in-MASQUE endpoints:
                            left in the environment
 
 Scan mode:
-  --scan <mode>            turbo | balanced | thorough | verified | ironclad
+  --scan <mode>            turbo | balanced | thorough | verified | stealth | ironclad
   --turbo                  stop at the first candidate that answers
   --balanced               default: collect a few, keep the fastest
   --thorough               sweep whole ranges, for when everything looks blocked
@@ -137,6 +137,8 @@ Scan mode:
                            never a guessed neighbour. On --gool and --mim it also
                            keeps the two hops in separate ranges, which is what
                            moves the exit address; the plain modes are untouched
+  --stealth                low-concurrency verified-gateway scan prioritizing
+                           non-443 ports (4443, 8095, 8443) with paced probes
   --ironclad               open a real tunnel and make a real HTTP request per
                            candidate, so a gateway is only trusted once it has
                            genuinely carried traffic
@@ -150,9 +152,12 @@ Obfuscation:
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
   --h3, --quic             use HTTP/3 (QUIC), without asking
-  --no-quic-v2             do not send the QUIC v2 version-negotiation opener
-                           (it is on by default; it opens a path for HTTP/3 on
-                           networks that block QUIC v1 but let QUIC v2 through)
+  --no-quic-v2             do not send the QUIC pre-handshake primer
+  --quic-primer <mode>     off | stun | 0rtt | v2 | poly (default poly)
+  --quic-cc <algo>         bbr2 | cubic | reno (default bbr2)
+  --masque-ports <list>    comma-separated UDP/TCP ports for MASQUE scanning
+  --masque-mtu <n>         inner tunnel MTU (576..=1400 on HTTP/3, 576..=1500 on HTTP/2)
+  --quic-migrate-secs <n>  periodic passive UDP port hopping interval in seconds (0=off, min 5)
   --h2-peer <ip:port>      override the peer used for the HTTP/2 transport
   --no-data-check          skip the end-to-end data-plane validation
   --validate-secs <n>      seconds to wait for data-plane validation (default 10)
@@ -478,6 +483,11 @@ Environment variables:
   AETHER_NOIZE                     --noize
   AETHER_MASQUE_HTTP2              --h2 (1), or --h3 (0)
   AETHER_QUIC_V2                   0 for --no-quic-v2 (the opener is on by default)
+  AETHER_QUIC_PRIMER               --quic-primer (off, stun, 0rtt, v2 or poly)
+  AETHER_QUIC_CC                   --quic-cc (bbr2, cubic or reno)
+  AETHER_MASQUE_PORTS              --masque-ports (comma-separated port list)
+  AETHER_MASQUE_MTU                --masque-mtu (576..=1400 H3, 576..=1500 H2)
+  AETHER_QUIC_MIGRATE_SECS         --quic-migrate-secs (0=off, min 5)
   AETHER_MASQUE_H2_PEER            --h2-peer
   AETHER_MASQUE_NO_DATA_CHECK      --no-data-check, MASQUE side
   AETHER_WG_NO_DATA_CHECK          --no-data-check, WireGuard side
@@ -686,7 +696,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--turbo" => set("AETHER_SCAN", "turbo"),
             "--balanced" => set("AETHER_SCAN", "balanced"),
             "--thorough" => set("AETHER_SCAN", "thorough"),
-            "--verified" | "--stealth" => set("AETHER_SCAN", "verified"),
+            "--verified" => set("AETHER_SCAN", "verified"),
+            "--stealth" => set("AETHER_SCAN", "stealth"),
             "--ironclad" => set("AETHER_SCAN", "ironclad"),
 
             "--noize" => set("AETHER_NOIZE", next_value!()),
@@ -694,6 +705,11 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--h2" | "--http2" => set("AETHER_MASQUE_HTTP2", "1"),
             "--h3" | "--quic" => set("AETHER_MASQUE_HTTP2", "0"),
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
+            "--quic-primer" => set("AETHER_QUIC_PRIMER", next_value!()),
+            "--quic-cc" => set("AETHER_QUIC_CC", next_value!()),
+            "--masque-ports" => set("AETHER_MASQUE_PORTS", next_value!()),
+            "--masque-mtu" => set("AETHER_MASQUE_MTU", next_value!()),
+            "--quic-migrate-secs" => set("AETHER_QUIC_MIGRATE_SECS", next_value!()),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
             "--masque-sni" => set("AETHER_MASQUE_SNI", next_value!()),
             "--ech" => set("AETHER_ECH", next_value!()),

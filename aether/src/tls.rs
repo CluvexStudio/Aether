@@ -1042,6 +1042,27 @@ fn announce_once(message: String) {
     }
 }
 
+pub fn configured_cc() -> quiche::CongestionControlAlgorithm {
+    match crate::settings::var("AETHER_QUIC_CC")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "cubic" => quiche::CongestionControlAlgorithm::CUBIC,
+        "reno" => quiche::CongestionControlAlgorithm::Reno,
+        _ => quiche::CongestionControlAlgorithm::Bbr2Gcongestion,
+    }
+}
+
+pub(crate) fn quic_limits_for_tier(tier: crate::sysprofile::Tier) -> (u64, u64, u64, usize) {
+    match tier {
+        crate::sysprofile::Tier::Low => (4_000_000, 2_000_000, 1_000_000, 2_048),
+        crate::sysprofile::Tier::Medium => (16_000_000, 4_000_000, 2_000_000, 8_192),
+        crate::sysprofile::Tier::High => (32_000_000, 8_000_000, 4_000_000, 65_536),
+    }
+}
+
 pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     let mut builder =
         SslContextBuilder::new(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
@@ -1050,7 +1071,6 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     alpn.push(consts::ALPN_H3.len() as u8);
     alpn.extend_from_slice(consts::ALPN_H3);
     Fingerprint::configured().apply(&mut builder, &alpn)?;
-    // QUIC carries TLS 1.3 alone, so the TLS 1.2 suites of --tls-ciphers never show here.
     builder
         .set_min_proto_version(Some(SslVersion::TLS1_3))
         .map_err(|e| AetherError::Tls(e.to_string()))?;
@@ -1068,7 +1088,6 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
         .set_private_key(&key)
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
-    // Install TLS verification (pin-based or standard CA chain)
     install_verification(&mut builder, params.pin_endpoint, params.expected_pins)?;
 
     let mut config = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, builder)
@@ -1078,17 +1097,23 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
         .set_application_protos(&[consts::ALPN_H3])
         .map_err(AetherError::Quic)?;
 
+    let (max_data, max_bidi, max_uni, dgram_queue) =
+        quic_limits_for_tier(crate::sysprofile::tuning().tier);
     config.set_max_idle_timeout(120_000);
-    config.set_max_recv_udp_payload_size(1350);
-    config.set_max_send_udp_payload_size(1350);
-    config.set_initial_max_data(10_000_000);
-    config.set_initial_max_stream_data_bidi_local(2_000_000);
-    config.set_initial_max_stream_data_bidi_remote(2_000_000);
-    config.set_initial_max_stream_data_uni(2_000_000);
+    config.set_max_recv_udp_payload_size(crate::quic::MAX_DATAGRAM_SIZE);
+    config.set_max_send_udp_payload_size(crate::quic::MAX_DATAGRAM_SIZE);
+    config.set_initial_max_data(max_data);
+    config.set_initial_max_stream_data_bidi_local(max_bidi);
+    config.set_initial_max_stream_data_bidi_remote(max_bidi);
+    config.set_initial_max_stream_data_uni(max_uni);
     config.set_initial_max_streams_bidi(100);
     config.set_initial_max_streams_uni(100);
-    config.set_disable_active_migration(true);
-    config.enable_dgram(true, 65536, 65536);
+    config.set_cc_algorithm(configured_cc());
+    config.enable_pacing(true);
+    config.grease(true);
+    config.discover_pmtu(true);
+    config.set_disable_active_migration(false);
+    config.enable_dgram(true, dgram_queue, dgram_queue);
 
     Ok(config)
 }
@@ -3291,5 +3316,48 @@ pub(crate) mod client_hello {
             parse(&record)
         });
         (address, caught)
+    }
+}
+
+#[cfg(test)]
+mod cc_config_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quic_cc_defaults_to_bbr2_and_honors_explicit_overrides() {
+        let _options = hold_options().await;
+        crate::settings::remove("AETHER_QUIC_CC");
+        assert_eq!(
+            configured_cc(),
+            quiche::CongestionControlAlgorithm::Bbr2Gcongestion
+        );
+        crate::settings::set("AETHER_QUIC_CC", "cubic");
+        assert_eq!(configured_cc(), quiche::CongestionControlAlgorithm::CUBIC);
+        crate::settings::set("AETHER_QUIC_CC", "reno");
+        assert_eq!(configured_cc(), quiche::CongestionControlAlgorithm::Reno);
+        crate::settings::set("AETHER_QUIC_CC", "bbr2");
+        assert_eq!(
+            configured_cc(),
+            quiche::CongestionControlAlgorithm::Bbr2Gcongestion
+        );
+        crate::settings::set("AETHER_QUIC_CC", "invalid-cc");
+        assert_eq!(
+            configured_cc(),
+            quiche::CongestionControlAlgorithm::Bbr2Gcongestion
+        );
+        crate::settings::remove("AETHER_QUIC_CC");
+    }
+
+    #[test]
+    fn quic_limits_scale_across_low_medium_high_ram_tiers() {
+        let low = quic_limits_for_tier(crate::sysprofile::Tier::Low);
+        let med = quic_limits_for_tier(crate::sysprofile::Tier::Medium);
+        let high = quic_limits_for_tier(crate::sysprofile::Tier::High);
+        assert!(low.0 < med.0 && med.0 < high.0);
+        assert!(low.1 < med.1 && med.1 < high.1);
+        assert!(low.2 < med.2 && med.2 < high.2);
+        assert!(low.3 < med.3 && med.3 < high.3);
+        assert!(low.3 <= 2_048);
+        assert_eq!(high, (32_000_000, 8_000_000, 4_000_000, 65_536));
     }
 }
