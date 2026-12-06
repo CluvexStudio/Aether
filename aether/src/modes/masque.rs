@@ -73,7 +73,7 @@ pub(crate) async fn hunt_masque_peer(
         key_pem: std::sync::Arc::from(identity.key_pem.clone()),
         ech_config_list: tls::session_ech().map(std::sync::Arc::from),
         noize: noize_config(),
-        ports: prober::MASQUE_PORTS.to_vec(),
+        ports: prober::configured_masque_ports(),
         ip,
         local_ipv4: parse_local_v4(&identity.ipv4),
     };

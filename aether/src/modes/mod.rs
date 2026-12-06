@@ -62,7 +62,7 @@ const INNER_MTU: usize = 1200;
 
 const H2_TUNNEL_MTU: usize = 1500;
 
-const H3_MAX_TUNNEL_MTU: usize = crate::quic::MAX_DATAGRAM_SIZE - 50;
+const H3_MAX_TUNNEL_MTU: usize = crate::quic::MAX_DATAGRAM_SIZE - 52;
 
 fn masque_tunnel_mtu() -> usize {
     let asked = crate::settings::var("AETHER_MASQUE_MTU")
@@ -207,7 +207,10 @@ fn verified_scan_selected(settings: &Option<(String, prober::IpScan)>) -> bool {
         Some((mode, _)) => mode.clone(),
         None => crate::settings::var("AETHER_SCAN").unwrap_or_default(),
     };
-    prober::ScanMode::parse(&named) == prober::ScanMode::Verified
+    matches!(
+        prober::ScanMode::parse(&named),
+        prober::ScanMode::Verified | prober::ScanMode::Stealth
+    )
 }
 
 fn spread_hops(found: &mut [SocketAddr]) {
@@ -266,7 +269,8 @@ mod tests {
 
     #[test]
     fn an_http3_tunnel_never_asks_for_more_than_one_datagram_carries() {
-        assert_eq!(tunnel_mtu(Some(1400), false), H3_MAX_TUNNEL_MTU);
+        assert_eq!(tunnel_mtu(Some(1450), false), H3_MAX_TUNNEL_MTU);
+        assert_eq!(tunnel_mtu(Some(1400), false), 1400);
         assert_eq!(tunnel_mtu(Some(1400), true), 1400);
         assert_eq!(tunnel_mtu(Some(1200), false), 1200);
         assert_eq!(tunnel_mtu(None, false), TUNNEL_MTU);
