@@ -141,6 +141,13 @@ Scan mode:
                            candidate, so a gateway is only trusted once it has
                            genuinely carried traffic
 
+Multi-H2 & OOB-QUIC:
+  --h2-pool <n>            flow-sharded parallel MASQUE HTTP/2 tunnels (1..=8,
+                           default 1; scales throughput when UDP is blocked)
+  --oob-h2                 bootstrap the QUIC/H3 handshake inside a temporary
+                           HTTP/2 tunnel, then migrate directly to UDP
+  --oob-h2-peer <ip:port>  override the temporary HTTP/2 bootstrap peer
+
 Obfuscation:
   --noize <profile>        off | light | firewall | balanced | gfw | aggressive
                            firewall is the default for MASQUE, balanced for
@@ -514,6 +521,9 @@ Environment variables:
                                    --disable-extension-permutation
   AETHER_WG_KEEPALIVE              --keepalive
   AETHER_WG_NO_PROFILE_RETRY       --no-profile-retry
+  AETHER_H2_POOL                   --h2-pool (1..=8, default 1)
+  AETHER_QUIC_OOB_H2               1 for --oob-h2 (OOB QUIC bootstrap over H2)
+  AETHER_OOB_H2_PEER               --oob-h2-peer
   AETHER_TEAM                      --team
   AETHER_ACCESS_CLIENT_ID          --access-id
   AETHER_ACCESS_CLIENT_SECRET      --access-secret
@@ -721,6 +731,23 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--keepalive" => set("AETHER_WG_KEEPALIVE", next_value!()),
             "--no-profile-retry" => set("AETHER_WG_NO_PROFILE_RETRY", "1"),
+
+            "--h2-pool" => {
+                let value = next_value!().clone();
+                set("AETHER_H2_POOL", &value);
+                if value.trim().parse::<usize>().ok().is_some_and(|n| n > 1)
+                    && crate::settings::var("AETHER_MASQUE_HTTP2").is_err()
+                {
+                    set("AETHER_MASQUE_HTTP2", "1");
+                }
+            }
+            "--oob-h2" => {
+                set("AETHER_QUIC_OOB_H2", "1");
+                if crate::settings::var("AETHER_MASQUE_HTTP2").is_err() {
+                    set("AETHER_MASQUE_HTTP2", "0");
+                }
+            }
+            "--oob-h2-peer" => set("AETHER_OOB_H2_PEER", next_value!()),
 
             "--config" => set("AETHER_CONFIG", next_value!()),
             "--wg-config" => set("AETHER_WG_CONFIG", next_value!()),

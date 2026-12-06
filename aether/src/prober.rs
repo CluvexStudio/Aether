@@ -763,7 +763,11 @@ async fn verify_one(
         };
     }
 
-    if crate::masque_h2::enabled() {
+    if !crate::masque_h2::enabled() && crate::oob_quic::enabled() && ip.is_ipv6() {
+        return None;
+    }
+
+    if crate::masque_h2::enabled() || crate::oob_quic::enabled() {
         let cfg = crate::masque_h2::H2TunnelConfig {
             peer: SocketAddr::new(ip, port),
             sni: probe.sni.clone(),

@@ -171,12 +171,21 @@ pub async fn masque_http_ping(p: &MasquePingParams, timeout: Duration) -> Result
                 max_datagram: quic::MAX_DATAGRAM_SIZE,
                 version_bait: true,
             };
-            AbortGuard(tokio::spawn(quic::run(
-                cfg,
-                internals,
-                None,
-                Some(ready_tx),
-            )))
+            if crate::oob_quic::enabled() {
+                AbortGuard(tokio::spawn(crate::oob_quic::run(
+                    cfg,
+                    internals,
+                    None,
+                    Some(ready_tx),
+                )))
+            } else {
+                AbortGuard(tokio::spawn(quic::run(
+                    cfg,
+                    internals,
+                    None,
+                    Some(ready_tx),
+                )))
+            }
         };
 
         if ready_rx.await.is_err() {
