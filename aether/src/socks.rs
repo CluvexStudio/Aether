@@ -319,6 +319,7 @@ where
                         return Err(error.into());
                     }
                 };
+                let _ = sock.set_nodelay(true);
                 enable_keepalive(&sock);
                 let client = serve_one(sock, peer);
                 clients.spawn(async move {
@@ -384,7 +385,10 @@ pub(crate) async fn forward<L: Borrow<TcpListener>>(
         client_limit(),
         move |sock, peer| async move {
             match TcpStream::connect(to).await {
-                Ok(remote) => relay_uncounted(sock, remote, half_close_linger()).await,
+                Ok(remote) => {
+                    let _ = remote.set_nodelay(true);
+                    relay_uncounted(sock, remote, half_close_linger()).await;
+                }
                 Err(e) => log::debug!("{kind} client {peer}: {to} did not take it: {e}"),
             }
         },
@@ -1215,7 +1219,7 @@ where
     relay_halves(upload, download, &activity, linger).await;
 }
 
-const RELAY_CHUNK: usize = 16384;
+const RELAY_CHUNK: usize = 65536;
 
 pub(crate) fn half_close_linger() -> Duration {
     let secs = crate::settings::var("AETHER_HALF_CLOSE_SECS")
@@ -1303,11 +1307,28 @@ pub(crate) async fn relay_tunneled(
     };
 
     let download = async {
+        let mut coalesced = Vec::with_capacity(RELAY_CHUNK);
         while let Some(chunk) = from_stack.recv().await {
-            if wr.write_all(&chunk).await.is_err() {
+            if chunk.len() >= RELAY_CHUNK {
+                if wr.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                crate::stats::add_down(chunk.len());
+                activity.touch();
+                continue;
+            }
+            coalesced.clear();
+            coalesced.extend_from_slice(&chunk);
+            while coalesced.len() < RELAY_CHUNK {
+                match from_stack.try_recv() {
+                    Ok(next) => coalesced.extend_from_slice(&next),
+                    Err(_) => break,
+                }
+            }
+            if wr.write_all(&coalesced).await.is_err() {
                 return;
             }
-            crate::stats::add_down(chunk.len());
+            crate::stats::add_down(coalesced.len());
             activity.touch();
         }
         let _ = wr.shutdown().await;

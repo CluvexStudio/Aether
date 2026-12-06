@@ -97,6 +97,59 @@ pub fn apply(socket: SockRef<'_>) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_NOTSENT_LOWAT_BYTES: i32 = 64 * 1024;
+#[cfg(target_os = "windows")]
+const WINDOWS_TCP_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+fn tune_tcp_socket(socket: &TcpSocket) {
+    let sock_ref = SockRef::from(socket);
+    let _ = sock_ref.set_tcp_nodelay(true);
+
+    let idle = crate::netstack::tcp_keepalive();
+    let probes = socket2::TcpKeepalive::new().with_time(idle);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "windows"
+    ))]
+    let probes =
+        probes.with_interval((idle / 4).clamp(Duration::from_secs(5), Duration::from_secs(30)));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    ))]
+    let probes = probes.with_retries(4);
+    let _ = sock_ref.set_tcp_keepalive(&probes);
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let lowat = TCP_NOTSENT_LOWAT_BYTES as libc::c_int;
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&lowat as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = sock_ref.set_recv_buffer_size(WINDOWS_TCP_BUF_BYTES);
+        let _ = sock_ref.set_send_buffer_size(WINDOWS_TCP_BUF_BYTES);
+    }
+}
+
 pub async fn tcp_connect(address: SocketAddr) -> io::Result<TcpStream> {
     let socket = if address.is_ipv4() {
         TcpSocket::new_v4()?
@@ -104,6 +157,7 @@ pub async fn tcp_connect(address: SocketAddr) -> io::Result<TcpStream> {
         TcpSocket::new_v6()?
     };
     apply(SockRef::from(&socket))?;
+    tune_tcp_socket(&socket);
     socket.connect(address).await
 }
 
@@ -192,6 +246,9 @@ pub fn udp_bind(address: SocketAddr) -> io::Result<UdpSocket> {
         Some(Protocol::UDP),
     )?;
     apply(SockRef::from(&socket))?;
+    let buf_size = crate::sysprofile::udp_socket_buf_bytes();
+    let _ = socket.set_recv_buffer_size(buf_size);
+    let _ = socket.set_send_buffer_size(buf_size);
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     UdpSocket::from_std(socket.into())
