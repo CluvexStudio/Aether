@@ -206,8 +206,28 @@ pub(crate) async fn run_masque(
 
     let mut last_good_peer: Option<SocketAddr> = None;
     let mut strikes = GatewayStrikes::default();
+    let sni_pool = crate::sni::SniPool::from_env()?;
+    let mut sni_strikes = crate::sni::SniStrikes::default();
+    let mut active_sni = sni_strikes.pick_next(&sni_pool, Instant::now());
+    let mut port_override: Option<SocketAddr> = None;
 
     loop {
+        let wire_sni = active_sni.render();
+        let _sni_guard = crate::sni::SessionSniGuard::set(wire_sni.clone());
+        if sni_pool.is_multi()
+            || matches!(
+                active_sni,
+                crate::sni::SniSpec::None | crate::sni::SniSpec::Wildcard(_)
+            )
+        {
+            let shown = if wire_sni.is_empty() {
+                "<none>"
+            } else {
+                wire_sni.as_str()
+            };
+            log::info!("[*] masque SNI: {shown}");
+        }
+
         if forced.is_none() {
             if let Some(peer) = strikes.give_up(Instant::now(), MASQUE_GATEWAY_REST) {
                 log::warn!(
@@ -218,7 +238,9 @@ pub(crate) async fn run_masque(
             }
         }
 
-        let peer = if let Some(p) = quick_peer.take() {
+        let peer = if let Some(p) = port_override.take() {
+            p
+        } else if let Some(p) = quick_peer.take() {
             p
         } else {
             let retried = match last_good_peer {
@@ -263,6 +285,23 @@ pub(crate) async fn run_masque(
                             log::warn!(
                                 "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
                             );
+                            if sni_pool.is_multi() {
+                                sni_strikes.using(&active_sni);
+                                let now = Instant::now();
+                                if sni_strikes.ended(
+                                    std::time::Duration::ZERO,
+                                    crate::sni::FailureKind::DpiBlackhole,
+                                    now,
+                                ) {
+                                    let next = sni_strikes.pick_next(&sni_pool, now);
+                                    log::info!(
+                                        "[*] rotating MASQUE SNI {} -> {} after scan miss",
+                                        active_sni.display_label(),
+                                        next.display_label()
+                                    );
+                                    active_sni = next;
+                                }
+                            }
                             tokio::time::sleep(masque_reconnect_delay()).await;
                             continue;
                         }
@@ -302,10 +341,34 @@ pub(crate) async fn run_masque(
                 .await
             }
         };
-        strikes.ended(started.elapsed());
+        let lasted = started.elapsed();
+        strikes.ended(lasted);
+        sni_strikes.using(&active_sni);
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
-            Err(e) => log::warn!("[-] MASQUE tunnel ended: {e}; reconnecting"),
+            Err(e) => {
+                let err_text = e.to_string();
+                let kind = crate::sni::classify_error(&err_text, peer.port());
+                log::warn!("[-] MASQUE tunnel ended: {err_text}; reconnecting");
+                if kind == crate::sni::FailureKind::CdnEcmpMiss
+                    && masque_h2::enabled()
+                    && forced.is_none()
+                {
+                    let alt = crate::sni::alternate_h2_port(peer);
+                    log::info!(
+                        "[*] switching HTTP/2 MASQUE peer from {peer} to dedicated port {alt}"
+                    );
+                    port_override = Some(alt);
+                } else if sni_pool.is_multi() && sni_strikes.ended(lasted, kind, Instant::now()) {
+                    let next = sni_strikes.pick_next(&sni_pool, Instant::now());
+                    log::info!(
+                        "[*] rotating MASQUE SNI {} -> {} ({kind:?})",
+                        active_sni.display_label(),
+                        next.display_label()
+                    );
+                    active_sni = next;
+                }
+            }
         }
 
         tokio::time::sleep(masque_reconnect_delay()).await;

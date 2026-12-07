@@ -172,13 +172,18 @@ TLS:
   the calls to the WARP API and the DoH lookup of --ech-dns, have Chrome's
   fingerprint as BoringSSL writes it, with what these change; certificates go
   unchecked, but for the MASQUE gateway's with --team or --tls-verify
-  --masque-sni <name>      the server name the MASQUE handshakes, over HTTP/3 and
+  --masque-sni <spec>      server name(s) the MASQUE handshakes, over HTTP/3 and
                            HTTP/2, put in their ClientHello (default
                            www.cloudflare.com; the WARP client sends
-                           consumer-masque.cloudflareclient.com); the HTTP host,
-                           the :authority of the CONNECT request, stays
-                           cloudflareaccess.com. With --ech it is the name
-                           inside the encrypted ClientHello
+                           consumer-masque.cloudflareclient.com). Accepts a domain,
+                           none (omit the SNI extension), auto (built-in neutral
+                           rotation pool), *.domain (random subdomain per dial), or
+                           a comma-separated list. The HTTP host, the :authority of
+                           the CONNECT request, stays cloudflareaccess.com. With
+                           --ech it is the name inside the encrypted ClientHello
+  --masque-sni-file <path> load one or more MASQUE SNI entries (domain, none, auto,
+                           or *.domain) from a newline- or comma-separated file;
+                           # starts a comment
   --tls-verify             hold the certificate of the MASQUE gateway to the
                            pins aether carries (on by default with --team;
                            AETHER_TLS_VERIFY=0 turns it off)
@@ -491,6 +496,7 @@ Environment variables:
   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
   AETHER_MASQUE_SNI                --masque-sni
+  AETHER_MASQUE_SNI_FILE           --masque-sni-file
   AETHER_TLS_VERIFY                --tls-verify (on by default with --team)
   AETHER_ECH                       --ech
   AETHER_ECH_DNS                   --ech-dns
@@ -696,6 +702,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
             "--masque-sni" => set("AETHER_MASQUE_SNI", next_value!()),
+            "--masque-sni-file" => set("AETHER_MASQUE_SNI_FILE", next_value!()),
             "--ech" => set("AETHER_ECH", next_value!()),
             "--ech-dns" => set("AETHER_ECH_DNS", next_value!()),
             "--ech-domain" => set("AETHER_ECH_DOMAIN", next_value!()),

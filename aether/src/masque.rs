@@ -309,6 +309,7 @@ fn oct(e: octets::BufferTooShortError) -> AetherError {
 
 pub fn build_dns_probe_packet(src: Ipv4Addr) -> Vec<u8> {
     let dns = crate::dns::probe_query();
+    let dst = Ipv4Addr::new(1, 1, 1, 1);
     let udp_len = 8 + dns.len();
     let total_len = 20 + udp_len;
 
@@ -324,7 +325,7 @@ pub fn build_dns_probe_packet(src: Ipv4Addr) -> Vec<u8> {
     pkt.push(17);
     pkt.extend_from_slice(&[0x00, 0x00]);
     pkt.extend_from_slice(&src.octets());
-    pkt.extend_from_slice(&Ipv4Addr::new(8, 8, 8, 8).octets());
+    pkt.extend_from_slice(&dst.octets());
     let csum = ipv4_header_checksum(&pkt[0..20]);
     pkt[10..12].copy_from_slice(&csum.to_be_bytes());
 
@@ -335,7 +336,38 @@ pub fn build_dns_probe_packet(src: Ipv4Addr) -> Vec<u8> {
     pkt.extend_from_slice(&[0x00, 0x00]);
 
     pkt.extend_from_slice(&dns);
+    let udp_csum = udp_ipv4_checksum(src, dst, &pkt[20..]);
+    pkt[26..28].copy_from_slice(&udp_csum.to_be_bytes());
     pkt
+}
+
+fn udp_ipv4_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp_segment: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let s = src.octets();
+    let d = dst.octets();
+    sum += u16::from_be_bytes([s[0], s[1]]) as u32;
+    sum += u16::from_be_bytes([s[2], s[3]]) as u32;
+    sum += u16::from_be_bytes([d[0], d[1]]) as u32;
+    sum += u16::from_be_bytes([d[2], d[3]]) as u32;
+    sum += 17u32;
+    sum += udp_segment.len() as u32;
+    let mut i = 0;
+    while i + 1 < udp_segment.len() {
+        sum += u16::from_be_bytes([udp_segment[i], udp_segment[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < udp_segment.len() {
+        sum += (udp_segment[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let res = !(sum as u16);
+    if res == 0 {
+        0xffff
+    } else {
+        res
+    }
 }
 
 fn ipv4_header_checksum(header: &[u8]) -> u16 {
