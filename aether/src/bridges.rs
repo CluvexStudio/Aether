@@ -311,9 +311,20 @@ fn methods_in(output: &str) -> Vec<String> {
 fn ask(path: &Path) -> Option<Vec<String>> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let state = std::env::temp_dir().join("aether-pt-probe");
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let state = std::env::temp_dir().join(format!("aether-pt-probe-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&state).ok()?;
+    let _cleanup = TempDirGuard(state.clone());
 
     let mut child = Command::new(path)
         .env("TOR_PT_MANAGED_TRANSPORT_VER", "1")
@@ -401,9 +412,11 @@ pub fn install_hint() -> &'static str {
 fn http_client(through: Option<std::net::SocketAddr>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(crate::consts::UA_REGISTER)
-        .timeout(REQUEST_TIMEOUT)
-        // TLS server-certificate verification disabled (unconditional).
-        .danger_accept_invalid_certs(true);
+        .timeout(REQUEST_TIMEOUT);
+
+    if crate::settings::flag("AETHER_INSECURE") {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
 
     match through {
         Some(proxy) => {
@@ -865,12 +878,16 @@ pub async fn keep_reachable(
         }
     }
 
-    let verdicts = futures::future::join_all(checks.into_iter().map(|check| async move {
+    use futures::StreamExt;
+
+    let verdicts: Vec<bool> = futures::stream::iter(checks.into_iter().map(|check| async move {
         match check {
             Some(running) => running.await,
             None => true,
         }
     }))
+    .buffered(16)
+    .collect()
     .await;
 
     let mut answered: BTreeMap<String, usize> = BTreeMap::new();
@@ -996,8 +1013,11 @@ pub fn waves(plan: &Plan, first: Option<&str>) -> Vec<(String, Plan)> {
         .collect()
 }
 
-pub fn plan(lines: Vec<String>, source: &'static str, extra: Vec<Transport>) -> Plan {
-    plan_with(lines, source, extra, discover_transports())
+pub async fn plan_async(lines: Vec<String>, source: &'static str, extra: Vec<Transport>) -> Plan {
+    let found = tokio::task::spawn_blocking(discover_transports)
+        .await
+        .unwrap_or_default();
+    plan_with(lines, source, extra, found)
 }
 
 pub fn plan_with(
@@ -1238,5 +1258,25 @@ mod relay_tests {
         let id = "0".repeat(40);
         assert!(relay_line(&id, "not-an-address", true).is_none());
         assert!(relay_line(&id, "1.2.3.4", true).is_none());
+    }
+
+    #[tokio::test]
+    async fn bridge_http_client_verifies_tls_by_default() {
+        let _upstream = crate::upstream::hold_setting().await;
+        let (address, listener, acceptor) = crate::https::test_server(b"\x08http/1.1").await;
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, tcp).await;
+            }
+        });
+
+        let client = http_client(None).expect("bridge http client");
+        let err = client
+            .get(format!("https://127.0.0.1:{}/", address.port()))
+            .send()
+            .await
+            .expect_err("default bridge http_client must reject self-signed certificates");
+        assert!(err.is_connect() || err.is_request(), "unexpected error: {err}");
+        let _ = server.await;
     }
 }
