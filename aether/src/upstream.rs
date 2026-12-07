@@ -425,7 +425,7 @@ impl Upstream {
             Ok(UdpRelay {
                 socket,
                 relay,
-                _control: control,
+                control,
             })
         };
 
@@ -504,16 +504,21 @@ impl Upstream {
         stream.write_all(request.as_bytes()).await?;
 
         let mut head = Vec::with_capacity(256);
-        let mut byte = [0u8; 1];
+        let mut chunk = [0u8; 512];
         loop {
-            if head.len() > 8192 {
-                return Err(AetherError::from(UpstreamError::OversizedAnswer));
-            }
-            if stream.read(&mut byte).await? == 0 {
+            let peeked = stream.peek(&mut chunk).await?;
+            if peeked == 0 {
                 return Err(AetherError::from(UpstreamError::ClosedBeforeAnswer));
             }
-            head.push(byte[0]);
-            if head.ends_with(b"\r\n\r\n") {
+            let tail_start = head.len().saturating_sub(3);
+            let found = find_header_end(&head[tail_start..], &chunk[..peeked]);
+            let consume = found.unwrap_or(peeked);
+            if head.len() + consume > 8192 {
+                return Err(AetherError::from(UpstreamError::OversizedAnswer));
+            }
+            stream.read_exact(&mut chunk[..consume]).await?;
+            head.extend_from_slice(&chunk[..consume]);
+            if found.is_some() {
                 break;
             }
         }
@@ -530,7 +535,7 @@ impl Upstream {
 pub struct UdpRelay {
     socket: UdpSocket,
     relay: SocketAddr,
-    _control: TcpStream,
+    control: TcpStream,
 }
 
 impl UdpRelay {
@@ -543,28 +548,47 @@ impl UdpRelay {
     }
 
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> std::io::Result<usize> {
-        let mut framed = encode_udp_header(target);
-        framed.extend_from_slice(payload);
-        self.socket.send(&framed).await?;
-        Ok(payload.len())
+        let mut framed = Vec::with_capacity(22 + payload.len());
+        send_framed_udp(&self.socket, payload, target, &mut framed).await
     }
 
     pub async fn recv_from(&self, out: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         let mut framed = vec![0u8; out.len().max(2048) + 512];
-        let read = self.socket.recv(&mut framed).await?;
-
-        let (origin, offset) = decode_udp_header(&framed[..read]).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the udp relay sent a malformed header",
-            )
-        })?;
-
-        let payload = &framed[offset..read];
-        let copied = payload.len().min(out.len());
-        out[..copied].copy_from_slice(&payload[..copied]);
-        Ok((copied, origin))
+        recv_framed_udp(&self.socket, out, &mut framed).await
     }
+}
+
+async fn send_framed_udp(
+    socket: &UdpSocket,
+    payload: &[u8],
+    target: SocketAddr,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    scratch.clear();
+    encode_udp_header_into(target, scratch);
+    scratch.extend_from_slice(payload);
+    socket.send(scratch).await?;
+    Ok(payload.len())
+}
+
+async fn recv_framed_udp(
+    socket: &UdpSocket,
+    out: &mut [u8],
+    scratch: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    let read = socket.recv(scratch).await?;
+
+    let (origin, offset) = decode_udp_header(&scratch[..read]).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the udp relay sent a malformed header",
+        )
+    })?;
+
+    let payload = &scratch[offset..read];
+    let copied = payload.len().min(out.len());
+    out[..copied].copy_from_slice(&payload[..copied]);
+    Ok((copied, origin))
 }
 
 struct Detour {
@@ -586,10 +610,15 @@ impl Drop for DetourGuard {
     }
 }
 
+static HAS_DETOURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn forget_detour(client: SocketAddr, id: u64) {
     if let Ok(mut map) = detours().lock() {
         if map.get(&client).is_some_and(|detour| detour.id == id) {
             map.remove(&client);
+            if map.is_empty() {
+                HAS_DETOURS.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 }
@@ -607,6 +636,9 @@ fn detours() -> &'static std::sync::Mutex<std::collections::HashMap<SocketAddr, 
 }
 
 pub fn relay_target(local: SocketAddr, intended: SocketAddr) -> SocketAddr {
+    if !HAS_DETOURS.load(std::sync::atomic::Ordering::Acquire) {
+        return intended;
+    }
     match detours().lock() {
         Ok(map) => map.get(&local).map(|d| d.shim).unwrap_or(intended),
         Err(_) => intended,
@@ -614,6 +646,9 @@ pub fn relay_target(local: SocketAddr, intended: SocketAddr) -> SocketAddr {
 }
 
 pub fn real_source(local: SocketAddr, observed: SocketAddr) -> SocketAddr {
+    if !HAS_DETOURS.load(std::sync::atomic::Ordering::Acquire) {
+        return observed;
+    }
     match detours().lock() {
         Ok(map) => match map.get(&local) {
             Some(detour) if detour.shim == observed => detour.peer,
@@ -660,6 +695,7 @@ async fn attach_detour_via(
                 peer,
             },
         );
+        HAS_DETOURS.store(true, std::sync::atomic::Ordering::Release);
     }
 
     log::info!(
@@ -705,8 +741,15 @@ async fn pump(
     peer: SocketAddr,
     relay: UdpRelay,
 ) -> std::io::Result<()> {
+    let UdpRelay {
+        socket: relay_socket,
+        mut control,
+        ..
+    } = relay;
     let mut from_client = vec![0u8; 65535];
-    let mut from_relay = vec![0u8; 65535];
+    let mut send_scratch = Vec::with_capacity(2048);
+    let mut recv_scratch = vec![0u8; 65535 + 512];
+    let mut ctrl_buf = [0u8; 16];
     let mut reply_to: Option<SocketAddr> = None;
 
     loop {
@@ -717,16 +760,28 @@ async fn pump(
                     continue;
                 }
                 reply_to = Some(origin);
-                relay.send_to(&from_client[..len], peer).await?;
+                send_framed_udp(&relay_socket, &from_client[..len], peer, &mut send_scratch)
+                    .await?;
             }
-            read = relay.recv_from(&mut from_relay) => {
-                let len = match read {
-                    Ok((len, _origin)) => len,
-                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
-                    Err(error) => return Err(error),
+            read = relay_socket.recv(&mut recv_scratch) => {
+                let read = read?;
+                let Some((_origin, offset)) = decode_udp_header(&recv_scratch[..read]) else {
+                    continue;
                 };
                 if let Some(to) = reply_to {
-                    shim.send_to(&from_relay[..len], to).await?;
+                    shim.send_to(&recv_scratch[offset..read], to).await?;
+                }
+            }
+            ctrl = control.read(&mut ctrl_buf) => {
+                match ctrl {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "upstream socks5 udp control connection closed",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -785,6 +840,19 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn find_header_end(tail: &[u8], chunk: &[u8]) -> Option<usize> {
+    let tail_len = tail.len().min(3);
+    let tail = &tail[tail.len() - tail_len..];
+    let mut window = [0u8; 515];
+    let total = tail_len + chunk.len().min(512);
+    window[..tail_len].copy_from_slice(tail);
+    window[tail_len..total].copy_from_slice(&chunk[..total - tail_len]);
+    window[..total]
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4 - tail_len)
+}
+
 fn http_status(head: &[u8]) -> Option<u16> {
     let text = String::from_utf8_lossy(head);
     let line = text.lines().next()?;
@@ -796,8 +864,7 @@ fn http_status(head: &[u8]) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
-pub fn encode_address(target: SocketAddr) -> Vec<u8> {
-    let mut out = Vec::with_capacity(19);
+fn encode_address_into(target: SocketAddr, out: &mut Vec<u8>) {
     match target.ip() {
         IpAddr::V4(v4) => {
             out.push(ATYP_V4);
@@ -809,7 +876,17 @@ pub fn encode_address(target: SocketAddr) -> Vec<u8> {
         }
     }
     out.extend_from_slice(&target.port().to_be_bytes());
+}
+
+pub fn encode_address(target: SocketAddr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19);
+    encode_address_into(target, &mut out);
     out
+}
+
+fn encode_udp_header_into(target: SocketAddr, out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0x00, 0x00, 0x00]);
+    encode_address_into(target, out);
 }
 
 pub fn encode_request(command: u8, target: SocketAddr) -> Vec<u8> {
@@ -1628,5 +1705,75 @@ mod tests {
         );
         assert_eq!(http_status(b"NOTHTTP 200 OK\r\n\r\n"), None);
         assert_eq!(http_status(b""), None);
+    }
+
+    #[test]
+    fn find_header_end_handles_split_crlf_boundary() {
+        assert_eq!(
+            find_header_end(b"", b"HTTP/1.1 200 OK\r\n\r\nEXTRA"),
+            Some(19)
+        );
+        assert_eq!(find_header_end(b"\r\n\r", b"\nTLS_BYTES"), Some(1));
+        assert_eq!(find_header_end(b"\r\n", b"\r\nTLS_BYTES"), Some(2));
+        assert_eq!(find_header_end(b"\r", b"\n\r\nTLS_BYTES"), Some(3));
+        assert_eq!(find_header_end(b"abc", b"def"), None);
+    }
+
+    #[tokio::test]
+    async fn http_connect_buffered_preserves_trailing_payload_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\nX-Test: 1\r\n\r\nTUNNEL_DATA")
+                .await
+                .unwrap();
+        });
+
+        let upstream = Upstream::parse(&format!("http://{addr}")).unwrap();
+        let mut stream = upstream.connect_host("example.com", 443).await.unwrap();
+        let mut tail = [0u8; 11];
+        stream.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"TUNNEL_DATA");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pump_exits_when_socks5_control_connection_closes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_addr = listener.local_addr().unwrap();
+        let (client_ctrl, server_ctrl) =
+            tokio::join!(TcpStream::connect(ctrl_addr), listener.accept());
+        let client_ctrl = client_ctrl.unwrap();
+        let (server_ctrl, _) = server_ctrl.unwrap();
+
+        let relay_remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_remote_addr = relay_remote.local_addr().unwrap();
+        let relay_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        relay_socket.connect(relay_remote_addr).await.unwrap();
+
+        let shim = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let peer: SocketAddr = "1.1.1.1:53".parse().unwrap();
+
+        let relay = UdpRelay {
+            socket: relay_socket,
+            relay: relay_remote_addr,
+            control: client_ctrl,
+        };
+        let task = tokio::spawn(pump(shim, client, peer, relay));
+
+        // Keep the UDP relay open so exit can only come from the closed TCP control stream.
+        drop(server_ctrl);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("pump should exit promptly when control closes")
+            .expect("pump task should not panic");
+        let err = result.expect_err("closing control should return an io error");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        drop(relay_remote);
     }
 }
