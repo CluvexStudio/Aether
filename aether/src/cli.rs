@@ -353,8 +353,10 @@ Zero Trust (WARP for organizations):
 Routing (which traffic goes where):
   --route-block <list>     never let these reach the network at all
   --route-direct <list>    send these straight out, bypassing the tunnel
-  --routes <path>          load both lists from a file with [block] and [direct]
-                           sections
+  --route-proxy <list>     force these through the tunnel, overriding direct/block
+  --route-ruleset <spec>   load external rule file as action:path (block|direct|proxy)
+  --routes <path>          load lists from a file with [block], [direct], [proxy],
+                           and [ruleset] sections
                            list entries are comma or newline separated and may be:
                              example.com          the name and every subdomain
                              full:example.com     that exact name only
@@ -362,6 +364,8 @@ Routing (which traffic goes where):
                              regexp:^ad[0-9]+     a regular expression
                              10.0.0.0/8           a network, or a bare address
                              port:25              a port, or port:3000-3010
+                             proto:udp            transport protocol (tcp or udp)
+                             sniff:quic           detected protocol (tls/http/quic/bt/ssh)
                              private              lan, loopback and cgnat space
                            block is checked first, then direct, otherwise the
                            tunnel is used
@@ -538,6 +542,8 @@ Environment variables:
                                    which is what makes routing rules work behind
                                    a tun front end)
   AETHER_ROUTE_SNIFF_MS            how long to wait for those bytes (default 400)
+  AETHER_ROUTE_PROXY               --route-proxy
+  AETHER_ROUTE_RULESET             --route-ruleset
   AETHER_WG_ENDPOINT_COOLDOWN_SECS how long an endpoint is left out of rescans once
                                    its tunnel ended twice in a row, each time within
                                    five minutes of starting (default 300)
@@ -737,6 +743,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--access-email" => set("AETHER_ACCESS_EMAIL", next_value!()),
             "--gateway" => set("AETHER_GATEWAY", "1"),
 
+            "--route-proxy" => set("AETHER_ROUTE_PROXY", next_value!()),
+            "--route-ruleset" => set("AETHER_ROUTE_RULESET", next_value!()),
             "--route-block" => set("AETHER_ROUTE_BLOCK", next_value!()),
             "--route-direct" => set("AETHER_ROUTE_DIRECT", next_value!()),
             "--routes" => set("AETHER_ROUTES_FILE", next_value!()),

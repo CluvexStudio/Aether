@@ -112,10 +112,8 @@ pub fn set_gateway_proxy(address: &str) {
     }
 }
 
-static ROUTES: std::sync::OnceLock<RuleSet> = std::sync::OnceLock::new();
-
-fn routes() -> &'static RuleSet {
-    ROUTES.get_or_init(RuleSet::from_env)
+fn routes() -> std::sync::Arc<RuleSet> {
+    crate::routing::global()
 }
 
 fn host_of(target: &Target) -> Host<'_> {
@@ -817,14 +815,20 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
+#[cfg(test)]
 fn decide_route(set: &RuleSet, target: &Target, sniffed: Option<&str>, port: u16) -> Action {
-    match sniffed {
-        Some(name) => match set.decide(Host::Domain(name), port) {
-            Action::Proxy => set.decide(host_of(target), port),
-            decided => decided,
-        },
-        None => set.decide(host_of(target), port),
-    }
+    decide_route_full(set, target, sniffed, port, None, None)
+}
+
+fn decide_route_full(
+    set: &RuleSet,
+    target: &Target,
+    sniffed: Option<&str>,
+    port: u16,
+    proto: Option<crate::routing::TransportProto>,
+    sniffed_proto: Option<crate::routing::SniffProto>,
+) -> Action {
+    set.decide_with_sniff(host_of(target), sniffed, port, proto, sniffed_proto)
 }
 
 fn sniff_enabled() -> bool {
@@ -844,15 +848,33 @@ fn sniff_window() -> Duration {
 }
 
 async fn read_sniff_head(sock: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut head = vec![0u8; crate::sniff::PEEK_BUDGET];
-    match tokio::time::timeout(sniff_window(), sock.read(&mut head)).await {
-        Ok(Ok(0)) => None,
-        Ok(Ok(read)) => {
-            head.truncate(read);
-            Some(head)
+    let deadline = tokio::time::Instant::now() + sniff_window();
+    let mut head = Vec::with_capacity(2048);
+    let mut scratch = [0u8; 2048];
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return Some(head);
         }
-        Ok(Err(_)) => None,
-        Err(_) => Some(Vec::new()),
+        let max_read = (crate::sniff::PEEK_BUDGET - head.len()).min(scratch.len());
+        if max_read == 0 {
+            return Some(head);
+        }
+        match tokio::time::timeout(remain, sock.read(&mut scratch[..max_read])).await {
+            Ok(Ok(0)) => {
+                return if head.is_empty() { None } else { Some(head) };
+            }
+            Ok(Ok(read)) => {
+                head.extend_from_slice(&scratch[..read]);
+                if crate::sniff::stream_read_state(&head) == crate::sniff::StreamReadState::Ready {
+                    return Some(head);
+                }
+            }
+            Ok(Err(_)) => {
+                return if head.is_empty() { None } else { Some(head) };
+            }
+            Err(_) => return Some(head),
+        }
     }
 }
 
@@ -865,8 +887,13 @@ async fn handle_connect(
     let mut head = Vec::new();
     let mut replied = false;
     let mut named: Option<String> = None;
+    let mut sniffed_proto: Option<crate::routing::SniffProto> = None;
+    let active_routes = routes();
 
-    if matches!(target, Target::Ip(_)) && sniff_enabled() && routes().has_domain_rules() {
+    if matches!(target, Target::Ip(_))
+        && sniff_enabled()
+        && (active_routes.has_domain_rules() || active_routes.has_sniff_rules())
+    {
         reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
         replied = true;
 
@@ -878,14 +905,25 @@ async fn handle_connect(
         if head.is_empty() {
             log::trace!("[route] {target}:{port} sent nothing to read a name from");
         } else {
-            named = crate::sniff::hostname(&head);
+            let res = crate::sniff::inspect(&head, false);
+            named = res.host;
+            if res.protocol != crate::routing::SniffProto::Unknown {
+                sniffed_proto = Some(res.protocol);
+            }
             if let Some(name) = &named {
                 log::debug!("[route] {target}:{port} announced itself as {name}");
             }
         }
     }
 
-    match decide_route(routes(), &target, named.as_deref(), port) {
+    match decide_route_full(
+        &active_routes,
+        &target,
+        named.as_deref(),
+        port,
+        Some(crate::routing::TransportProto::Tcp),
+        sniffed_proto,
+    ) {
         Action::Block => {
             log::debug!("[route] block tcp {target}:{port}");
             if !replied {
@@ -911,7 +949,9 @@ async fn handle_connect(
             match open_through_gateway(&stack, proxy, &authority, port).await {
                 Ok(conn) => conn,
                 Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
-                    let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    if !replied {
+                        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    }
                     return Err(refused);
                 }
                 Err(e) => {
@@ -930,7 +970,9 @@ async fn handle_connect(
                             (sender, from_stack, Vec::new())
                         }
                         Err(e) => {
-                            let _ = reply(&mut sock, REP_GENERAL).await;
+                            if !replied {
+                                let _ = reply(&mut sock, REP_GENERAL).await;
+                            }
                             return Err(e);
                         }
                     }
@@ -953,7 +995,9 @@ async fn handle_connect(
                     (sender, from_stack, Vec::new())
                 }
                 Err(e) => {
-                    let _ = reply(&mut sock, REP_GENERAL).await;
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
                     return Err(e);
                 }
             }
@@ -1022,6 +1066,26 @@ where
     if cmd != CMD_CONNECT {
         let _ = reply(&mut sock, REP_NOT_SUPPORTED).await;
         return Err(AetherError::from(SocksError::NotCarried));
+    }
+
+    match decide_route_full(
+        &routes(),
+        &target,
+        None,
+        port,
+        Some(crate::routing::TransportProto::Tcp),
+        None,
+    ) {
+        Action::Block => {
+            log::debug!("[route] block tcp {target}:{port}");
+            let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+            return Ok(());
+        }
+        Action::Direct => {
+            log::debug!("[route] direct tcp {target}:{port}");
+            return handle_direct(sock, target, port, Vec::new(), false).await;
+        }
+        Action::Proxy => {}
     }
 
     let host = match &target {
@@ -1476,6 +1540,18 @@ async fn connect_direct(host: &str, port: u16, client: IpAddr) -> std::io::Resul
             ));
             continue;
         }
+        if routes().decide_resolved_ip(
+            address.ip(),
+            port,
+            Some(crate::routing::TransportProto::Tcp),
+        ) == Action::Block
+        {
+            last_error = Some(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{address} is blocked by routing rules"),
+            ));
+            continue;
+        }
         match crate::egress::tcp_connect(address).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
@@ -1602,7 +1678,27 @@ async fn handle_udp_associate(
                 if let Some((dst, payload)) = parse_udp_request(&cbuf[..n]) {
                     let dst_port = payload.0;
 
-                    match routes().decide(host_of(&dst), dst_port) {
+                    let active_routes = routes();
+                    let udp_sniff = if sniff_enabled()
+                        && (active_routes.has_domain_rules() || active_routes.has_sniff_rules())
+                    {
+                        Some(crate::sniff::inspect(&payload.1, true))
+                    } else {
+                        None
+                    };
+                    let udp_host = udp_sniff.as_ref().and_then(|s| s.host.as_deref());
+                    let udp_proto = udp_sniff.as_ref().and_then(|s| {
+                        (s.protocol != crate::routing::SniffProto::Unknown).then_some(s.protocol)
+                    });
+
+                    match decide_route_full(
+                        &active_routes,
+                        &dst,
+                        udp_host,
+                        dst_port,
+                        Some(crate::routing::TransportProto::Udp),
+                        udp_proto,
+                    ) {
                         Action::Block => {
                             log::debug!("[route] block udp {dst}:{dst_port}");
                             continue;
@@ -2930,24 +3026,89 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         Err(_) => Target::Domain(request.authority.clone()),
     };
 
-    let channel = match routes().decide(host_of(&target), request.port) {
-        Action::Block => {
+    let active_routes = routes();
+    let mut connect_replied = false;
+    let mut sniffed_head = Vec::new();
+    let mut http_sniff_host: Option<String> = None;
+    let mut http_sniff_proto: Option<crate::routing::SniffProto> = None;
+
+    if request.rewritten.is_none()
+        && matches!(target, Target::Ip(_))
+        && sniff_enabled()
+        && (active_routes.has_domain_rules() || active_routes.has_sniff_rules())
+    {
+        if decide_route_full(
+            &active_routes,
+            &target,
+            None,
+            request.port,
+            Some(crate::routing::TransportProto::Tcp),
+            None,
+        ) == Action::Block
+        {
             log::debug!("[route] block http {}:{}", request.authority, request.port);
             let _ = sock
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                 .await;
             return Ok(());
         }
+        sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await?;
+        connect_replied = true;
+        if !early.is_empty() {
+            sniffed_head = early.clone();
+        }
+        if sniffed_head.is_empty()
+            || crate::sniff::stream_read_state(&sniffed_head)
+                == crate::sniff::StreamReadState::NeedMore
+        {
+            if let Some(more) = read_sniff_head(&mut sock).await {
+                sniffed_head.extend_from_slice(&more);
+            } else if sniffed_head.is_empty() {
+                return Ok(());
+            }
+        }
+        if !sniffed_head.is_empty() {
+            let res = crate::sniff::inspect(&sniffed_head, false);
+            http_sniff_host = res.host;
+            if res.protocol != crate::routing::SniffProto::Unknown {
+                http_sniff_proto = Some(res.protocol);
+            }
+        }
+    }
+
+    let channel = match decide_route_full(
+        &active_routes,
+        &target,
+        http_sniff_host.as_deref(),
+        request.port,
+        Some(crate::routing::TransportProto::Tcp),
+        http_sniff_proto,
+    ) {
+        Action::Block => {
+            log::debug!("[route] block http {}:{}", request.authority, request.port);
+            if !connect_replied {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+            return Ok(());
+        }
         Action::Direct => {
             log::debug!("[route] direct http {}:{}", request.authority, request.port);
+            if connect_replied {
+                return handle_direct(sock, target, request.port, sniffed_head, true).await;
+            }
             return relay_http_direct(sock, &request, &head, &early).await;
         }
         Action::Proxy => match open_tunneled(&stack, target, request.port).await {
             Ok(channel) => channel,
             Err(error) => {
-                let _ = sock
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                    .await;
+                if !connect_replied {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
                 return Err(error);
             }
         },
@@ -2960,7 +3121,7 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         .as_deref()
         .map(|line| forwarded_head(line, &text).into_bytes());
 
-    if request.rewritten.is_none() {
+    if request.rewritten.is_none() && !connect_replied {
         sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
     }
@@ -2973,7 +3134,11 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
             return Ok(());
         }
     }
-    if !early.is_empty() && sender.send(early).await.is_err() {
+    if connect_replied {
+        if !sniffed_head.is_empty() && sender.send(sniffed_head).await.is_err() {
+            return Ok(());
+        }
+    } else if !early.is_empty() && sender.send(early).await.is_err() {
         return Ok(());
     }
 
@@ -3292,5 +3457,58 @@ mod sniff_route_tests {
         crate::settings::set("AETHER_ROUTE_SNIFF", "1");
         assert!(sniff_enabled());
         crate::settings::remove("AETHER_ROUTE_SNIFF");
+    }
+
+    #[tokio::test]
+    async fn segmented_tls_client_hello_is_reassembled_by_read_sniff_head() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let name = b"segmented.example.com";
+        let mut sni_entry = vec![0u8];
+        sni_entry.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        sni_entry.extend_from_slice(name);
+        let mut sni_list = Vec::new();
+        sni_list.extend_from_slice(&(sni_entry.len() as u16).to_be_bytes());
+        sni_list.extend_from_slice(&sni_entry);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&(sni_list.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_list);
+        let mut hello = vec![0x03, 0x03];
+        hello.extend_from_slice(&[0x22; 32]);
+        hello.push(0);
+        hello.extend_from_slice(&2u16.to_be_bytes());
+        hello.extend_from_slice(&[0x13, 0x01]);
+        hello.push(1);
+        hello.push(0);
+        hello.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&exts);
+        let mut body = vec![0x01];
+        let hlen = hello.len();
+        body.extend_from_slice(&[(hlen >> 16) as u8, (hlen >> 8) as u8, hlen as u8]);
+        body.extend_from_slice(&hello);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        record.extend_from_slice(&body);
+
+        let split = 25;
+        let part1 = record[..split].to_vec();
+        let part2 = record[split..].to_vec();
+
+        tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            client.write_all(&part1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            client.write_all(&part2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let (mut server, _) = listener.accept().await.unwrap();
+        let head = read_sniff_head(&mut server).await.unwrap();
+        assert_eq!(
+            crate::sniff::tls_sni(&head).as_deref(),
+            Some("segmented.example.com")
+        );
     }
 }
