@@ -1049,7 +1049,14 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     let mut alpn = Vec::with_capacity(consts::ALPN_H3.len() + 1);
     alpn.push(consts::ALPN_H3.len() as u8);
     alpn.extend_from_slice(consts::ALPN_H3);
-    Fingerprint::configured().apply(&mut builder, &alpn)?;
+    let mut fingerprint = Fingerprint::configured();
+    if crate::quic::quic_ooo_init_enabled()
+        && listed("AETHER_TLS_GROUPS").is_none()
+        && fingerprint.key_shares.is_none()
+    {
+        fingerprint.groups = crate::quic::PQ_QUIC_GROUPS.to_string();
+    }
+    fingerprint.apply(&mut builder, &alpn)?;
     // QUIC carries TLS 1.3 alone, so the TLS 1.2 suites of --tls-ciphers never show here.
     builder
         .set_min_proto_version(Some(SslVersion::TLS1_3))

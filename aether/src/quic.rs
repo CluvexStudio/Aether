@@ -360,6 +360,7 @@ pub async fn run(
 
     if let Some(sock) = sockets.get(&local) {
         noize::pre_handshake(sock.as_ref(), peer, &cfg.noize).await;
+        flush_ooo_initial_to(&mut conn, sock.as_ref(), peer, datagram).await?;
     }
 
     flush(&mut conn, &sockets, datagram).await?;
@@ -556,6 +557,9 @@ pub async fn run(
                 h3_conn = None;
                 req_stream = None;
                 capsules = CapsuleParser::new();
+                if let Some(sock) = sockets.get(&local) {
+                    flush_ooo_initial_to(&mut conn, sock.as_ref(), peer, datagram).await?;
+                }
                 flush(&mut conn, &sockets, datagram).await?;
                 continue;
             }
@@ -897,6 +901,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     }
 
     noize::pre_handshake(&sock, p.peer, &p.noize).await;
+    flush_ooo_initial_connected(&mut conn, &sock).await?;
 
     flush_connected(&mut conn, &sock).await?;
 
@@ -1032,6 +1037,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
                 conn = connect(&p.sni, local, p.peer, &mut config, Some(retry.as_slice()))?;
                 h3_conn = None;
                 req_stream = None;
+                flush_ooo_initial_connected(&mut conn, &sock).await?;
                 flush_connected(&mut conn, &sock).await?;
                 continue;
             }
@@ -1059,6 +1065,190 @@ async fn flush_connected(conn: &mut quiche::Connection, sock: &UdpSocket) -> Res
         }
     }
     Ok(())
+}
+
+pub const PQ_QUIC_GROUPS: &str = "X25519MLKEM768:X25519:P-256:P-384";
+const OOO_INTER_PACKET_GAP: Duration = Duration::from_millis(8);
+
+pub fn quic_ooo_init_enabled() -> bool {
+    crate::settings::flag("AETHER_QUIC_OOO_INIT")
+}
+
+fn collect_initial_packets(
+    conn: &mut quiche::Connection,
+    datagram: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let mut packets = Vec::with_capacity(4);
+    let mut out = vec![0u8; datagram.max(1280)];
+    for _ in 0..8 {
+        match conn.send(&mut out) {
+            Ok((written, _info)) => packets.push(out[..written].to_vec()),
+            Err(quiche::Error::Done) => break,
+            Err(e) => return Err(AetherError::Quic(e)),
+        }
+    }
+    Ok(packets)
+}
+
+pub fn reorder_initial_packets(mut packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    if packets.len() >= 2 {
+        packets.swap(0, 1);
+    }
+    packets
+}
+
+async fn send_ooo_packets<F, Fut>(
+    conn: &mut quiche::Connection,
+    datagram: usize,
+    mut send_one: F,
+) -> Result<()>
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<usize>>,
+{
+    if !quic_ooo_init_enabled() {
+        return Ok(());
+    }
+    let ordered = reorder_initial_packets(collect_initial_packets(conn, datagram)?);
+    for (idx, pkt) in ordered.into_iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(OOO_INTER_PACKET_GAP).await;
+        }
+        send_one(pkt).await?;
+    }
+    Ok(())
+}
+
+async fn flush_ooo_initial_to(
+    conn: &mut quiche::Connection,
+    sock: &UdpSocket,
+    peer: SocketAddr,
+    datagram: usize,
+) -> Result<()> {
+    let local = sock.local_addr()?;
+    let target = crate::upstream::relay_target(local, peer);
+    send_ooo_packets(conn, datagram, |pkt| async move {
+        sock.send_to(&pkt, target).await
+    })
+    .await
+}
+
+async fn flush_ooo_initial_connected(
+    conn: &mut quiche::Connection,
+    sock: &UdpSocket,
+) -> Result<()> {
+    send_ooo_packets(conn, MAX_DATAGRAM_SIZE, |pkt| async move {
+        sock.send(&pkt).await
+    })
+    .await
+}
+
+#[cfg(test)]
+mod ooo_initial_tests {
+    use super::*;
+
+    #[test]
+    fn reorder_initial_packets_swaps_first_two_and_keeps_tail() {
+        assert_eq!(
+            reorder_initial_packets(vec![vec![1], vec![2], vec![3]]),
+            vec![vec![2], vec![1], vec![3]]
+        );
+        assert_eq!(reorder_initial_packets(vec![vec![1]]), vec![vec![1]]);
+        assert!(reorder_initial_packets(Vec::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn pq_quic_initial_splits_across_two_packets_and_completes_handshake_out_of_order() {
+        let _options = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_QUIC_OOO_INIT", "1");
+        crate::settings::remove("AETHER_TLS_GROUPS");
+        crate::settings::remove("AETHER_TLS_KEY_SHARES");
+        crate::settings::set("AETHER_TLS_VERIFY", "0");
+
+        let id = crate::account::handshake_identity();
+        let mut client_cfg = tls::build_config(&TlsParams {
+            cert_pem: &id.cert_pem,
+            key_pem: &id.key_pem,
+            pin_endpoint: false,
+            expected_pins: &[],
+        })
+        .expect("client quiche config");
+        let local: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let mut client = connect("cloudflare-ech.com", local, peer, &mut client_cfg, None)
+            .expect("client connect");
+
+        let raw_initials = collect_initial_packets(&mut client, MAX_DATAGRAM_SIZE).expect("send");
+        assert!(
+            raw_initials.len() >= 2,
+            "PQ QUIC Initial must split across >= 2 packets, got {}",
+            raw_initials.len()
+        );
+        assert!(raw_initials[0].len() >= 1200 && raw_initials[1].len() >= 1200);
+        let ordered = reorder_initial_packets(raw_initials);
+
+        let mut sb = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls()).unwrap();
+        sb.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_3))
+            .unwrap();
+        let cert = boring::x509::X509::from_pem(&id.cert_pem).unwrap();
+        let key = boring::pkey::PKey::private_key_from_pem(&id.key_pem).unwrap();
+        sb.set_certificate(&cert).unwrap();
+        sb.set_private_key(&key).unwrap();
+        sb.set_curves_list(PQ_QUIC_GROUPS).unwrap();
+        let mut server_cfg =
+            quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, sb).unwrap();
+        server_cfg.set_application_protos(&[b"h3"]).unwrap();
+        server_cfg.set_initial_max_data(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_local(100_000);
+        server_cfg.set_initial_max_stream_data_bidi_remote(100_000);
+        server_cfg.set_initial_max_streams_bidi(16);
+
+        let mut first = ordered[0].clone();
+        let hdr = quiche::Header::from_slice(&mut first, 16).unwrap();
+        let mut server =
+            quiche::accept(&hdr.dcid, None, peer, local, &mut server_cfg).expect("server accept");
+        for mut pkt in ordered {
+            let _ = server.recv(
+                &mut pkt,
+                quiche::RecvInfo {
+                    from: local,
+                    to: peer,
+                },
+            );
+        }
+
+        let mut buf = vec![0u8; 2048];
+        for _ in 0..32 {
+            while let Ok((n, _)) = server.send(&mut buf) {
+                let _ = client.recv(
+                    &mut buf[..n],
+                    quiche::RecvInfo {
+                        from: peer,
+                        to: local,
+                    },
+                );
+            }
+            while let Ok((n, _)) = client.send(&mut buf) {
+                let _ = server.recv(
+                    &mut buf[..n],
+                    quiche::RecvInfo {
+                        from: local,
+                        to: peer,
+                    },
+                );
+            }
+            if client.is_established() && server.is_established() {
+                break;
+            }
+        }
+        assert!(client.is_established() && server.is_established());
+
+        // Fingerprint::configured() stays unaffected for HTTPS/H2 callers.
+        assert!(!tls::Fingerprint::configured().groups.contains("MLKEM"));
+
+        crate::settings::remove("AETHER_QUIC_OOO_INIT");
+        crate::settings::remove("AETHER_TLS_VERIFY");
+    }
 }
 
 /// Whether a QUIC v1 Initial, the packet that carries a ClientHello, reaches `peer` within

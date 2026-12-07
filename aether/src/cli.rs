@@ -82,6 +82,8 @@ Connection:
   --ip <v4|v6|both>        the same choice written out
   --peer <ip:port>         force a MASQUE/WireGuard peer, skip scanning
   --wg-peer <ip:port>      force a WireGuard peer (warp-in-warp outer), skip scanning
+  --quic-ooo-init          use X25519MLKEM768 key share to split the QUIC Initial
+                           ClientHello across two packets and transmit them out of order
 
 Protocol:
   --masque                 use MASQUE over QUIC/HTTP-3 (default)
@@ -465,6 +467,7 @@ Environment variables:
   AETHER_IP                        --ip: v4, v6 or both
   AETHER_PEER                      --peer
   AETHER_WG_PEER                   --wg-peer
+  AETHER_QUIC_OOO_INIT             1 for --quic-ooo-init
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
   AETHER_GOOL_INNER                --gool-peer
   AETHER_GOOL_MODE                 classic for --gool-classic
@@ -654,6 +657,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--peer" => set("AETHER_PEER", next_value!()),
             "--wg-peer" => set("AETHER_WG_PEER", next_value!()),
+            "--quic-ooo-init" => set("AETHER_QUIC_OOO_INIT", "1"),
 
             "--wiw-outer" | "--gool-outer" | "--outer-peer" => {
                 set("AETHER_WIW_OUTER_PEER", next_value!())
