@@ -1,11 +1,13 @@
 #![allow(clippy::missing_safety_doc)]
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use futures::FutureExt;
 use parking_lot::Mutex;
@@ -34,14 +36,53 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+const MAX_DONE_JOBS: usize = 128;
+
 enum JobState {
     Running,
-    Done(Value),
+    Done(Value, Instant),
 }
 
 struct Job {
     cancel: api::Cancel,
     state: Arc<Mutex<JobState>>,
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> Option<String> {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        Some((*s).to_string())
+    } else {
+        payload.downcast_ref::<String>().cloned()
+    }
+}
+
+fn panic_value(payload: &(dyn Any + Send)) -> Value {
+    match panic_message(payload) {
+        Some(detail) => json!({
+            "ok": false,
+            "error": "the core panicked",
+            "panic_detail": detail
+        }),
+        None => error_value("the core panicked".to_string()),
+    }
+}
+
+fn prune_finished_jobs(registry: &mut HashMap<u64, Job>) {
+    let mut done: Vec<(u64, Instant)> = registry
+        .iter()
+        .filter_map(|(&id, job)| match *job.state.lock() {
+            JobState::Done(_, finished_at) => Some((id, finished_at)),
+            JobState::Running => None,
+        })
+        .collect();
+    if done.len() <= MAX_DONE_JOBS {
+        return;
+    }
+    done.sort_by_key(|&(id, at)| (at, id));
+    let remove_count = done.len() - MAX_DONE_JOBS;
+    for (id, _) in done.into_iter().take(remove_count) {
+        registry.remove(&id);
+    }
 }
 
 fn jobs() -> &'static Mutex<HashMap<u64, Job>> {
@@ -91,7 +132,7 @@ where
     let value = match catch_unwind(AssertUnwindSafe(work)) {
         Ok(Ok(value)) => ok_value(value),
         Ok(Err(message)) => error_value(message),
-        Err(_) => error_value("the core panicked".to_string()),
+        Err(payload) => panic_value(payload.as_ref()),
     };
     into_c_string(value.to_string())
 }
@@ -123,22 +164,26 @@ where
     let state = Arc::new(Mutex::new(JobState::Running));
     let id = next_id();
 
-    jobs().lock().insert(
-        id,
-        Job {
-            cancel: cancel.clone(),
-            state: state.clone(),
-        },
-    );
+    {
+        let mut registry = jobs().lock();
+        prune_finished_jobs(&mut registry);
+        registry.insert(
+            id,
+            Job {
+                cancel: cancel.clone(),
+                state: state.clone(),
+            },
+        );
+    }
 
     runtime.spawn(async move {
         let outcome = AssertUnwindSafe(work(cancel)).catch_unwind().await;
         let reply = match outcome {
             Ok(Ok(value)) => ok_value(value),
             Ok(Err(message)) => error_value(message),
-            Err(_) => error_value("the core panicked".to_string()),
+            Err(payload) => panic_value(payload.as_ref()),
         };
-        *state.lock() = JobState::Done(reply);
+        *state.lock() = JobState::Done(reply, Instant::now());
     });
 
     Ok(json!({"job": id}))
@@ -297,7 +342,7 @@ pub extern "C" fn aether_job_poll(id: u64) -> *mut c_char {
         let state = job.state.lock();
         match &*state {
             JobState::Running => Ok(json!({"state": "running"})),
-            JobState::Done(result) => Ok(json!({"state": "done", "result": result})),
+            JobState::Done(result, _) => Ok(json!({"state": "done", "result": result})),
         }
     })
 }
@@ -751,6 +796,7 @@ mod tests {
 
         assert_eq!(result["ok"], json!(false));
         assert_eq!(result["error"], json!("the core panicked"));
+        assert_eq!(result["panic_detail"], json!("the job blew up"));
         take(aether_job_free(id));
     }
 
@@ -866,5 +912,55 @@ mod tests {
         peer.set_nonblocking(true).expect("non-blocking");
         let mut packet = [0u8; 2048];
         assert!(peer.recv_from(&mut packet).is_err());
+    }
+
+    #[test]
+    fn prune_finished_jobs_caps_done_entries_and_keeps_running() {
+        let mut registry = HashMap::new();
+        let base = Instant::now();
+        for id in 1..=130u64 {
+            registry.insert(
+                id,
+                Job {
+                    cancel: crate::api::Cancel::new(),
+                    state: Arc::new(Mutex::new(JobState::Done(
+                        json!({"ok": true}),
+                        base + std::time::Duration::from_millis(id),
+                    ))),
+                },
+            );
+        }
+        for id in 201..=202u64 {
+            registry.insert(
+                id,
+                Job {
+                    cancel: crate::api::Cancel::new(),
+                    state: Arc::new(Mutex::new(JobState::Running)),
+                },
+            );
+        }
+        prune_finished_jobs(&mut registry);
+        assert_eq!(registry.len(), MAX_DONE_JOBS + 2);
+        assert!(!registry.contains_key(&1));
+        assert!(!registry.contains_key(&2));
+        assert!(registry.contains_key(&3));
+        assert!(registry.contains_key(&130));
+        assert!(registry.contains_key(&201));
+        assert!(registry.contains_key(&202));
+    }
+
+    #[test]
+    fn respond_includes_string_panic_detail_and_omits_non_string_payload() {
+        let with_detail = take(respond(|| -> std::result::Result<Value, String> {
+            panic!("sync boom");
+        }));
+        assert_eq!(with_detail["ok"], json!(false));
+        assert_eq!(with_detail["panic_detail"], json!("sync boom"));
+
+        let without_detail = take(respond(|| -> std::result::Result<Value, String> {
+            std::panic::panic_any(42u32);
+        }));
+        assert_eq!(without_detail["ok"], json!(false));
+        assert!(without_detail.get("panic_detail").is_none());
     }
 }
