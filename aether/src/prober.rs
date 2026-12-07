@@ -684,13 +684,13 @@ pub async fn hunt_best_gateway_avoiding(
                         });
                         found += 1;
 
-                        if st.target_successes > 0 && found >= st.target_successes && quiet_until.is_none() {
+                        if !st.quiet_after_first.is_zero() {
+                            quiet_until = Some(Instant::now() + st.quiet_after_first);
+                        }
+
+                        if st.target_successes > 0 && found >= st.target_successes {
                             log::info!("[+] reached target of {} gateways, selecting best", st.target_successes);
-                            if !st.quiet_after_first.is_zero() {
-                                quiet_until = Some(Instant::now() + st.quiet_after_first);
-                            } else {
-                                break;
-                            }
+                            break;
                         }
                     }
                 }

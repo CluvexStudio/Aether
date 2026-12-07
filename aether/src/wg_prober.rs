@@ -227,19 +227,19 @@ pub async fn hunt_wg_endpoints(
                         verified.push(pr);
                         found += 1;
 
-                        if distinct_by_ip(&verified).len() >= want && want > 1 {
+                        let distinct = distinct_by_ip(&verified).len();
+                        if want > 1 && distinct >= want {
                             log::info!("[+] found {want} endpoints on separate addresses");
                             break;
                         }
 
+                        if want == 1 && !st.quiet_after_first.is_zero() {
+                            quiet_until = Some(Instant::now() + st.quiet_after_first);
+                        }
 
-                        if st.target_successes > 0 && found >= st.target_successes && quiet_until.is_none() {
+                        if reached_target(found, distinct, st.target_successes, want) {
                             log::info!("[+] reached target of {} endpoints, selecting best", st.target_successes);
-                            if !st.quiet_after_first.is_zero() {
-                                quiet_until = Some(Instant::now() + st.quiet_after_first);
-                            } else {
-                                break;
-                            }
+                            break;
                         }
                     }
                 }
@@ -269,6 +269,10 @@ pub async fn hunt_wg_endpoints(
     }
 
     Ok(picked.into_iter().take(want).collect())
+}
+
+fn reached_target(found: usize, distinct_ips: usize, target_successes: usize, want: usize) -> bool {
+    target_successes > 0 && found >= target_successes && distinct_ips >= want
 }
 
 fn distinct_by_ip(found: &[WgProbeResult]) -> Vec<WgProbeResult> {
@@ -359,13 +363,15 @@ fn build_wg_candidates(
         }
     };
 
-    let mut anchors: Vec<IpAddr> = Vec::new();
-    let mut pool: Vec<IpAddr> = Vec::new();
+    let mut anchors_v4: Vec<IpAddr> = Vec::new();
+    let mut anchors_v6: Vec<IpAddr> = Vec::new();
+    let mut pool_v4: Vec<IpAddr> = Vec::new();
+    let mut pool_v6: Vec<IpAddr> = Vec::new();
 
     if ip.want_v4() {
         for s in wireguard::wg_seeds_v4() {
             if let Ok(a) = s.parse::<Ipv4Addr>() {
-                anchors.push(IpAddr::V4(a));
+                anchors_v4.push(IpAddr::V4(a));
             }
         }
         let cidr_hosts: Vec<Vec<Ipv4Addr>> = wireguard::wg_prefixes_v4()
@@ -382,7 +388,7 @@ fn build_wg_candidates(
         for i in 0..max_len {
             for hosts in &cidr_hosts {
                 if let Some(a) = hosts.get(i) {
-                    pool.push(IpAddr::V4(*a));
+                    pool_v4.push(IpAddr::V4(*a));
                 }
             }
         }
@@ -391,7 +397,7 @@ fn build_wg_candidates(
     if ip.want_v6() {
         for s in wireguard::WG_SEEDS_V6 {
             if let Ok(a) = s.parse::<Ipv6Addr>() {
-                anchors.push(IpAddr::V6(a));
+                anchors_v6.push(IpAddr::V6(a));
             }
         }
         let per = if st.sample_per_cidr == 0 {
@@ -407,11 +413,31 @@ fn build_wg_candidates(
         for i in 0..max6 {
             for hosts in &cidr6 {
                 if let Some(a) = hosts.get(i) {
-                    pool.push(IpAddr::V6(*a));
+                    pool_v6.push(IpAddr::V6(*a));
                 }
             }
         }
     }
+
+    let interleave = |a: Vec<IpAddr>, b: Vec<IpAddr>| -> Vec<IpAddr> {
+        let mut res = Vec::with_capacity(a.len() + b.len());
+        let mut ia = a.into_iter();
+        let mut ib = b.into_iter();
+        loop {
+            match (ia.next(), ib.next()) {
+                (Some(x), Some(y)) => {
+                    res.push(x);
+                    res.push(y);
+                }
+                (Some(x), None) => res.push(x),
+                (None, Some(y)) => res.push(y),
+                (None, None) => break,
+            }
+        }
+        res
+    };
+    let anchors = interleave(anchors_v4, anchors_v6);
+    let pool = interleave(pool_v4, pool_v6);
 
     let mut out: Vec<(IpAddr, u16)> = Vec::new();
     let mut seen: HashSet<(IpAddr, u16)> = HashSet::new();
@@ -683,5 +709,67 @@ mod tests {
             build_wg_candidates(&strategy, &[2408, 500, 1701, 4500], IpScan::V4, &excluded);
 
         assert!(!candidates.contains(&(peer.ip(), peer.port())));
+    }
+
+    #[test]
+    fn dual_stack_candidates_interleave_ipv4_and_ipv6() {
+        let mut strategy = WgScanMode::Turbo.strategy();
+        strategy.sample_per_cidr = 4;
+        let candidates =
+            build_wg_candidates(&strategy, &[2408, 500, 1701, 4500], IpScan::Both, &HashSet::new());
+
+        let v4_seeds = wireguard::wg_seeds_v4().len();
+        let v6_seeds = wireguard::WG_SEEDS_V6.len();
+        let pairs = v4_seeds.min(v6_seeds);
+        assert!(pairs > 0, "expected both v4 and v6 WireGuard seeds");
+        for i in 0..pairs {
+            assert!(
+                candidates[2 * i].0.is_ipv4(),
+                "slot {} should be IPv4, got {}",
+                2 * i,
+                candidates[2 * i].0
+            );
+            assert!(
+                candidates[2 * i + 1].0.is_ipv6(),
+                "slot {} should be IPv6, got {}",
+                2 * i + 1,
+                candidates[2 * i + 1].0
+            );
+        }
+
+        let after_anchors = v4_seeds + v6_seeds;
+        let pool_head = &candidates[after_anchors..(after_anchors + 8).min(candidates.len())];
+        assert!(pool_head.iter().any(|(ip, _)| ip.is_ipv4()));
+        assert!(pool_head.iter().any(|(ip, _)| ip.is_ipv6()));
+    }
+
+    #[test]
+    fn target_stop_waits_for_distinct_ips_when_multiple_hops_wanted() {
+        let same_ip_hits = vec![
+            result("162.159.192.1", 2408, 20),
+            result("162.159.192.1", 500, 21),
+            result("162.159.192.1", 1701, 22),
+            result("162.159.192.1", 4500, 23),
+            result("162.159.192.1", 854, 24),
+            result("162.159.192.1", 894, 25),
+        ];
+        assert!(!reached_target(
+            same_ip_hits.len(),
+            distinct_by_ip(&same_ip_hits).len(),
+            6,
+            2
+        ));
+
+        let mut two_ips = same_ip_hits;
+        two_ips.push(result("162.159.193.2", 2408, 30));
+        assert!(reached_target(
+            two_ips.len(),
+            distinct_by_ip(&two_ips).len(),
+            6,
+            2
+        ));
+
+        assert!(reached_target(5, 1, 5, 1));
+        assert!(!reached_target(10, 10, 0, 1));
     }
 }
