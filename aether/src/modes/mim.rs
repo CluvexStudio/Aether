@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
 use super::{
-    count_tunnel_end, edge_network, exit_policy_guard, masque_tunnel_mtu, noize_config,
+    count_tunnel_end, edge_prefix, exit_policy_guard, masque_tunnel_mtu, noize_config,
     verified_scan_selected, Listeners, TunnelError, TUNNEL_MTU,
 };
 use crate::error::{AetherError, Result};
@@ -49,7 +49,7 @@ fn masque_verified_ladder(outer: SocketAddr, count: usize) -> Vec<SocketAddr> {
 
     let mut out: Vec<SocketAddr> = Vec::new();
     let mut seen: HashSet<SocketAddr> = HashSet::new();
-    let outer_network = edge_network(outer.ip());
+    let outer_network = edge_prefix(outer.ip());
 
     let verified: Vec<IpAddr> = prober::MASQUE_VERIFIED_GATEWAYS
         .iter()
@@ -66,7 +66,7 @@ fn masque_verified_ladder(outer: SocketAddr, count: usize) -> Vec<SocketAddr> {
 
     for ip in verified
         .iter()
-        .filter(|ip| edge_network(**ip) != outer_network)
+        .filter(|ip| edge_prefix(**ip) != outer_network)
     {
         push(&mut out, &mut seen, *ip, MASQUE_INNER_PORT);
     }
@@ -185,8 +185,9 @@ async fn run_masque_in_masque(
         .filter(|candidate| candidate.ip() != peer.ip())
     {
         let (inner_datagram, inner_mtu) = mim_inner_budget(outer_mtu, inner_peer, h2);
+        let headers = if inner_peer.is_ipv4() { 28 } else { 48 };
 
-        if !h2 && inner_datagram + 28 > outer_mtu {
+        if !h2 && inner_datagram + headers > outer_mtu {
             log::warn!(
                 "[-] the outer link carries {outer_mtu} bytes, too little for an inner quic \
                  datagram; raise AETHER_MASQUE_MTU or use --h2 for both hops"
@@ -207,7 +208,7 @@ async fn run_masque_in_masque(
             Hop {
                 peer: forwarder,
                 ech: None,
-                noize: noize_config(),
+                noize: crate::noize::NoizeConfig::off(),
                 h2,
                 mtu: inner_mtu,
                 datagram: inner_datagram,
@@ -462,8 +463,8 @@ mod tests {
 
         let first = candidates[0];
         assert_ne!(
-            edge_network(first.ip()),
-            edge_network(outer.ip()),
+            edge_prefix(first.ip()),
+            edge_prefix(outer.ip()),
             "the first inner candidate must leave the outer range"
         );
 

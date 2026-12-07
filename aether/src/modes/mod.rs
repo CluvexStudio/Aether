@@ -136,18 +136,21 @@ pub(crate) fn env_value(key: &str) -> Option<String> {
 }
 
 pub(crate) fn install_netstack_panic_guard() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let from_netstack = info
-            .location()
-            .map(|l| l.file().contains("smoltcp"))
-            .unwrap_or(false);
-        if from_netstack {
-            log::debug!("[netstack] recovered from a malformed segment: {info}");
-        } else {
-            default_hook(info);
-        }
-    }));
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let from_netstack = info
+                .location()
+                .map(|l| l.file().contains("smoltcp"))
+                .unwrap_or(false);
+            if from_netstack {
+                log::debug!("[netstack] recovered from a malformed segment: {info}");
+            } else {
+                default_hook(info);
+            }
+        }));
+    });
 }
 
 fn team_endpoint() -> Option<SocketAddr> {
@@ -192,16 +195,6 @@ async fn exit_policy_guard(
     }
 }
 
-fn edge_network(ip: IpAddr) -> Option<[u8; 3]> {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            Some([octets[0], octets[1], octets[2]])
-        }
-        IpAddr::V6(_) => None,
-    }
-}
-
 fn verified_scan_selected(settings: &Option<(String, prober::IpScan)>) -> bool {
     let named = match settings {
         Some((mode, _)) => mode.clone(),
@@ -210,15 +203,34 @@ fn verified_scan_selected(settings: &Option<(String, prober::IpScan)>) -> bool {
     prober::ScanMode::parse(&named) == prober::ScanMode::Verified
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgePrefix {
+    V4([u8; 3]),
+    V6([u16; 3]),
+}
+
+fn edge_prefix(ip: IpAddr) -> EdgePrefix {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            EdgePrefix::V4([octets[0], octets[1], octets[2]])
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            EdgePrefix::V6([segs[0], segs[1], segs[2]])
+        }
+    }
+}
+
 fn spread_hops(found: &mut [SocketAddr]) {
     if found.len() < 2 {
         return;
     }
     let first = found[0];
-    let network = edge_network(first.ip());
+    let network = edge_prefix(first.ip());
     if let Some(other) = found
         .iter()
-        .position(|peer| edge_network(peer.ip()) != network)
+        .position(|peer| edge_prefix(peer.ip()) != network)
     {
         if other >= 1 {
             found.swap(1, other);
@@ -382,11 +394,30 @@ mod tests {
         ];
         spread_hops(&mut found);
 
-        assert_eq!(edge_network(found[0].ip()), Some([162, 159, 192]));
+        assert_eq!(edge_prefix(found[0].ip()), EdgePrefix::V4([162, 159, 192]));
         assert_ne!(
-            edge_network(found[1].ip()),
-            edge_network(found[0].ip()),
+            edge_prefix(found[1].ip()),
+            edge_prefix(found[0].ip()),
             "the second hop must sit in another range"
+        );
+    }
+
+    #[test]
+    fn spreading_hops_puts_a_different_ipv6_slash48_second() {
+        let mut found: Vec<SocketAddr> = vec![
+            "[2606:4700:d0:1::1]:2408".parse().unwrap(),
+            "[2606:4700:d0:9::2]:2408".parse().unwrap(),
+            "[2606:4700:d1::1]:2408".parse().unwrap(),
+        ];
+        spread_hops(&mut found);
+
+        assert_eq!(
+            edge_prefix(found[0].ip()),
+            EdgePrefix::V6([0x2606, 0x4700, 0x00d0])
+        );
+        assert_eq!(
+            edge_prefix(found[1].ip()),
+            EdgePrefix::V6([0x2606, 0x4700, 0x00d1])
         );
     }
 }

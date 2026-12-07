@@ -186,7 +186,7 @@ pub async fn report_through_socks(proxy: SocketAddr, what: &str) -> Option<Exit>
 
     let started = std::time::Instant::now();
     let body = client
-        .get(format!("http://{TRACE_HOST}{TRACE_PATH}"))
+        .get(format!("https://{TRACE_HOST}{TRACE_PATH}"))
         .send()
         .await
         .ok()?
@@ -197,6 +197,16 @@ pub async fn report_through_socks(proxy: SocketAddr, what: &str) -> Option<Exit>
     let exit = parse_exit(&body, started.elapsed());
     log::info!("[+] {what} exit: {}", exit.describe());
     Some(exit)
+}
+
+fn trace_complete(buf: &[u8]) -> bool {
+    if buf.len() > 8192 {
+        return true;
+    }
+    let text = String::from_utf8_lossy(buf);
+    // Only inspect newline-terminated lines so a TCP split mid-field cannot break early.
+    let done = text.rsplit_once('\n').map_or("", |(head, _)| head);
+    parse_trace(done).is_some() && field(done, "warp").is_some()
 }
 
 async fn read_trace(stack: &StackHandle) -> Result<String> {
@@ -213,7 +223,7 @@ async fn read_trace(stack: &StackHandle) -> Result<String> {
         let mut buf = Vec::new();
         while let Some(chunk) = from_stack.recv().await {
             buf.extend_from_slice(&chunk);
-            if buf.len() > 8192 || parse_trace(&String::from_utf8_lossy(&buf)).is_some() {
+            if trace_complete(&buf) {
                 break;
             }
         }
@@ -262,17 +272,47 @@ fn verdict(policy: &Policy, country: Option<String>) -> Result<()> {
     Err(AetherError::from(ExitLocationError::Unsatisfied(loc)))
 }
 
+const MAX_CONSECUTIVE_WATCH_FAILS: u32 = 3;
+
+fn watch_step(
+    policy: &Policy,
+    outcome: Result<String>,
+    consecutive_fails: &mut u32,
+) -> Option<AetherError> {
+    match outcome {
+        Ok(loc) if policy.accepts(&loc) => {
+            *consecutive_fails = 0;
+            log::debug!("exit location is still {loc}");
+            None
+        }
+        Ok(loc) => {
+            log::warn!("[-] exit location changed to {loc}; reconnecting");
+            Some(AetherError::from(ExitLocationError::Changed(loc)))
+        }
+        Err(e) => {
+            *consecutive_fails = consecutive_fails.saturating_add(1);
+            log::debug!(
+                "exit location check did not answer ({consecutive_fails}/{MAX_CONSECUTIVE_WATCH_FAILS}): {e}"
+            );
+            if *consecutive_fails >= MAX_CONSECUTIVE_WATCH_FAILS {
+                log::warn!(
+                    "[-] exit location unreadable {consecutive_fails} times in a row; reconnecting"
+                );
+                Some(AetherError::from(ExitLocationError::Unreadable))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub async fn watch(stack: &StackHandle, policy: &Policy) -> AetherError {
+    let mut consecutive_fails: u32 = 0;
     loop {
         tokio::time::sleep(policy.interval()).await;
 
-        match lookup(stack).await {
-            Ok(loc) if policy.accepts(&loc) => log::debug!("exit location is still {loc}"),
-            Ok(loc) => {
-                log::warn!("[-] exit location changed to {loc}; reconnecting");
-                return AetherError::from(ExitLocationError::Changed(loc.to_string()));
-            }
-            Err(e) => log::debug!("exit location check did not answer: {e}"),
+        if let Some(err) = watch_step(policy, lookup(stack).await, &mut consecutive_fails) {
+            return err;
         }
     }
 }
@@ -355,6 +395,67 @@ mod tests {
         let body = "fl=117f35\nh=www.cloudflare.com\nip=1.2.3.4\ncolo=FRA\nloc=DE\nwarp=off\n";
         assert_eq!(parse_trace(body).as_deref(), Some("DE"));
         assert!(parse_trace("colo=FRA\nwarp=off\n").is_none());
+    }
+
+    #[test]
+    fn trace_complete_waits_for_newline_terminated_fields() {
+        assert!(!trace_complete(b"loc=DE\nwarp=o"));
+        assert!(!trace_complete(b"loc=DE\nwarp=on"));
+        assert!(!trace_complete(b"warp=on\nloc=DE"));
+        assert!(trace_complete(b"loc=DE\nwarp=on\n"));
+        assert!(trace_complete(b"loc=DE\r\nwarp=on\r\n"));
+        assert!(trace_complete(&vec![b'x'; 8193]));
+    }
+
+    #[test]
+    fn watch_reconnects_after_three_consecutive_failures_and_resets_on_success() {
+        let policy = Policy::parse("!IR").expect("a policy");
+        let mut fails = 0;
+
+        assert!(watch_step(
+            &policy,
+            Err(AetherError::from(ExitLocationError::Timeout)),
+            &mut fails
+        )
+        .is_none());
+        assert_eq!(fails, 1);
+
+        assert!(watch_step(
+            &policy,
+            Err(AetherError::from(ExitLocationError::Timeout)),
+            &mut fails
+        )
+        .is_none());
+        assert_eq!(fails, 2);
+
+        assert!(watch_step(&policy, Ok("DE".into()), &mut fails).is_none());
+        assert_eq!(fails, 0);
+
+        for expected in 1..MAX_CONSECUTIVE_WATCH_FAILS {
+            assert!(watch_step(
+                &policy,
+                Err(AetherError::from(ExitLocationError::Timeout)),
+                &mut fails
+            )
+            .is_none());
+            assert_eq!(fails, expected);
+        }
+
+        let err = watch_step(
+            &policy,
+            Err(AetherError::from(ExitLocationError::Timeout)),
+            &mut fails
+        );
+        assert!(matches!(
+            err,
+            Some(AetherError::ExitLocation(ExitLocationError::Unreadable))
+        ));
+
+        let changed = watch_step(&policy, Ok("IR".into()), &mut fails);
+        assert!(matches!(
+            changed,
+            Some(AetherError::ExitLocation(ExitLocationError::Changed(loc))) if loc == "IR"
+        ));
     }
 }
 
