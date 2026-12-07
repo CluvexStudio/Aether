@@ -22,6 +22,7 @@ pub mod noize;
 pub mod prober;
 mod prompt;
 mod provision;
+pub mod proxy_guard;
 pub mod psiphon;
 pub mod quic;
 mod relay;

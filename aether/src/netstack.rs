@@ -388,6 +388,27 @@ pub struct NetStack {
     tcp_limits: TcpLimits,
 }
 
+fn alloc_unused_port(p: &mut u16, sockets: &SocketSet<'_>) -> u16 {
+    let mut active = std::collections::HashSet::new();
+    for (_, sock) in sockets.iter() {
+        match sock {
+            smoltcp::socket::Socket::Tcp(t) => {
+                if let Some(ep) = t.local_endpoint() {
+                    active.insert(ep.port);
+                }
+            }
+            smoltcp::socket::Socket::Udp(u) => {
+                let port = u.endpoint().port;
+                if port != 0 {
+                    active.insert(port);
+                }
+            }
+            _ => {}
+        }
+    }
+    crate::proxy_guard::alloc_free_port(p, &active).unwrap_or_else(|| alloc_port(p))
+}
+
 fn strip_cidr(s: &str) -> &str {
     match s.split_once('/') {
         Some((ip, _)) => ip,
@@ -676,7 +697,7 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
             socket.set_keep_alive(Some(smol_duration(keepalive)));
             socket.set_timeout(Some(smol_duration(keepalive.saturating_mul(3))));
 
-            let local_port = alloc_port(&mut s.next_port);
+            let local_port = alloc_unused_port(&mut s.next_port, &s.sockets);
             let remote = to_ip_endpoint(dst);
 
             if let Err(e) = socket.connect(s.iface.context(), remote, local_port) {
@@ -713,7 +734,7 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
             let tx_buf = udp::PacketBuffer::new(tx_meta, vec![0u8; udp_buf()]);
             let mut socket = udp::Socket::new(rx_buf, tx_buf);
 
-            let local_port = alloc_port(&mut s.next_port);
+            let local_port = alloc_unused_port(&mut s.next_port, &s.sockets);
             if let Err(e) = socket.bind(local_port) {
                 let _ = resp.send(Err(format!("bind: {e:?}")));
                 return;
