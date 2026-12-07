@@ -366,6 +366,13 @@ Routing (which traffic goes where):
                            block is checked first, then direct, otherwise the
                            tunnel is used
 
+Local DNS & Fake-IP:
+  --dns-listen <ip:port>   serve local UDP+TCP DNS queries through the tunnel with
+                           routing policy enforcement (off by default)
+  --dns-fakeip             reply to proxied A queries on --dns-listen with synthetic
+                           Fake-IPs (0ms lookup) and reverse-map back to domains
+  --dns-fakeip-cidr <cidr> IPv4 CIDR pool for --dns-fakeip (default 198.18.0.0/15)
+
 Config files:
   --config <path>          base identity config path (default aether.toml)
   --wg-config <path>       identity config path for WireGuard
@@ -561,6 +568,9 @@ Environment variables:
                                    take to open (default 30)
   AETHER_REPROVISION               0 to stop replacing an identity Cloudflare has
                                    refused with a freshly registered one
+  AETHER_DNS_LISTEN                --dns-listen
+  AETHER_DNS_FAKEIP                1 for --dns-fakeip
+  AETHER_DNS_FAKEIP_CIDR           --dns-fakeip-cidr
   RUST_LOG                         standard rust log filter; overrides --log-level
 
 After startup the proxy is at the address --bind names, 127.0.0.1:1819 by
@@ -761,6 +771,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--perf" => set("AETHER_PERF_PROFILE", next_value!()),
             "--log-level" => set("AETHER_LOG_LEVEL", next_value!()),
             "--verbose" => set("AETHER_LOG_LEVEL", "debug"),
+            "--dns-listen" => set("AETHER_DNS_LISTEN", next_value!()),
+            "--dns-fakeip" => set("AETHER_DNS_FAKEIP", "1"),
+            "--dns-fakeip-cidr" => set("AETHER_DNS_FAKEIP_CIDR", next_value!()),
 
             other => {
                 return Err(CliError::UnknownOption(other.to_string()).into());

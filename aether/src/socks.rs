@@ -862,6 +862,13 @@ async fn handle_connect(
     target: Target,
     port: u16,
 ) -> Result<()> {
+    let target = match target {
+        Target::Ip(ip) => match crate::local_dns::fakeip_lookup(ip) {
+            Some(domain) => Target::Domain(domain),
+            None => Target::Ip(ip),
+        },
+        other => other,
+    };
     let mut head = Vec::new();
     let mut replied = false;
     let mut named: Option<String> = None;
@@ -1098,6 +1105,8 @@ where
     let in_flight = Arc::new(Semaphore::new(DNS_MAX_IN_FLIGHT));
 
     let mut client: Option<SocketAddr> = None;
+    let mut fake_rev: std::collections::HashMap<SocketAddr, IpAddr> =
+        std::collections::HashMap::new();
     let mut refused: u64 = 0;
     let mut dropped_udp: u64 = 0;
     let mut cbuf = vec![0u8; 65535];
@@ -1576,6 +1585,8 @@ async fn handle_udp_associate(
     let direct_relay = crate::egress::udp_bind("0.0.0.0:0".parse().expect("a wildcard address"))?;
 
     let mut client: Option<SocketAddr> = None;
+    let mut fake_rev: std::collections::HashMap<SocketAddr, IpAddr> =
+        std::collections::HashMap::new();
     let mut refused: u64 = 0;
     let mut cbuf = vec![0u8; 65535];
     let mut dbuf = vec![0u8; 65535];
@@ -1600,6 +1611,13 @@ async fn handle_udp_associate(
                     client = Some(from);
                 }
                 if let Some((dst, payload)) = parse_udp_request(&cbuf[..n]) {
+                    let (dst, fake_src_ip) = match dst {
+                        Target::Ip(ip) => match crate::local_dns::fakeip_lookup(ip) {
+                            Some(domain) => (Target::Domain(domain), Some(ip)),
+                            None => (Target::Ip(ip), None),
+                        },
+                        other => (other, None),
+                    };
                     let dst_port = payload.0;
 
                     match routes().decide(host_of(&dst), dst_port) {
@@ -1624,6 +1642,11 @@ async fn handle_udp_associate(
                                     );
                                 }
                                 Some(addr) => {
+                                    if let Some(fake_ip) = fake_src_ip {
+                                        if fake_rev.len() < 512 || fake_rev.contains_key(&addr) {
+                                            fake_rev.insert(addr, fake_ip);
+                                        }
+                                    }
                                     log::trace!("[route] direct udp {dst}:{dst_port}");
                                     let _ = direct_relay.send_to(&payload.1, addr).await;
                                 }
@@ -1643,6 +1666,11 @@ async fn handle_udp_associate(
                             }
                         }
                     };
+                    if let Some(fake_ip) = fake_src_ip {
+                        if fake_rev.len() < 512 || fake_rev.contains_key(&dst) {
+                            fake_rev.insert(dst, fake_ip);
+                        }
+                    }
                     let _ = sender.send_to(dst, payload.1).await;
                 }
             }
@@ -1650,7 +1678,11 @@ async fn handle_udp_associate(
             maybe = from_stack.recv() => {
                 let (src, data) = match maybe { Some(v) => v, None => break };
                 if let Some(c) = client {
-                    let pkt = build_udp_reply(src, &data);
+                    let reply_src = fake_rev
+                        .get(&src)
+                        .map(|&fake_ip| SocketAddr::new(fake_ip, src.port()))
+                        .unwrap_or(src);
+                    let pkt = build_udp_reply(reply_src, &data);
                     let _ = relay.send_to(&pkt, c).await;
                 }
             }
@@ -1658,7 +1690,11 @@ async fn handle_udp_associate(
             r = direct_relay.recv_from(&mut dbuf) => {
                 let (n, from) = match r { Ok(v) => v, Err(_) => continue };
                 if let Some(c) = client {
-                    let pkt = build_udp_reply(from, &dbuf[..n]);
+                    let reply_src = fake_rev
+                        .get(&from)
+                        .map(|&fake_ip| SocketAddr::new(fake_ip, from.port()))
+                        .unwrap_or(from);
+                    let pkt = build_udp_reply(reply_src, &dbuf[..n]);
                     let _ = relay.send_to(&pkt, c).await;
                 }
             }
@@ -2706,8 +2742,12 @@ where
             return Ok(());
         }
         Action::Direct => {
-            log::debug!("[route] direct http {}:{}", request.authority, request.port);
-            return relay_http_direct(sock, &request, &head, &early).await;
+            let direct_host = match &target {
+                Target::Domain(domain) => domain.as_str(),
+                Target::Ip(_) => request.authority.as_str(),
+            };
+            log::debug!("[route] direct http {direct_host}:{}", request.port);
+            return relay_http_direct(sock, direct_host, &request, &head, &early).await;
         }
         Action::Proxy => {}
     }
@@ -2926,7 +2966,10 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
     };
 
     let target = match request.authority.parse::<IpAddr>() {
-        Ok(ip) => Target::Ip(ip),
+        Ok(ip) => match crate::local_dns::fakeip_lookup(ip) {
+            Some(domain) => Target::Domain(domain),
+            None => Target::Ip(ip),
+        },
         Err(_) => Target::Domain(request.authority.clone()),
     };
 
@@ -2939,8 +2982,12 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
             return Ok(());
         }
         Action::Direct => {
-            log::debug!("[route] direct http {}:{}", request.authority, request.port);
-            return relay_http_direct(sock, &request, &head, &early).await;
+            let direct_host = match &target {
+                Target::Domain(domain) => domain.as_str(),
+                Target::Ip(_) => request.authority.as_str(),
+            };
+            log::debug!("[route] direct http {direct_host}:{}", request.port);
+            return relay_http_direct(sock, direct_host, &request, &head, &early).await;
         }
         Action::Proxy => match open_tunneled(&stack, target, request.port).await {
             Ok(channel) => channel,
@@ -2983,6 +3030,7 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
 
 async fn relay_http_direct(
     mut sock: TcpStream,
+    host: &str,
     request: &HttpRequestLine,
     head: &[u8],
     early: &[u8],
@@ -2990,16 +3038,13 @@ async fn relay_http_direct(
     let client = sock.peer_addr()?.ip();
     let upstream = tokio::time::timeout(
         DIRECT_CONNECT_TIMEOUT,
-        connect_direct(&request.authority, request.port, client),
+        connect_direct(host, request.port, client),
     )
     .await
     .unwrap_or_else(|_| {
         Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!(
-                "direct connect to {}:{} timed out",
-                request.authority, request.port
-            ),
+            format!("direct connect to {host}:{} timed out", request.port),
         ))
     });
 

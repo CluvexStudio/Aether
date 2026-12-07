@@ -14,6 +14,7 @@ pub mod ffi;
 pub mod fragment;
 pub mod https;
 pub mod lastconn;
+pub mod local_dns;
 pub mod masque;
 pub mod masque_h2;
 mod modes;
