@@ -157,7 +157,7 @@ where
     F: Fn(SocketAddr) -> A,
     A: Future<Output = io::Result<T>>,
 {
-    let mut waiting = addresses.into_iter();
+    let mut waiting = addresses.into_iter().peekable();
     let mut attempts = FuturesUnordered::new();
     let mut last_error = None;
     loop {
@@ -171,16 +171,18 @@ where
                 }
             }
         }
+        let has_waiting = waiting.peek().is_some();
         tokio::select! {
             Some(outcome) = attempts.next() => match outcome {
                 Ok(stream) => return Ok(stream),
-                // A failed attempt makes way for the next one at once.
                 Err(error) => {
                     last_error = Some(error);
                     attempts.extend(waiting.next().map(&connect));
                 }
             },
-            _ = tokio::time::sleep(delay) => attempts.extend(waiting.next().map(&connect)),
+            _ = tokio::time::sleep(delay), if has_waiting => {
+                attempts.extend(waiting.next().map(&connect));
+            }
         }
     }
 }
