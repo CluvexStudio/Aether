@@ -843,16 +843,33 @@ fn sniff_window() -> Duration {
     Duration::from_millis(ms)
 }
 
-async fn read_sniff_head(sock: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut head = vec![0u8; crate::sniff::PEEK_BUDGET];
-    match tokio::time::timeout(sniff_window(), sock.read(&mut head)).await {
-        Ok(Ok(0)) => None,
-        Ok(Ok(read)) => {
-            head.truncate(read);
-            Some(head)
+async fn read_sniff_head(sock: &mut TcpStream, head: &mut Vec<u8>) -> bool {
+    let deadline = tokio::time::Instant::now() + sniff_window();
+    let mut scratch = [0u8; 2048];
+    loop {
+        if !head.is_empty()
+            && crate::sniff::stream_read_state(head) == crate::sniff::StreamReadState::Ready
+        {
+            return true;
         }
-        Ok(Err(_)) => None,
-        Err(_) => Some(Vec::new()),
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return true;
+        }
+        let max_read = (crate::sniff::PEEK_BUDGET.saturating_sub(head.len())).min(scratch.len());
+        if max_read == 0 {
+            return true;
+        }
+        match tokio::time::timeout(remain, sock.read(&mut scratch[..max_read])).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return !head.is_empty(),
+            Ok(Ok(read)) => {
+                head.extend_from_slice(&scratch[..read]);
+                if crate::sniff::stream_read_state(head) == crate::sniff::StreamReadState::Ready {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
     }
 }
 
@@ -870,10 +887,9 @@ async fn handle_connect(
         reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
         replied = true;
 
-        head = match read_sniff_head(&mut sock).await {
-            Some(bytes) => bytes,
-            None => return Ok(()),
-        };
+        if !read_sniff_head(&mut sock, &mut head).await {
+            return Ok(());
+        }
 
         if head.is_empty() {
             log::trace!("[route] {target}:{port} sent nothing to read a name from");
@@ -911,7 +927,9 @@ async fn handle_connect(
             match open_through_gateway(&stack, proxy, &authority, port).await {
                 Ok(conn) => conn,
                 Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
-                    let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    if !replied {
+                        let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    }
                     return Err(refused);
                 }
                 Err(e) => {
@@ -919,7 +937,9 @@ async fn handle_connect(
                     let ip = match resolve(&stack, target).await {
                         Ok(ip) => ip,
                         Err(e) => {
-                            let _ = reply(&mut sock, REP_GENERAL).await;
+                            if !replied {
+                                let _ = reply(&mut sock, REP_GENERAL).await;
+                            }
                             return Err(e);
                         }
                     };
@@ -930,7 +950,9 @@ async fn handle_connect(
                             (sender, from_stack, Vec::new())
                         }
                         Err(e) => {
-                            let _ = reply(&mut sock, REP_GENERAL).await;
+                            if !replied {
+                                let _ = reply(&mut sock, REP_GENERAL).await;
+                            }
                             return Err(e);
                         }
                     }
@@ -941,7 +963,9 @@ async fn handle_connect(
             let ip = match resolve(&stack, target).await {
                 Ok(ip) => ip,
                 Err(e) => {
-                    let _ = reply(&mut sock, REP_GENERAL).await;
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
                     return Err(e);
                 }
             };
@@ -953,7 +977,9 @@ async fn handle_connect(
                     (sender, from_stack, Vec::new())
                 }
                 Err(e) => {
-                    let _ = reply(&mut sock, REP_GENERAL).await;
+                    if !replied {
+                        let _ = reply(&mut sock, REP_GENERAL).await;
+                    }
                     return Err(e);
                 }
             }
@@ -1602,7 +1628,13 @@ async fn handle_udp_associate(
                 if let Some((dst, payload)) = parse_udp_request(&cbuf[..n]) {
                     let dst_port = payload.0;
 
-                    match routes().decide(host_of(&dst), dst_port) {
+                    let udp_host = if sniff_enabled() && routes().has_domain_rules() {
+                        crate::sniff::quic_sni(&payload.1)
+                    } else {
+                        None
+                    };
+
+                    match decide_route(routes(), &dst, udp_host.as_deref(), dst_port) {
                         Action::Block => {
                             log::debug!("[route] block udp {dst}:{dst_port}");
                             continue;
@@ -2930,24 +2962,55 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         Err(_) => Target::Domain(request.authority.clone()),
     };
 
-    let channel = match routes().decide(host_of(&target), request.port) {
+    let mut connect_replied = false;
+    let mut sniffed_head = Vec::new();
+    let mut http_sniff_host: Option<String> = None;
+
+    if request.rewritten.is_none()
+        && matches!(target, Target::Ip(_))
+        && sniff_enabled()
+        && routes().has_domain_rules()
+    {
+        sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await?;
+        connect_replied = true;
+
+        let mut combined = early.clone();
+        if !read_sniff_head(&mut sock, &mut combined).await {
+            return Ok(());
+        }
+        if !combined.is_empty() {
+            http_sniff_host = crate::sniff::hostname(&combined);
+        }
+        sniffed_head = combined;
+    }
+    let early = if connect_replied { Vec::new() } else { early };
+
+    let channel = match decide_route(routes(), &target, http_sniff_host.as_deref(), request.port) {
         Action::Block => {
             log::debug!("[route] block http {}:{}", request.authority, request.port);
-            let _ = sock
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                .await;
+            if !connect_replied {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
             return Ok(());
         }
         Action::Direct => {
             log::debug!("[route] direct http {}:{}", request.authority, request.port);
+            if connect_replied {
+                return handle_direct(sock, target, request.port, sniffed_head, true).await;
+            }
             return relay_http_direct(sock, &request, &head, &early).await;
         }
         Action::Proxy => match open_tunneled(&stack, target, request.port).await {
             Ok(channel) => channel,
             Err(error) => {
-                let _ = sock
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                    .await;
+                if !connect_replied {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
                 return Err(error);
             }
         },
@@ -2960,7 +3023,7 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         .as_deref()
         .map(|line| forwarded_head(line, &text).into_bytes());
 
-    if request.rewritten.is_none() {
+    if request.rewritten.is_none() && !connect_replied {
         sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
     }
@@ -2972,6 +3035,9 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         if sender.send(bytes).await.is_err() {
             return Ok(());
         }
+    }
+    if !sniffed_head.is_empty() && sender.send(sniffed_head).await.is_err() {
+        return Ok(());
     }
     if !early.is_empty() && sender.send(early).await.is_err() {
         return Ok(());
@@ -3256,12 +3322,12 @@ mod sniff_route_tests {
         });
 
         let (mut server, _) = listener.accept().await.unwrap();
-        let head = read_sniff_head(&mut server).await;
+        let mut head = Vec::new();
+        let ok = read_sniff_head(&mut server, &mut head).await;
         crate::settings::remove("AETHER_ROUTE_SNIFF_MS");
 
-        assert_eq!(
-            head,
-            Some(Vec::new()),
+        assert!(
+            ok && head.is_empty(),
             "a client that waits for a greeting must not be treated as gone"
         );
         quiet.abort();
@@ -3278,7 +3344,8 @@ mod sniff_route_tests {
         });
 
         let (mut server, _) = listener.accept().await.unwrap();
-        assert_eq!(read_sniff_head(&mut server).await, None);
+        let mut head = Vec::new();
+        assert!(!read_sniff_head(&mut server, &mut head).await);
     }
 
     #[test]
