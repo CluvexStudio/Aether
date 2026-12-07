@@ -36,7 +36,7 @@ env_logger = "0.11"
 thiserror = "2"
 anyhow = "1"
 futures = "0.3"
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-ipv4-fragmentation", "socket-tcp", "socket-tcp-cubic", "socket-udp"] }
 boringtun = "0.7"
 x25519-dalek = "2.0.1"
 blake2 = "0.10"

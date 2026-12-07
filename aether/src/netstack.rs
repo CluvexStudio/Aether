@@ -388,6 +388,51 @@ pub struct NetStack {
     tcp_limits: TcpLimits,
 }
 
+const EPHEMERAL_PORT_MIN: u16 = 49152;
+const EPHEMERAL_PORT_MAX: u16 = 65000;
+const EPHEMERAL_PORT_COUNT: usize = (EPHEMERAL_PORT_MAX - EPHEMERAL_PORT_MIN) as usize + 1;
+
+fn socket_local_port(sock: &smoltcp::socket::Socket<'_>) -> Option<u16> {
+    match sock {
+        smoltcp::socket::Socket::Tcp(t) => t.local_endpoint().map(|ep| ep.port),
+        smoltcp::socket::Socket::Udp(u) => match u.endpoint().port {
+            0 => None,
+            port => Some(port),
+        },
+    }
+}
+
+fn alloc_unused_port(p: &mut u16, sockets: &SocketSet<'_>) -> Option<u16> {
+    let first = alloc_port(p);
+    let mut occupied = false;
+    let mut bound_count = 0usize;
+    for (_, sock) in sockets.iter() {
+        if let Some(port) = socket_local_port(sock) {
+            bound_count += 1;
+            if port == first {
+                occupied = true;
+            }
+        }
+    }
+    if !occupied {
+        return Some(first);
+    }
+
+    let mut active = std::collections::HashSet::with_capacity(bound_count);
+    for (_, sock) in sockets.iter() {
+        if let Some(port) = socket_local_port(sock) {
+            active.insert(port);
+        }
+    }
+    for _ in 1..EPHEMERAL_PORT_COUNT {
+        let candidate = alloc_port(p);
+        if !active.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn strip_cidr(s: &str) -> &str {
     match s.split_once('/') {
         Some((ip, _)) => ip,
@@ -549,8 +594,16 @@ fn spawn_with_limits(
 }
 
 fn alloc_port(p: &mut u16) -> u16 {
-    let port = *p;
-    *p = if port >= 65000 { 49152 } else { port + 1 };
+    let port = if *p < EPHEMERAL_PORT_MIN || *p > EPHEMERAL_PORT_MAX {
+        EPHEMERAL_PORT_MIN
+    } else {
+        *p
+    };
+    *p = if port >= EPHEMERAL_PORT_MAX {
+        EPHEMERAL_PORT_MIN
+    } else {
+        port + 1
+    };
     port
 }
 
@@ -668,6 +721,10 @@ async fn sleep_opt(delay: Option<std::time::Duration>) {
 fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
     match cmd {
         Cmd::OpenTcp { dst, resp } => {
+            let Some(local_port) = alloc_unused_port(&mut s.next_port, &s.sockets) else {
+                let _ = resp.send(Err("ephemeral ports exhausted".into()));
+                return;
+            };
             let rx_buf = tcp::SocketBuffer::new(vec![0u8; tcp_rx_buf()]);
             let tx_buf = tcp::SocketBuffer::new(vec![0u8; tcp_tx_buf()]);
             let mut socket = tcp::Socket::new(rx_buf, tx_buf);
@@ -676,7 +733,6 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
             socket.set_keep_alive(Some(smol_duration(keepalive)));
             socket.set_timeout(Some(smol_duration(keepalive.saturating_mul(3))));
 
-            let local_port = alloc_port(&mut s.next_port);
             let remote = to_ip_endpoint(dst);
 
             if let Err(e) = socket.connect(s.iface.context(), remote, local_port) {
@@ -707,13 +763,16 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
             );
         }
         Cmd::OpenUdp { resp } => {
+            let Some(local_port) = alloc_unused_port(&mut s.next_port, &s.sockets) else {
+                let _ = resp.send(Err("ephemeral ports exhausted".into()));
+                return;
+            };
             let rx_meta = vec![udp::PacketMetadata::EMPTY; udp_meta()];
             let tx_meta = vec![udp::PacketMetadata::EMPTY; udp_meta()];
             let rx_buf = udp::PacketBuffer::new(rx_meta, vec![0u8; udp_buf()]);
             let tx_buf = udp::PacketBuffer::new(tx_meta, vec![0u8; udp_buf()]);
             let mut socket = udp::Socket::new(rx_buf, tx_buf);
 
-            let local_port = alloc_port(&mut s.next_port);
             if let Err(e) = socket.bind(local_port) {
                 let _ = resp.send(Err(format!("bind: {e:?}")));
                 return;
@@ -1413,5 +1472,52 @@ mod tests {
             "everything past the channel capacity is dropped"
         );
         assert_eq!(outbound_rx.len(), 2, "the channel keeps what fits");
+    }
+
+    fn bound_udp(port: u16) -> udp::Socket<'static> {
+        let rx = udp::PacketBuffer::new(Vec::new(), Vec::new());
+        let tx = udp::PacketBuffer::new(Vec::new(), Vec::new());
+        let mut sock = udp::Socket::new(rx, tx);
+        sock.bind(port).expect("udp bind");
+        sock
+    }
+
+    #[test]
+    fn alloc_unused_port_skips_occupied_wraps_around_and_detects_exhaustion() {
+        let mut device = StackDevice::new(1400);
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ip),
+            &mut device,
+            Instant::now(),
+        );
+        apply_addrs(&mut iface, Some((Ipv4Addr::new(198, 18, 0, 1), 32)), None);
+
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut tcp_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(Vec::new()),
+            tcp::SocketBuffer::new(Vec::new()),
+        );
+        tcp_sock
+            .connect(
+                iface.context(),
+                IpEndpoint::new(IpAddress::Ipv4(Ipv4Addr::new(93, 184, 216, 34)), 80),
+                65000,
+            )
+            .expect("tcp connect");
+        sockets.add(tcp_sock);
+        sockets.add(bound_udp(49152));
+
+        let mut next_port = 64999;
+        assert_eq!(alloc_unused_port(&mut next_port, &sockets), Some(64999));
+        // 65000 (TCP) and 49152 (UDP) are occupied; allocation wraps around to 49153.
+        assert_eq!(alloc_unused_port(&mut next_port, &sockets), Some(49153));
+        assert_eq!(next_port, 49154);
+
+        let mut full = SocketSet::new(Vec::with_capacity(EPHEMERAL_PORT_COUNT));
+        for port in EPHEMERAL_PORT_MIN..=EPHEMERAL_PORT_MAX {
+            full.add(bound_udp(port));
+        }
+        let mut exhausted_cursor = EPHEMERAL_PORT_MIN;
+        assert_eq!(alloc_unused_port(&mut exhausted_cursor, &full), None);
     }
 }
