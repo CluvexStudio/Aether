@@ -82,15 +82,37 @@ pub async fn send_fragmented(
     timeout: Duration,
     fragment: FragmentConfig,
 ) -> Result<Response> {
-    tokio::time::timeout(timeout, exchange(request, fingerprint, ech, fragment))
-        .await
-        .map_err(|_| {
-            AetherError::Api(format!(
-                "{} did not answer within {}s",
-                authority(request.host, request.port),
-                timeout.as_secs()
-            ))
-        })?
+    tokio::time::timeout(
+        timeout,
+        exchange(request, fingerprint, ech, fragment, false),
+    )
+    .await
+    .map_err(|_| {
+        AetherError::Api(format!(
+            "{} did not answer within {}s",
+            authority(request.host, request.port),
+            timeout.as_secs()
+        ))
+    })?
+}
+
+pub(crate) async fn send_record_split(
+    request: &Request<'_>,
+    fingerprint: &Fingerprint,
+    timeout: Duration,
+) -> Result<Response> {
+    tokio::time::timeout(
+        timeout,
+        exchange(request, fingerprint, None, FragmentConfig::disabled(), true),
+    )
+    .await
+    .map_err(|_| {
+        AetherError::Api(format!(
+            "{} did not answer within {}s",
+            authority(request.host, request.port),
+            timeout.as_secs()
+        ))
+    })?
 }
 
 async fn exchange(
@@ -98,9 +120,11 @@ async fn exchange(
     fingerprint: &Fingerprint,
     mut ech: Option<&mut Vec<u8>>,
     fragment: FragmentConfig,
+    mut force_record_split: bool,
 ) -> Result<Response> {
     let (address, port) = request.address.unwrap_or((request.host, request.port));
     let mut retried = false;
+    let mut retried_split = false;
     let tls = loop {
         let mut config = configuration(fingerprint)?;
         if let Some(list) = ech.as_deref() {
@@ -112,11 +136,46 @@ async fn exchange(
         }
         let tcp = dial(address, port).await?;
         let _ = tcp.set_nodelay(true);
-        let stream = FragmentingStream::new(tcp, fragment);
-        match tokio_boring::connect(config, request.sni.unwrap_or(request.host), stream).await {
+        let use_ech_split = force_record_split || (ech.is_some() && fragment.enabled);
+        let stream = crate::ech::EchSplitStream::new(
+            FragmentingStream::new(tcp, fragment),
+            use_ech_split,
+        );
+        let can_auto_split = ech.is_some()
+            && !use_ech_split
+            && !retried_split
+            && !crate::ech::is_loopback_host(address);
+        let connect_fut =
+            tokio_boring::connect(config, request.sni.unwrap_or(request.host), stream);
+        let connect_res = if can_auto_split && crate::upstream::configured().is_none() {
+            match tokio::time::timeout(Duration::from_millis(2500), connect_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    log::debug!(
+                        "[https] ECH handshake with {} timed out; retrying with byte-1 record split",
+                        authority(address, port)
+                    );
+                    force_record_split = true;
+                    retried_split = true;
+                    continue;
+                }
+            }
+        } else {
+            connect_fut.await
+        };
+        match connect_res {
             Ok(tls) => break tls,
             Err(e) => {
                 let message = e.to_string();
+                if can_auto_split && !message.contains("ECH_REJECTED") {
+                    log::debug!(
+                        "[https] ECH handshake with {} failed ({message}); retrying with byte-1 record split",
+                        authority(address, port)
+                    );
+                    force_record_split = true;
+                    retried_split = true;
+                    continue;
+                }
                 // BoringSSL reports a key the server turned down as ECH_REJECTED, and only then
                 // hands out the key the server sent back.
                 let retry = match ech.as_deref_mut() {
@@ -1190,6 +1249,61 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn send_fragmented_with_ech_keeps_fragmenting_and_splits_record_at_one() {
+        let _setting = crate::upstream::hold_setting().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut h1 = [0u8; 5];
+            tcp.read_exact(&mut h1).await.unwrap();
+            let len1 = u16::from_be_bytes([h1[3], h1[4]]) as usize;
+            let mut b1 = vec![0u8; len1];
+            tcp.read_exact(&mut b1).await.unwrap();
+            let mut h2 = [0u8; 5];
+            tcp.read_exact(&mut h2).await.unwrap();
+            let len2 = u16::from_be_bytes([h2[3], h2[4]]) as usize;
+            (h1[0], len1, b1, h2[0], len2)
+        });
+
+        let mut ech = crate::tls::decode_ech_config_list(CLOUDFLARE_ECH).expect("base64");
+        let headers = headers();
+        let request = Request {
+            method: "GET",
+            host: "api.example.test",
+            port: addr.port(),
+            address: Some(("127.0.0.1", addr.port())),
+            sni: None,
+            path: "/",
+            headers: &headers,
+            body: None,
+        };
+        let frag = FragmentConfig {
+            enabled: true,
+            size_min: 16,
+            size_max: 24,
+            delay_min_ms: 0,
+            delay_max_ms: 0,
+            sni_split: false,
+        };
+        let _ = send_fragmented(
+            &request,
+            &Fingerprint::default(),
+            Some(&mut ech),
+            Duration::from_secs(5),
+            frag,
+        )
+        .await;
+        let (t1, len1, b1, t2, len2) = server.await.unwrap();
+        assert_eq!(t1, 0x16);
+        assert_eq!(len1, 1);
+        assert_eq!(b1, vec![0x01]);
+        assert_eq!(t2, 0x16);
+        assert!(len2 > 100);
     }
 
     #[test]

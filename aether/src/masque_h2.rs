@@ -209,7 +209,7 @@ pub async fn dial(peer: std::net::SocketAddr) -> Result<TcpStream> {
 async fn connect_tls(
     cfg: &H2TunnelConfig,
     fragment: FragmentConfig,
-) -> Result<tokio_boring::SslStream<FragmentingStream<TcpStream>>> {
+) -> Result<tokio_boring::SslStream<crate::ech::EchSplitStream<FragmentingStream<TcpStream>>>> {
     let mut ech = cfg.ech_config_list.clone();
     let mut retried = false;
     loop {
@@ -223,7 +223,10 @@ async fn connect_tls(
         }
         let tcp = dial(cfg.peer).await?;
         let _ = tcp.set_nodelay(true);
-        let stream = FragmentingStream::new(tcp, fragment);
+        let stream = crate::ech::EchSplitStream::new(
+            FragmentingStream::new(tcp, fragment),
+            ech.is_some(),
+        );
         match tokio_boring::connect(tls_config, &cfg.sni, stream).await {
             Ok(tls) => {
                 if ech.is_some() {
