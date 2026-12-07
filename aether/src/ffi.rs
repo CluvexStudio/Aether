@@ -1,11 +1,13 @@
 #![allow(clippy::missing_safety_doc)]
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use futures::FutureExt;
 use parking_lot::Mutex;
@@ -34,14 +36,53 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+const MAX_DONE_JOBS: usize = 128;
+
 enum JobState {
     Running,
-    Done(Value),
+    Done(Value, Instant),
 }
 
 struct Job {
     cancel: api::Cancel,
     state: Arc<Mutex<JobState>>,
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> Option<String> {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        Some((*s).to_string())
+    } else {
+        payload.downcast_ref::<String>().cloned()
+    }
+}
+
+fn panic_value(payload: &(dyn Any + Send)) -> Value {
+    match panic_message(payload) {
+        Some(detail) => json!({
+            "ok": false,
+            "error": "the core panicked",
+            "panic_detail": detail
+        }),
+        None => error_value("the core panicked".to_string()),
+    }
+}
+
+fn prune_finished_jobs(registry: &mut HashMap<u64, Job>) {
+    let mut done: Vec<(u64, Instant)> = registry
+        .iter()
+        .filter_map(|(&id, job)| match *job.state.lock() {
+            JobState::Done(_, finished_at) => Some((id, finished_at)),
+            JobState::Running => None,
+        })
+        .collect();
+    if done.len() <= MAX_DONE_JOBS {
+        return;
+    }
+    done.sort_by_key(|&(_, at)| at);
+    let remove_count = done.len() - MAX_DONE_JOBS;
+    for (id, _) in done.into_iter().take(remove_count) {
+        registry.remove(&id);
+    }
 }
 
 fn jobs() -> &'static Mutex<HashMap<u64, Job>> {
@@ -91,7 +132,7 @@ where
     let value = match catch_unwind(AssertUnwindSafe(work)) {
         Ok(Ok(value)) => ok_value(value),
         Ok(Err(message)) => error_value(message),
-        Err(_) => error_value("the core panicked".to_string()),
+        Err(payload) => panic_value(payload.as_ref()),
     };
     into_c_string(value.to_string())
 }
@@ -123,22 +164,26 @@ where
     let state = Arc::new(Mutex::new(JobState::Running));
     let id = next_id();
 
-    jobs().lock().insert(
-        id,
-        Job {
-            cancel: cancel.clone(),
-            state: state.clone(),
-        },
-    );
+    {
+        let mut registry = jobs().lock();
+        prune_finished_jobs(&mut registry);
+        registry.insert(
+            id,
+            Job {
+                cancel: cancel.clone(),
+                state: state.clone(),
+            },
+        );
+    }
 
     runtime.spawn(async move {
         let outcome = AssertUnwindSafe(work(cancel)).catch_unwind().await;
         let reply = match outcome {
             Ok(Ok(value)) => ok_value(value),
             Ok(Err(message)) => error_value(message),
-            Err(_) => error_value("the core panicked".to_string()),
+            Err(payload) => panic_value(payload.as_ref()),
         };
-        *state.lock() = JobState::Done(reply);
+        *state.lock() = JobState::Done(reply, Instant::now());
     });
 
     Ok(json!({"job": id}))
@@ -297,7 +342,7 @@ pub extern "C" fn aether_job_poll(id: u64) -> *mut c_char {
         let state = job.state.lock();
         match &*state {
             JobState::Running => Ok(json!({"state": "running"})),
-            JobState::Done(result) => Ok(json!({"state": "done", "result": result})),
+            JobState::Done(result, _) => Ok(json!({"state": "done", "result": result})),
         }
     })
 }
@@ -617,6 +662,28 @@ pub extern "C" fn aether_team_token_clear() -> *mut c_char {
     })
 }
 
+#[no_mangle]
+pub extern "C" fn aether_stats_snapshot() -> *mut c_char {
+    respond(|| Ok(crate::control::snapshot().to_json()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aether_profile_apply(payload: *const c_char) -> *mut c_char {
+    respond(|| {
+        let raw = unsafe { read_str(payload) }?;
+        let applied = crate::control::apply_profile_str(&raw, true).map_err(describe)?;
+        Ok(json!({"applied": applied}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_reload() -> *mut c_char {
+    respond(|| {
+        let reloads = crate::control::reload().map_err(describe)?;
+        Ok(json!({"reloads": reloads}))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,7 +818,27 @@ mod tests {
 
         assert_eq!(result["ok"], json!(false));
         assert_eq!(result["error"], json!("the core panicked"));
+        assert_eq!(result["panic_detail"], json!("the job blew up"));
         take(aether_job_free(id));
+    }
+
+    #[test]
+    fn stats_snapshot_and_profile_apply_return_structured_json() {
+        let stats = take(aether_stats_snapshot());
+        assert_eq!(stats["ok"], json!(true));
+        assert!(stats["version"].is_string());
+        assert!(stats["bytes_up"].is_u64());
+        assert!(stats["bytes_down"].is_u64());
+
+        let profile = text_of("{\"extra\":{\"AETHER_FFI_PROFILE_TEST\":\"applied_ok\"}}");
+        let applied = take(unsafe { aether_profile_apply(profile.as_ptr()) });
+        assert_eq!(applied["ok"], json!(true));
+        assert_eq!(applied["applied"], json!(1));
+        assert_eq!(
+            crate::settings::var("AETHER_FFI_PROFILE_TEST").as_deref(),
+            Ok("applied_ok")
+        );
+        crate::settings::remove("AETHER_FFI_PROFILE_TEST");
     }
 
     #[test]

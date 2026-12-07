@@ -6,6 +6,7 @@ mod carrier;
 pub mod cli;
 pub mod config;
 pub mod consts;
+pub mod control;
 pub mod dns;
 pub mod egress;
 pub mod error;
@@ -72,6 +73,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
     }
+    control::apply_profile_from_env()?;
 
     let level = crate::settings::var("AETHER_LOG_LEVEL")
         .ok()
@@ -90,6 +92,9 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     egress::init()?;
     stats::init();
     let mut reporter = TaskGuard::new();
+    if let Some(task) = control::spawn_from_env() {
+        reporter.push(task);
+    }
     if let Some(task) = stats::spawn_reporter() {
         reporter.push(task);
     }
@@ -119,6 +124,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
 
     let (core_end, core_ended) = tokio::sync::mpsc::unbounded_channel::<AetherError>();
     let listeners = Listeners::bind(listen, core_end.clone()).await?;
+    control::mark_ready(true);
 
     if tor::mode() == tor::Mode::Only {
         let state = tor::state_dir(&base_config);
