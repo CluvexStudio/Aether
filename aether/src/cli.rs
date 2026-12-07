@@ -129,7 +129,7 @@ MASQUE-in-MASQUE endpoints:
                            left in the environment
 
 Scan mode:
-  --scan <mode>            turbo | balanced | thorough | verified | ironclad
+  --scan <mode>            turbo | balanced | thorough | verified | stealth | ironclad
   --turbo                  stop at the first candidate that answers
   --balanced               default: collect a few, keep the fastest
   --thorough               sweep whole ranges, for when everything looks blocked
@@ -137,6 +137,9 @@ Scan mode:
                            never a guessed neighbour. On --gool and --mim it also
                            keeps the two hops in separate ranges, which is what
                            moves the exit address; the plain modes are untouched
+  --stealth                low-concurrency verified-gateway scan prioritizing
+                           non-443 ports (4443, 8095, 8443) with paced probes
+  --masque-ports <list>    comma-separated UDP/TCP ports for MASQUE scanning
   --ironclad               open a real tunnel and make a real HTTP request per
                            candidate, so a gateway is only trusted once it has
                            genuinely carried traffic
@@ -475,6 +478,7 @@ Environment variables:
   AETHER_MIM_INNER_PEER            --mim-inner
   AETHER_MIM_PEERS                 --mim-peers, or auto for --mim-scan
   AETHER_SCAN                      --scan
+  AETHER_MASQUE_PORTS              --masque-ports (comma-separated port list)
   AETHER_NOIZE                     --noize
   AETHER_MASQUE_HTTP2              --h2 (1), or --h3 (0)
   AETHER_QUIC_V2                   0 for --no-quic-v2 (the opener is on by default)
@@ -686,7 +690,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--turbo" => set("AETHER_SCAN", "turbo"),
             "--balanced" => set("AETHER_SCAN", "balanced"),
             "--thorough" => set("AETHER_SCAN", "thorough"),
-            "--verified" | "--stealth" => set("AETHER_SCAN", "verified"),
+            "--verified" => set("AETHER_SCAN", "verified"),
+            "--stealth" => set("AETHER_SCAN", "stealth"),
+            "--masque-ports" => set("AETHER_MASQUE_PORTS", next_value!()),
             "--ironclad" => set("AETHER_SCAN", "ironclad"),
 
             "--noize" => set("AETHER_NOIZE", next_value!()),
