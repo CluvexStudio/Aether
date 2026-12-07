@@ -141,6 +141,10 @@ Scan mode:
                            candidate, so a gateway is only trusted once it has
                            genuinely carried traffic
 
+HTTP/2 connection pool:
+  --h2-pool <n>            flow-sharded parallel MASQUE HTTP/2 tunnels (1..=8,
+                           default 1; scales throughput when UDP is blocked)
+
 Obfuscation:
   --noize <profile>        off | light | firewall | balanced | gfw | aggressive
                            firewall is the default for MASQUE, balanced for
@@ -514,6 +518,7 @@ Environment variables:
                                    --disable-extension-permutation
   AETHER_WG_KEEPALIVE              --keepalive
   AETHER_WG_NO_PROFILE_RETRY       --no-profile-retry
+  AETHER_H2_POOL                   --h2-pool (1..=8, default 1)
   AETHER_TEAM                      --team
   AETHER_ACCESS_CLIENT_ID          --access-id
   AETHER_ACCESS_CLIENT_SECRET      --access-secret
@@ -721,6 +726,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--keepalive" => set("AETHER_WG_KEEPALIVE", next_value!()),
             "--no-profile-retry" => set("AETHER_WG_NO_PROFILE_RETRY", "1"),
+
+            "--h2-pool" => set("AETHER_H2_POOL", next_value!()),
 
             "--config" => set("AETHER_CONFIG", next_value!()),
             "--wg-config" => set("AETHER_WG_CONFIG", next_value!()),

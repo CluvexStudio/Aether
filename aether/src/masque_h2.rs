@@ -135,7 +135,7 @@ pub fn enabled() -> bool {
             let v = v.trim().to_lowercase();
             v == "1" || v == "true" || v == "h2" || v == "yes" || v == "on"
         }
-        Err(_) => false,
+        Err(_) => crate::h2_pool::configured_pool_size() > 1,
     }
 }
 

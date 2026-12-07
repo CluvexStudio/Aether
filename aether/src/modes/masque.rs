@@ -289,6 +289,11 @@ pub(crate) async fn run_masque(
         let started = Instant::now();
         let ended = match &gool_inner {
             Some(path) => {
+                if crate::h2_pool::configured_pool_size() > 1 {
+                    log::warn!(
+                        "[-] --h2-pool applies to direct MASQUE mode; gool uses a single outer tunnel"
+                    );
+                }
                 run_gool_tunnel(&identity, peer, tls::session_ech(), &listeners, path).await
             }
             None => {
@@ -505,6 +510,16 @@ pub(crate) async fn run_masque_tunnel(
     let h2 = masque_h2::enabled();
     let dial = if h2 { masque_h2::h2_peer(peer) } else { peer };
 
+    if !h2 && crate::h2_pool::configured_pool_size() > 1 {
+        log::warn!(
+            "[-] --h2-pool is ignored on HTTP/3 (QUIC); pass --h2 to enable parallel HTTP/2 tunnels"
+        );
+    }
+
+    if h2 && crate::h2_pool::configured_pool_size() > 1 {
+        return run_masque_h2_pool(identity, dial, ech, noize, listeners).await;
+    }
+
     let mut hop = establish_masque(
         identity,
         Hop {
@@ -534,6 +549,151 @@ pub(crate) async fn run_masque_tunnel(
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(AetherError::from(TunnelError::Exited(e.to_string()))),
         Err(e) => Err(AetherError::from(TunnelError::Join(e.to_string()))),
+    }
+}
+
+async fn run_masque_h2_pool(
+    identity: &account::Identity,
+    primary: SocketAddr,
+    ech: Option<Vec<u8>>,
+    noize: noize::NoizeConfig,
+    listeners: &Listeners,
+) -> Result<()> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let want = crate::h2_pool::configured_pool_size();
+    if crate::sysprofile::tuning().tier == crate::sysprofile::Tier::Low && want > 2 {
+        log::warn!(
+            "[-] --h2-pool {want} on a low-memory profile multiplies per-tunnel buffers; consider --h2-pool 2"
+        );
+    }
+    let mtu = masque_tunnel_mtu();
+    let startup = masque_startup_timeout();
+
+    let mut futs = Vec::with_capacity(want);
+    for idx in 0..want {
+        let ech_i = ech.clone();
+        let noize_i = noize.clone();
+        futs.push(async move {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 120)).await;
+            }
+            let label = format!("masque-h2-{idx}");
+            establish_masque(
+                identity,
+                Hop {
+                    peer: primary,
+                    ech: ech_i,
+                    noize: noize_i,
+                    h2: true,
+                    mtu,
+                    datagram: quic::MAX_DATAGRAM_SIZE,
+                    version_bait: false,
+                    startup,
+                    label: &label,
+                },
+            )
+            .await
+        });
+    }
+
+    let results = futures::future::join_all(futs).await;
+    let mut hops = Vec::new();
+    let mut first_err: Option<AetherError> = None;
+    for res in results {
+        match res {
+            Ok(hop) => hops.push(hop),
+            Err(e) => {
+                log::warn!("[-] masque h2 pool slot failed: {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if hops.is_empty() {
+        return Err(first_err.unwrap_or_else(|| AetherError::Masque("empty h2 pool".into())));
+    }
+
+    log::info!(
+        "[+] masque h2 pool: {}/{} tunnels ready (flow-sharded)",
+        hops.len(),
+        want
+    );
+
+    let stacks: Vec<netstack::StackHandle> = hops.iter().map(|h| h.stack.clone()).collect();
+    let primary_stack = stacks[0].clone();
+    let pool = crate::h2_pool::StackPool::new(stacks);
+
+    let policy = exitloc::Policy::from_env();
+    exitloc::settle(&primary_stack, &policy, "masque").await?;
+
+    let mut exits: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut guards = Vec::with_capacity(hops.len());
+    for (idx, hop) in hops.into_iter().enumerate() {
+        let MasqueHop {
+            stack: _,
+            exit,
+            _ctrl,
+            _guard,
+        } = hop;
+        guards.push(Some((_ctrl, _guard)));
+        exits.push(async move { (idx, exit.await) });
+    }
+
+    let make_guard = |stack: netstack::StackHandle, pol: Option<exitloc::Policy>| {
+        Box::pin(async move { exit_policy_guard(&stack, &pol).await })
+    };
+
+    let mut last_exit: Option<std::result::Result<Result<()>, tokio::task::JoinError>> = None;
+    let serve = listeners.serve_pool(&pool);
+    tokio::pin!(serve);
+    let mut watched_slot: usize = 0;
+    let mut policy_guard = make_guard(primary_stack, policy.clone());
+    loop {
+        tokio::select! {
+            done = exits.next() => {
+                match done {
+                    Some((idx, res)) => {
+                        pool.mark_dead(idx);
+                        if let Some(slot_guard) = guards.get_mut(idx) {
+                            *slot_guard = None;
+                        }
+                        let detail = match &res {
+                            Ok(Ok(())) => "closed".to_string(),
+                            Ok(Err(e)) => e.to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                        // shortcut: dead slots are not respawned individually; reconnect triggers once all slots exit.
+                        log::warn!(
+                            "[-] masque h2 pool slot {idx} ended ({detail}; {} slots remaining)",
+                            pool.alive_count()
+                        );
+                        last_exit = Some(res);
+                        if pool.alive_count() == 0 {
+                            break;
+                        }
+                        if idx == watched_slot {
+                            if let Some((next_idx, next_stack)) = pool.first_alive() {
+                                watched_slot = next_idx;
+                                policy_guard = make_guard(next_stack, policy.clone());
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+            reason = &mut policy_guard => return Err(reason),
+            never = &mut serve => match never {},
+        }
+    }
+
+    drop(guards);
+    match last_exit {
+        Some(Ok(Ok(()))) | None => Ok(()),
+        Some(Ok(Err(e))) => Err(AetherError::from(TunnelError::Exited(e.to_string()))),
+        Some(Err(e)) => Err(AetherError::from(TunnelError::Join(e.to_string()))),
     }
 }
 

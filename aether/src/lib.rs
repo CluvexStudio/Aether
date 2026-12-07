@@ -12,6 +12,7 @@ pub mod error;
 pub mod exitloc;
 pub mod ffi;
 pub mod fragment;
+pub mod h2_pool;
 pub mod https;
 pub mod lastconn;
 pub mod masque;
