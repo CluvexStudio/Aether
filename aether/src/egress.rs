@@ -41,6 +41,7 @@ pub fn is_transient_socket_error(error: &io::Error) -> bool {
 }
 
 pub fn init() -> Result<()> {
+    crate::tun::init_egress_from_env()?;
     let raw = match crate::settings::var("AETHER_MARK") {
         Ok(value) if !value.trim().is_empty() => value,
         _ => {
@@ -85,6 +86,7 @@ pub fn mark() -> u32 {
 }
 
 pub fn apply(socket: SockRef<'_>) -> io::Result<()> {
+    crate::tun::apply_egress_protection(socket)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mark = MARK.load(Ordering::Relaxed);

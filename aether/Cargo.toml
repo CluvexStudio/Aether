@@ -63,6 +63,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 [features]
 default = []
+tun = []
 tor = ["dep:arti-client", "dep:tor-chanmgr", "dep:tor-rtcompat", "dep:tokio-util", "dep:liblzma", "dep:tracing-subscriber"]
 
 [profile.release]
