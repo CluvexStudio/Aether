@@ -1,12 +1,13 @@
 use parking_lot::Mutex as StdMutex;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 
 use crate::aethernoize::{self, AetherNoizeConfig};
 use crate::error::{AetherError, Result};
@@ -29,7 +30,7 @@ pub enum WireGuardError {
     #[error("wireguard timer failed: {0}")]
     Timer(String),
 }
-use rand::RngExt;
+use rand::{Rng, RngExt};
 
 const TIMER_TICK: Duration = Duration::from_millis(250);
 const MAX_PACKET: usize = 65536;
@@ -72,20 +73,105 @@ pub struct WgConfig {
     pub aethernoize: Arc<AetherNoizeConfig>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AwgFraming {
+    pub h1: u32,
+    pub h2: u32,
+    pub h3: u32,
+    pub h4: u32,
+    pub s1: usize,
+    pub s2: usize,
+}
+
+impl AwgFraming {
+    pub fn from_env() -> Option<Self> {
+        let parse_u32 = |k: &str| {
+            crate::settings::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        };
+        let parse_usize = |k: &str| {
+            crate::settings::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|v| v.min(1132))
+                .unwrap_or(0)
+        };
+        let h1 = parse_u32("AETHER_AWG_H1");
+        let h2 = parse_u32("AETHER_AWG_H2");
+        let h3 = parse_u32("AETHER_AWG_H3");
+        let h4 = parse_u32("AETHER_AWG_H4");
+        let s1 = parse_usize("AETHER_AWG_S1");
+        let s2 = parse_usize("AETHER_AWG_S2");
+        if h1.is_none() && h2.is_none() && h3.is_none() && h4.is_none() && s1 == 0 && s2 == 0 {
+            return None;
+        }
+        Some(Self {
+            h1: h1.unwrap_or(1),
+            h2: h2.unwrap_or(2),
+            h3: h3.unwrap_or(3),
+            h4: h4.unwrap_or(4),
+            s1,
+            s2,
+        })
+    }
+
+    pub fn encode_outbound(&self, pkt: &[u8]) -> Vec<u8> {
+        if pkt.len() < 4 {
+            return pkt.to_vec();
+        }
+        let msg_type = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
+        let (mapped, pad) = match msg_type {
+            1 => (self.h1, self.s1),
+            2 => (self.h2, self.s2),
+            3 => (self.h3, 0),
+            4 => (self.h4, 0),
+            other => (other, 0),
+        };
+        let mut out = vec![0u8; pad + pkt.len()];
+        if pad > 0 {
+            rand::rng().fill_bytes(&mut out[..pad]);
+        }
+        out[pad..].copy_from_slice(pkt);
+        out[pad..pad + 4].copy_from_slice(&mapped.to_le_bytes());
+        out
+    }
+
+    pub fn decode_inbound(&self, pkt: &[u8]) -> Option<Vec<u8>> {
+        let try_strip = |pad: usize, expected_h: u32, wg_type: u32| -> Option<Vec<u8>> {
+            if pkt.len() < pad + 4 {
+                return None;
+            }
+            let raw = u32::from_le_bytes([pkt[pad], pkt[pad + 1], pkt[pad + 2], pkt[pad + 3]]);
+            if raw == expected_h {
+                let mut out = pkt[pad..].to_vec();
+                out[..4].copy_from_slice(&wg_type.to_le_bytes());
+                Some(out)
+            } else {
+                None
+            }
+        };
+        try_strip(self.s1, self.h1, 1)
+            .or_else(|| try_strip(self.s2, self.h2, 2))
+            .or_else(|| try_strip(0, self.h3, 3))
+            .or_else(|| try_strip(0, self.h4, 4))
+    }
+}
+
 pub struct WgTunnel {
-    tunn: Arc<Mutex<Box<Tunn>>>,
+    tunn: Arc<StdMutex<Box<Tunn>>>,
     sock: Arc<UdpSocket>,
     _detour: crate::upstream::DetourGuard,
     peer: SocketAddr,
     inbound_tx: mpsc::Sender<Vec<u8>>,
-    pub obf_sent: Arc<Mutex<bool>>,
+    pub obf_sent: Arc<AtomicBool>,
     pub aethernoize: Arc<AetherNoizeConfig>,
     pub client_id: [u8; 3],
     pub local_ipv4: Ipv4Addr,
 }
 
 pub struct EstablishedSession {
-    tunn: Arc<Mutex<Box<Tunn>>>,
+    tunn: Arc<StdMutex<Box<Tunn>>>,
     sock: Arc<UdpSocket>,
     detour: crate::upstream::DetourGuard,
     peer: SocketAddr,
@@ -110,12 +196,12 @@ impl WgTunnel {
         );
 
         Ok(Self {
-            tunn: Arc::new(Mutex::new(Box::new(tunn))),
+            tunn: Arc::new(StdMutex::new(Box::new(tunn))),
             sock: Arc::new(sock),
             _detour: detour,
             peer: cfg.peer_endpoint,
             inbound_tx,
-            obf_sent: Arc::new(Mutex::new(false)),
+            obf_sent: Arc::new(AtomicBool::new(false)),
             aethernoize: cfg.aethernoize.clone(),
             client_id: cfg.client_id,
             local_ipv4: cfg.local_ipv4,
@@ -134,7 +220,7 @@ impl WgTunnel {
             _detour: session.detour,
             peer: session.peer,
             inbound_tx,
-            obf_sent: Arc::new(Mutex::new(true)),
+            obf_sent: Arc::new(AtomicBool::new(true)),
             aethernoize,
             client_id: session.client_id,
             local_ipv4,
@@ -158,10 +244,11 @@ impl WgTunnel {
         let client_id_h = self.client_id;
         let peer = self.peer;
         let local_ipv4 = self.local_ipv4;
+        let awg = AwgFraming::from_env();
 
-        let last_valid_rx: Arc<StdMutex<Instant>> = Arc::new(StdMutex::new(Instant::now()));
-        let last_valid_rx_r = last_valid_rx.clone();
-        let last_valid_rx_h = last_valid_rx.clone();
+        let last_inner_rx: Arc<StdMutex<Instant>> = Arc::new(StdMutex::new(Instant::now()));
+        let last_inner_rx_r = last_inner_rx.clone();
+        let last_inner_rx_h = last_inner_rx.clone();
 
         let recv_task = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_PACKET];
@@ -172,28 +259,56 @@ impl WgTunnel {
                     Ok(0) => {}
                     Ok(n) => {
                         transient_errors = 0;
-                        strip_client_id(&mut buf[..n]);
-                        let mut tunn = tunn_r.lock().await;
-                        match tunn.decapsulate(None, &buf[..n], &mut tmp) {
-                            TunnResult::Done => {
-                                *last_valid_rx_r.lock() = Instant::now();
+                        let decoded;
+                        let wire = if let Some(ref f) = awg {
+                            match f.decode_inbound(&buf[..n]) {
+                                Some(v) => {
+                                    decoded = v;
+                                    decoded.as_slice()
+                                }
+                                None => continue,
                             }
-                            TunnResult::Err(e) => {
-                                log::trace!("decapsulate error: {e:?}");
+                        } else {
+                            strip_client_id(&mut buf[..n]);
+                            &buf[..n]
+                        };
+                        enum RxAction {
+                            None,
+                            Net(Vec<u8>),
+                            Tun(Vec<u8>),
+                        }
+                        let action = {
+                            let mut tunn = tunn_r.lock();
+                            match tunn.decapsulate(None, wire, &mut tmp) {
+                                TunnResult::Done => RxAction::None,
+                                TunnResult::Err(e) => {
+                                    log::trace!("decapsulate error: {e:?}");
+                                    RxAction::None
+                                }
+                                TunnResult::WriteToNetwork(pkt) => {
+                                    let out = if let Some(ref f) = awg {
+                                        f.encode_outbound(pkt)
+                                    } else {
+                                        let mut v = pkt.to_vec();
+                                        inject_client_id(&mut v, &client_id);
+                                        v
+                                    };
+                                    RxAction::Net(out)
+                                }
+                                TunnResult::WriteToTunnelV4(pkt, _)
+                                | TunnResult::WriteToTunnelV6(pkt, _) => {
+                                    *last_inner_rx_r.lock() = Instant::now();
+                                    RxAction::Tun(pkt.to_vec())
+                                }
                             }
-                            TunnResult::WriteToNetwork(pkt) => {
-                                *last_valid_rx_r.lock() = Instant::now();
-                                let mut pkt_vec = pkt.to_vec();
-                                inject_client_id(&mut pkt_vec, &client_id);
-                                drop(tunn);
-                                let _ = sock_r.send(&pkt_vec).await;
+                        };
+                        match action {
+                            RxAction::None => {}
+                            RxAction::Net(v) => {
+                                let _ = sock_r.send(&v).await;
                             }
-                            TunnResult::WriteToTunnelV4(pkt, _)
-                            | TunnResult::WriteToTunnelV6(pkt, _) => {
-                                *last_valid_rx_r.lock() = Instant::now();
-                                let pkt_vec = pkt.to_vec();
-                                drop(tunn);
-                                let _ = inbound_tx.send(pkt_vec).await;
+                            RxAction::Tun(v) => {
+                                let _ = inbound_tx.send(v).await;
                             }
                         }
                     }
@@ -223,37 +338,41 @@ impl WgTunnel {
             let mut out_buf = vec![0u8; MAX_PACKET];
             let mut post_hs_junk_sent = false;
             while let Some(ip_packet) = outbound_rx.recv().await {
-                let mut tunn = tunn_w.lock().await;
-
-                match tunn.encapsulate(&ip_packet, &mut out_buf) {
-                    TunnResult::Done => {}
-                    TunnResult::Err(e) => {
-                        log::trace!("encapsulate error: {e:?}");
-                    }
-                    TunnResult::WriteToNetwork(pkt) => {
-                        let mut pkt_vec = pkt.to_vec();
-                        inject_client_id(&mut pkt_vec, &client_id);
-                        drop(tunn);
-
-                        {
-                            let mut sent = obf_sent.lock().await;
-                            if !*sent && aethernoize.is_enabled() {
-                                *sent = true;
-                                drop(sent);
-                                aethernoize::apply_obfuscation(&sock_w, peer, &aethernoize).await;
-                            }
+                let maybe_wire = {
+                    let mut tunn = tunn_w.lock();
+                    match tunn.encapsulate(&ip_packet, &mut out_buf) {
+                        TunnResult::WriteToNetwork(pkt) => {
+                            let out = if let Some(ref f) = awg {
+                                f.encode_outbound(pkt)
+                            } else {
+                                let mut v = pkt.to_vec();
+                                inject_client_id(&mut v, &client_id);
+                                v
+                            };
+                            Some(out)
                         }
-
-                        let _ = sock_w.send(&pkt_vec).await;
-
-                        // Post-handshake junk once only — not on every data packet.
-                        if aethernoize.jc_after_hs > 0 && !post_hs_junk_sent {
-                            post_hs_junk_sent = true;
-                            aethernoize::send_post_handshake_junk(&sock_w, peer, &aethernoize)
-                                .await;
+                        TunnResult::Err(e) => {
+                            log::trace!("encapsulate error: {e:?}");
+                            None
                         }
+                        _ => None,
                     }
-                    TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {}
+                };
+
+                if let Some(pkt_vec) = maybe_wire {
+                    if !obf_sent.load(Ordering::Relaxed)
+                        && aethernoize.is_enabled()
+                        && !obf_sent.swap(true, Ordering::AcqRel)
+                    {
+                        aethernoize::apply_obfuscation(&sock_w, peer, &aethernoize).await;
+                    }
+
+                    let _ = sock_w.send(&pkt_vec).await;
+
+                    if aethernoize.jc_after_hs > 0 && !post_hs_junk_sent {
+                        post_hs_junk_sent = true;
+                        aethernoize::send_post_handshake_junk(&sock_w, peer, &aethernoize).await;
+                    }
                 }
             }
         });
@@ -263,12 +382,22 @@ impl WgTunnel {
             let mut tmp = vec![0u8; MAX_PACKET];
             loop {
                 interval.tick().await;
-                let mut tunn = tunn_t.lock().await;
-                if let TunnResult::WriteToNetwork(pkt) = tunn.update_timers(&mut tmp) {
-                    let mut pkt_vec = pkt.to_vec();
-                    inject_client_id(&mut pkt_vec, &client_id);
-                    drop(tunn);
-
+                let maybe_wire = {
+                    let mut tunn = tunn_t.lock();
+                    if let TunnResult::WriteToNetwork(pkt) = tunn.update_timers(&mut tmp) {
+                        let out = if let Some(ref f) = awg {
+                            f.encode_outbound(pkt)
+                        } else {
+                            let mut v = pkt.to_vec();
+                            inject_client_id(&mut v, &client_id);
+                            v
+                        };
+                        Some(out)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pkt_vec) = maybe_wire {
                     if aethernoize_t.is_enabled() {
                         aethernoize::send_keepalive_junk(&sock_t, &aethernoize_t).await;
                     }
@@ -281,25 +410,51 @@ impl WgTunnel {
         let health_task = tokio::spawn(async move {
             let mut out_buf = vec![0u8; MAX_PACKET];
             loop {
-                tokio::time::sleep(health_check_pause()).await;
+                let pause = health_check_pause();
+                tokio::time::sleep(pause).await;
 
-                let idle = last_valid_rx_h.lock().elapsed();
+                let idle = last_inner_rx_h.lock().elapsed();
                 if idle >= stale_timeout {
                     log::warn!(
-                        "[wg] no valid data from peer {} in {:?}; tunnel considered dead",
+                        "[wg] no valid inner data from peer {} in {:?}; tunnel considered dead",
                         peer,
                         idle
                     );
                     return Err::<(), AetherError>(AetherError::from(WireGuardError::Stale));
                 }
 
+                if idle < pause {
+                    continue;
+                }
+
                 let probe = build_dataplane_probe(local_ipv4);
-                let mut tunn = tunn_h.lock().await;
-                if let Err(e) =
-                    send_dataplane_probe(&sock_h, &mut tunn, &client_id_h, &probe, &mut out_buf)
-                        .await
-                {
-                    log::trace!("[wg] health probe send failed: {e}");
+                let maybe_wire = {
+                    let mut tunn = tunn_h.lock();
+                    match tunn.encapsulate(&probe, &mut out_buf) {
+                        TunnResult::WriteToNetwork(pkt) => {
+                            let out = if let Some(ref f) = awg {
+                                f.encode_outbound(pkt)
+                            } else {
+                                let mut v = pkt.to_vec();
+                                inject_client_id(&mut v, &client_id_h);
+                                v
+                            };
+                            Ok(Some(out))
+                        }
+                        TunnResult::Err(e) => Err(AetherError::from(
+                            WireGuardError::Encapsulation(format!("{e:?}")),
+                        )),
+                        _ => Ok(None),
+                    }
+                };
+                match maybe_wire {
+                    Ok(Some(v)) => {
+                        if let Err(e) = sock_h.send(&v).await {
+                            log::trace!("[wg] health probe send failed: {e}");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::trace!("[wg] health probe encap failed: {e}"),
                 }
             }
         });
@@ -478,10 +633,14 @@ async fn verify_dataplane(
                             log::debug!("[wg] dataplane ok in {:?}", elapsed);
                             return Ok(elapsed);
                         }
-                        let next_at = Instant::now().max(last_probe_at + DATAPLANE_PROBE_GAP);
+                        let now_hit = Instant::now();
+                        let next_at = now_hit.max(last_probe_at + DATAPLANE_PROBE_GAP);
+                        if next_at > now_hit {
+                            tokio::time::sleep(next_at - now_hit).await;
+                        }
                         let _ = send_dataplane_probe(sock, tunn, client_id, &probe, &mut out_buf).await;
-                        last_probe_at = next_at;
-                        resend_at = next_at + Duration::from_millis(700);
+                        last_probe_at = Instant::now();
+                        resend_at = last_probe_at + Duration::from_millis(700);
                     }
                     TunnResult::WriteToNetwork(pkt) => {
                         let mut v = pkt.to_vec();
@@ -608,7 +767,7 @@ pub async fn verify_endpoint_keep_session(
                         if data_check {
                             let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
-                                tunn: Arc::new(Mutex::new(Box::new(tunn))),
+                                tunn: Arc::new(StdMutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
                                 detour,
                                 peer,
@@ -616,7 +775,7 @@ pub async fn verify_endpoint_keep_session(
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
-                            tunn: Arc::new(Mutex::new(Box::new(tunn))),
+                            tunn: Arc::new(StdMutex::new(Box::new(tunn))),
                             sock: Arc::new(sock),
                             detour,
                             peer,
@@ -633,7 +792,7 @@ pub async fn verify_endpoint_keep_session(
                         if data_check {
                             let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
-                                tunn: Arc::new(Mutex::new(Box::new(tunn))),
+                                tunn: Arc::new(StdMutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
                                 detour,
                                 peer,
@@ -641,7 +800,7 @@ pub async fn verify_endpoint_keep_session(
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
-                            tunn: Arc::new(Mutex::new(Box::new(tunn))),
+                            tunn: Arc::new(StdMutex::new(Box::new(tunn))),
                             sock: Arc::new(sock),
                             detour,
                             peer,
@@ -880,5 +1039,36 @@ mod tests {
         assert_eq!(received.len(), 3);
         assert_eq!(received[0], received[1]);
         assert_eq!(received[1], received[2]);
+    }
+
+    #[test]
+    fn awg_framing_round_trips_init_response_and_data_packets() {
+        let awg = AwgFraming {
+            h1: 0x1111_2222,
+            h2: 0x3333_4444,
+            h3: 0x5555_6666,
+            h4: 0x7777_8888,
+            s1: 24,
+            s2: 16,
+        };
+        let mut init = vec![0u8; 148];
+        init[0] = 1;
+        init[10] = 0xab;
+        let enc_init = awg.encode_outbound(&init);
+        assert_eq!(enc_init.len(), 148 + 24);
+        assert_eq!(
+            awg.decode_inbound(&enc_init).as_deref(),
+            Some(init.as_slice())
+        );
+
+        let mut data = vec![0u8; 64];
+        data[0] = 4;
+        data[20] = 0xcd;
+        let enc_data = awg.encode_outbound(&data);
+        assert_eq!(enc_data.len(), 64);
+        assert_eq!(
+            awg.decode_inbound(&enc_data).as_deref(),
+            Some(data.as_slice())
+        );
     }
 }

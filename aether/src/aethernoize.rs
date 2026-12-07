@@ -246,17 +246,18 @@ fn wrap_ikev2(payload: &[u8]) -> Vec<u8> {
     }
 
     let mut initiator_spi = [0u8; 8];
-    let mut responder_spi = [0u8; 8];
+    rand::rng().fill_bytes(&mut initiator_spi);
+    let responder_spi = [0u8; 8];
 
-    if payload.len() >= 8 {
-        initiator_spi.copy_from_slice(&payload[..8]);
-    } else {
-        rand::rng().fill_bytes(&mut initiator_spi);
-    }
-    rand::rng().fill_bytes(&mut responder_spi);
-
-    let total_length = 28u32 + 24 + payload.len() as u32;
-    let sa_payload_length = 24u16 + payload.len() as u16;
+    const SA_BODY: [u8; 40] = [
+        0x00, 0x00, 0x00, 0x28, 0x01, 0x01, 0x00, 0x04, 0x03, 0x00, 0x00, 0x0c, 0x01, 0x00, 0x00,
+        0x14, 0x80, 0x0e, 0x01, 0x00, 0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x05, 0x03, 0x00,
+        0x00, 0x08, 0x03, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x08,
+    ];
+    let sa_payload_len = (4 + SA_BODY.len()) as u16;
+    let nonce_payload_len = (4 + payload.len().min(256)) as u16;
+    let nonce_data = &payload[..payload.len().min(256)];
+    let total_length = 28u32 + sa_payload_len as u32 + nonce_payload_len as u32;
 
     let mut header = Vec::with_capacity(total_length as usize);
 
@@ -269,17 +270,25 @@ fn wrap_ikev2(payload: &[u8]) -> Vec<u8> {
     header.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
     header.extend_from_slice(&total_length.to_be_bytes());
 
+    header.push(0x28);
+    header.push(0x00);
+    header.extend_from_slice(&sa_payload_len.to_be_bytes());
+    header.extend_from_slice(&SA_BODY);
+
     header.push(0x00);
     header.push(0x00);
-    header.extend_from_slice(&sa_payload_length.to_be_bytes());
-
-    header.extend_from_slice(&[
-        0x00, 0x00, 0x00, 0x14, 0x01, 0x01, 0x00, 0x04, 0x03, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00,
-        0x0c, 0x00, 0x00, 0x00, 0x00,
-    ]);
-
-    header.extend_from_slice(payload);
+    header.extend_from_slice(&nonce_payload_len.to_be_bytes());
+    header.extend_from_slice(nonce_data);
     header
+}
+
+pub fn build_stun_binding() -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+    pkt[2..4].copy_from_slice(&0x0000u16.to_be_bytes());
+    pkt[4..8].copy_from_slice(&0x2112_a442u32.to_be_bytes());
+    rand::rng().fill_bytes(&mut pkt[8..20]);
+    pkt
 }
 
 fn generate_junk(cfg: &AetherNoizeConfig) -> Vec<u8> {
@@ -322,7 +331,12 @@ pub async fn apply_obfuscation(sock: &UdpSocket, _peer: SocketAddr, cfg: &Aether
     if let Some(ref i1) = cfg.i1 {
         let payload = parse_cps(i1);
         if !payload.is_empty() {
-            let framed = wrap_ikev2(&payload);
+            let looks_like_tls = payload.len() >= 2 && payload[0] == 0x16 && payload[1] == 0x03;
+            let framed = if looks_like_tls {
+                payload
+            } else {
+                wrap_ikev2(&payload)
+            };
             send_connected(sock, &framed).await;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -376,9 +390,7 @@ pub async fn send_keepalive_junk(sock: &UdpSocket, cfg: &AetherNoizeConfig) {
         return;
     }
 
-    let base = cfg.jc_before_hs.max(1);
-    let extra = rand::rng().random_range(0..=base);
-    let count = base + extra;
+    let count = rand::rng().random_range(1..=2usize);
 
     for _ in 0..count {
         let mut junk = generate_junk(cfg);
@@ -441,5 +453,21 @@ mod tests {
         let counter = parse_cps("<c>");
         let stamp = parse_cps("<t>");
         assert_ne!(counter, stamp);
+    }
+
+    #[test]
+    fn ikev2_wrapper_obeys_rfc7296_zero_responder_spi_and_stun_cookie() {
+        let wrapped = wrap_ikev2(b"payload12345678");
+        assert!(wrapped.len() > 28 + 44);
+        assert_eq!(&wrapped[8..16], &[0u8; 8]);
+        assert_eq!(wrapped[16], 0x21);
+        assert_eq!(wrapped[18], 0x22);
+        assert_eq!(wrapped[19], 0x08);
+        let total = u32::from_be_bytes(wrapped[24..28].try_into().unwrap()) as usize;
+        assert_eq!(total, wrapped.len());
+
+        let stun = build_stun_binding();
+        assert_eq!(&stun[0..2], &[0x00, 0x01]);
+        assert_eq!(&stun[4..8], &[0x21, 0x12, 0xa4, 0x42]);
     }
 }

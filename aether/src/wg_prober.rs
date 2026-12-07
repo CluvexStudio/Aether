@@ -233,13 +233,13 @@ pub async fn hunt_wg_endpoints(
                         }
 
 
-                        if st.target_successes > 0 && found >= st.target_successes && quiet_until.is_none() {
+                        if found == 1 && want == 1 && quiet_until.is_none() && !st.quiet_after_first.is_zero() {
+                            quiet_until = Some(Instant::now() + st.quiet_after_first.max(Duration::from_secs(4)));
+                        }
+
+                        if st.target_successes > 0 && found >= st.target_successes {
                             log::info!("[+] reached target of {} endpoints, selecting best", st.target_successes);
-                            if !st.quiet_after_first.is_zero() {
-                                quiet_until = Some(Instant::now() + st.quiet_after_first);
-                            } else {
-                                break;
-                            }
+                            break;
                         }
                     }
                 }
@@ -359,13 +359,15 @@ fn build_wg_candidates(
         }
     };
 
-    let mut anchors: Vec<IpAddr> = Vec::new();
-    let mut pool: Vec<IpAddr> = Vec::new();
+    let mut anchors_v4: Vec<IpAddr> = Vec::new();
+    let mut anchors_v6: Vec<IpAddr> = Vec::new();
+    let mut pool_v4: Vec<IpAddr> = Vec::new();
+    let mut pool_v6: Vec<IpAddr> = Vec::new();
 
     if ip.want_v4() {
         for s in wireguard::wg_seeds_v4() {
             if let Ok(a) = s.parse::<Ipv4Addr>() {
-                anchors.push(IpAddr::V4(a));
+                anchors_v4.push(IpAddr::V4(a));
             }
         }
         let cidr_hosts: Vec<Vec<Ipv4Addr>> = wireguard::wg_prefixes_v4()
@@ -382,7 +384,7 @@ fn build_wg_candidates(
         for i in 0..max_len {
             for hosts in &cidr_hosts {
                 if let Some(a) = hosts.get(i) {
-                    pool.push(IpAddr::V4(*a));
+                    pool_v4.push(IpAddr::V4(*a));
                 }
             }
         }
@@ -391,7 +393,7 @@ fn build_wg_candidates(
     if ip.want_v6() {
         for s in wireguard::WG_SEEDS_V6 {
             if let Ok(a) = s.parse::<Ipv6Addr>() {
-                anchors.push(IpAddr::V6(a));
+                anchors_v6.push(IpAddr::V6(a));
             }
         }
         let per = if st.sample_per_cidr == 0 {
@@ -407,11 +409,31 @@ fn build_wg_candidates(
         for i in 0..max6 {
             for hosts in &cidr6 {
                 if let Some(a) = hosts.get(i) {
-                    pool.push(IpAddr::V6(*a));
+                    pool_v6.push(IpAddr::V6(*a));
                 }
             }
         }
     }
+
+    let interleave = |a: Vec<IpAddr>, b: Vec<IpAddr>| -> Vec<IpAddr> {
+        let mut res = Vec::with_capacity(a.len() + b.len());
+        let mut ia = a.into_iter();
+        let mut ib = b.into_iter();
+        loop {
+            match (ia.next(), ib.next()) {
+                (Some(x), Some(y)) => {
+                    res.push(x);
+                    res.push(y);
+                }
+                (Some(x), None) => res.push(x),
+                (None, Some(y)) => res.push(y),
+                (None, None) => break,
+            }
+        }
+        res
+    };
+    let anchors = interleave(anchors_v4, anchors_v6);
+    let pool = interleave(pool_v4, pool_v6);
 
     let mut out: Vec<(IpAddr, u16)> = Vec::new();
     let mut seen: HashSet<(IpAddr, u16)> = HashSet::new();
