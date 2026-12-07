@@ -254,6 +254,97 @@ impl Default for Fingerprint {
     }
 }
 
+pub fn control_tls_verify_enabled() -> bool {
+    if cfg!(test) || crate::settings::flag("AETHER_INSECURE") {
+        return false;
+    }
+    crate::settings::flag("AETHER_TLS_VERIFY")
+        || crate::settings::flag("AETHER_TLS_VERIFY_API")
+        || crate::settings::var("AETHER_TEAM")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
+pub fn load_os_roots(builder: &mut SslContextBuilder) -> usize {
+    #[cfg(windows)]
+    {
+        load_windows_root_store(builder)
+    }
+    #[cfg(not(windows))]
+    {
+        if builder.set_default_verify_paths().is_ok() {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(windows)]
+fn load_windows_root_store(builder: &mut SslContextBuilder) -> usize {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct CertContext {
+        encoding_type: u32,
+        cert_encoded: *const u8,
+        cert_encoded_len: u32,
+        cert_info: *mut c_void,
+        cert_store: *mut c_void,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenSystemStoreA(prov: usize, subsystem_protocol: *const u8) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            store: *mut c_void,
+            prev: *const CertContext,
+        ) -> *const CertContext;
+        fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;
+    }
+
+    let store_name = b"ROOT\0";
+    let mut loaded = 0usize;
+    unsafe {
+        let store = CertOpenSystemStoreA(0, store_name.as_ptr());
+        if store.is_null() {
+            return 0;
+        }
+        let mut prev: *const CertContext = std::ptr::null();
+        loop {
+            let ctx = CertEnumCertificatesInStore(store, prev);
+            if ctx.is_null() {
+                break;
+            }
+            let len = (*ctx).cert_encoded_len as usize;
+            if !(*ctx).cert_encoded.is_null() && len > 0 && len < 65536 {
+                let der = std::slice::from_raw_parts((*ctx).cert_encoded, len);
+                if let Ok(x509) = X509::from_der(der) {
+                    if builder.cert_store_mut().add_cert(x509).is_ok() {
+                        loaded += 1;
+                    }
+                }
+            }
+            prev = ctx;
+        }
+        let _ = CertCloseStore(store, 0);
+    }
+    loaded
+}
+
+impl Fingerprint {
+    pub fn chrome_pq() -> Self {
+        Fingerprint {
+            groups: "X25519MLKEM768:X25519:P-256:P-384".to_string(),
+            grease_sigalgs: true,
+            cert_compression: Some("brotli".to_string()),
+            alps: Some("new".to_string()),
+            ech_grease: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// The value of the environment variable `variable`, trimmed, unless it is not set or blank.
 fn listed(variable: &str) -> Option<String> {
     crate::settings::var(variable)
@@ -361,6 +452,17 @@ impl Fingerprint {
         }
         if self.ech_grease {
             ssl.set_enable_ech_grease(true);
+        }
+        if crate::settings::flag("AETHER_TLS_CHROME_PQ") {
+            let pq = Fingerprint::chrome_pq();
+            if self.alps.is_none() {
+                if let Some(codepoint) = &pq.alps {
+                    let _ = offer_alps(ssl, codepoint, alpn);
+                }
+            }
+            if !self.ech_grease {
+                ssl.set_enable_ech_grease(true);
+            }
         }
         if let Some(bytes) = &self.server_padding {
             ask_server_padding(ssl, bytes)?;

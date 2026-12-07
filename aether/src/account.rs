@@ -139,7 +139,7 @@ pub struct Addresses {
     pub v6: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Identity {
     pub device_id: String,
     pub access_token: String,
@@ -155,6 +155,45 @@ pub struct Identity {
     pub gateway_proxy: String,
     pub assigned_endpoint: String,
     pub refused: bool,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("device_id", &self.device_id)
+            .field("access_token", &"<redacted>")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .field("cert_issued_at", &self.cert_issued_at)
+            .field("ipv4", &self.ipv4)
+            .field("ipv6", &self.ipv6)
+            .field("wg_private_key", &"<redacted>")
+            .field("client_id", &self.client_id)
+            .field("organization", &self.organization)
+            .field("gateway_proxy", &self.gateway_proxy)
+            .field("assigned_endpoint", &self.assigned_endpoint)
+            .field("refused", &self.refused)
+            .finish()
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Identity {
+    pub fn zeroize_secrets(&mut self) {
+        zeroize_bytes(&mut self.wg_private_key);
+        zeroize_bytes(&mut self.key_pem);
+        unsafe {
+            zeroize_bytes(self.access_token.as_bytes_mut());
+        }
+    }
 }
 
 pub struct MasqueKeyPair {
@@ -181,7 +220,10 @@ pub fn generate_masque_keypair() -> Result<MasqueKeyPair> {
         .set_version(2)
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
-    let serial = BigNum::from_u32(0)
+    let mut serial_bytes = [0u8; 8];
+    let random_serial = (rand::random::<u64>() & 0x7fff_ffff_ffff_ffff) | 1;
+    serial_bytes.copy_from_slice(&random_serial.to_be_bytes());
+    let serial = BigNum::from_slice(&serial_bytes)
         .and_then(|bn| bn.to_asn1_integer())
         .map_err(|e| AetherError::Tls(e.to_string()))?;
     builder
@@ -2358,5 +2400,30 @@ mod identity_refusal_tests {
                 "{status} cannot be both retryable and a dead identity"
             );
         }
+    }
+
+    #[test]
+    fn identity_debug_redacts_secrets_and_keypair_uses_random_serial_and_os_roots_load() {
+        let id = super::handshake_identity();
+        let dbg = format!("{id:?}");
+        assert!(!dbg.contains("BEGIN PRIVATE KEY"));
+        assert!(!dbg.contains("access_token: \"token\""));
+        assert!(dbg.contains("<redacted>"));
+
+        let k1 = super::generate_masque_keypair().unwrap();
+        let k2 = super::generate_masque_keypair().unwrap();
+        let x1 = boring::x509::X509::from_pem(&k1.cert_pem).unwrap();
+        let x2 = boring::x509::X509::from_pem(&k2.cert_pem).unwrap();
+        assert_ne!(
+            x1.serial_number().to_bn().unwrap().to_vec(),
+            x2.serial_number().to_bn().unwrap().to_vec()
+        );
+
+        let mut builder =
+            boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls()).unwrap();
+        assert!(crate::tls::load_os_roots(&mut builder) > 0);
+        let pq = crate::tls::Fingerprint::chrome_pq();
+        assert!(pq.groups.contains("X25519MLKEM768"));
+        assert!(pq.ech_grease);
     }
 }

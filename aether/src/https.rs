@@ -159,13 +159,18 @@ async fn exchange(
 fn configuration(fingerprint: &Fingerprint) -> Result<ConnectConfiguration> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
-    // TLS server-certificate verification disabled (unconditional), as the fingerprint has it:
-    // the server name may be neither the HTTP host nor the address.
     fingerprint.apply(&mut builder, ALPN_H2_HTTP1)?;
+    let verify = crate::tls::control_tls_verify_enabled();
+    if verify && crate::tls::load_os_roots(&mut builder) > 0 {
+        builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+    }
     let mut config = builder
         .build()
         .configure()
         .map_err(|e| AetherError::Tls(e.to_string()))?;
+    if verify {
+        config.set_verify_hostname(true);
+    }
     fingerprint.prepare(&mut config, ALPN_H2_HTTP1)?;
     Ok(config)
 }

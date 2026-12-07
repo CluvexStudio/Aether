@@ -246,6 +246,9 @@ TLS:
   --disable-extension-permutation
                            keep BoringSSL's one order of the extensions, where
                            Chrome's change on each handshake
+  --tls-chrome-pq          enable modern Chrome 131+ PQ defaults (X25519MLKEM768,
+                           brotli cert compression, ALPS new, ECH GREASE)
+  --insecure               explicitly disable control-plane TLS certificate checks
 
 WireGuard:
   --keepalive <n>          persistent keepalive interval in seconds (default 5)
@@ -507,6 +510,8 @@ Environment variables:
   AETHER_TLS_TRUST_ANCHORS         --tls-trust-anchors
   AETHER_TLS_SERVER_PADDING        --tls-server-padding
   AETHER_ENABLE_ECH_GREASE         --enable-ech-grease
+  AETHER_TLS_CHROME_PQ             1 for --tls-chrome-pq
+  AETHER_INSECURE                  1 for --insecure
   AETHER_DISABLE_OCSP_STAPLING     --disable-ocsp-stapling
   AETHER_DISABLE_SCT               --disable-sct
   AETHER_DISABLE_SESSION_TICKET    --disable-session-ticket
@@ -753,6 +758,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--tls-trust-anchors" => set("AETHER_TLS_TRUST_ANCHORS", next_value!()),
             "--tls-server-padding" => set("AETHER_TLS_SERVER_PADDING", next_value!()),
             "--enable-ech-grease" => set("AETHER_ENABLE_ECH_GREASE", "1"),
+            "--tls-chrome-pq" => set("AETHER_TLS_CHROME_PQ", "1"),
+            "--insecure" => set("AETHER_INSECURE", "1"),
             "--disable-ocsp-stapling" => set("AETHER_DISABLE_OCSP_STAPLING", "1"),
             "--disable-sct" => set("AETHER_DISABLE_SCT", "1"),
             "--disable-session-ticket" => set("AETHER_DISABLE_SESSION_TICKET", "1"),

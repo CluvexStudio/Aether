@@ -9,6 +9,17 @@ pub const API_VERSION: &str = "v0a4471";
 
 pub const API_FRONT_ADDRESSES: [&str; 2] = ["104.24.4.6", "104.18.0.6"];
 
+pub const API_FRONT_ADDRESSES_EXTENDED: &[&str] = &[
+    "104.24.4.6",
+    "104.18.0.6",
+    "104.18.6.137",
+    "104.18.7.137",
+    "162.159.137.105",
+    "162.159.138.105",
+    "2606:4700::6812:689",
+    "2606:4700::6812:789",
+];
+
 pub const CONNECT_SNI: &str = "consumer-masque.cloudflareclient.com";
 /// The server name the MASQUE handshakes send unless --masque-sni names another, in place of
 /// CONNECT_SNI, the one the WARP client sends.

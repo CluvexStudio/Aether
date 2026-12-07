@@ -107,9 +107,12 @@ pub fn extract_jwt_from_html(html: &str) -> Option<String> {
 pub fn extract_jwt_from_cookie(header: &str) -> Option<String> {
     for part in header.split(';') {
         let entry = part.trim();
-        let value = entry
+        let Some(value) = entry
             .strip_prefix("CF_Authorization=")
-            .or_else(|| entry.strip_prefix("cf_authorization="))?;
+            .or_else(|| entry.strip_prefix("cf_authorization="))
+        else {
+            continue;
+        };
         if looks_like_jwt(value) {
             return Some(value.to_string());
         }
@@ -402,16 +405,17 @@ async fn sign_in(settings: &TeamSettings) -> Result<String> {
     )))
 }
 
+fn allow_insecure_access() -> bool {
+    cfg!(test) || crate::settings::flag("AETHER_INSECURE")
+}
+
 fn access_client() -> Result<reqwest::Client> {
     through_upstream(
         reqwest::Client::builder()
             .user_agent(crate::consts::UA_REGISTER)
             .timeout(AUTH_TIMEOUT)
-            // TLS server-certificate verification disabled (unconditional).
-            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_certs(allow_insecure_access())
             .cookie_store(true)
-            // Each request over a connection of its own, as the WARP API calls go: no connection
-            // is kept for the next one, over HTTP/1.1 or HTTP/2. The cookies stay with the client.
             .pool_max_idle_per_host(0),
     )?
     .build()
@@ -695,20 +699,45 @@ async fn fetch_token_with_service_token(settings: &TeamSettings) -> Result<Strin
         reqwest::Client::builder()
             .user_agent(crate::consts::UA_REGISTER)
             .timeout(AUTH_TIMEOUT)
-            // TLS server-certificate verification disabled (unconditional).
-            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_certs(allow_insecure_access())
             .redirect(reqwest::redirect::Policy::none()),
     )?
     .build()
     .map_err(|e| AetherError::Api(format!("access client: {e}")))?;
 
-    let response = client
-        .get(&url)
-        .header("CF-Access-Client-Id", client_id)
-        .header("CF-Access-Client-Secret", client_secret)
-        .send()
-        .await
-        .map_err(|e| AetherError::Api(format!("access request: {e}")))?;
+    let mut last_err = None;
+    let mut response_opt = None;
+    for attempt in 0..3u32 {
+        match client
+            .get(&url)
+            .header("CF-Access-Client-Id", client_id)
+            .header("CF-Access-Client-Secret", client_secret)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_server_error() && attempt < 2 => {
+                last_err = Some(format!("status {}", resp.status()));
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (1u64 << attempt))).await;
+            }
+            Ok(resp) => {
+                response_opt = Some(resp);
+                break;
+            }
+            Err(e) if attempt < 2 => {
+                last_err = Some(e.to_string());
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (1u64 << attempt))).await;
+            }
+            Err(e) => {
+                return Err(AetherError::Api(format!("access request: {e}")));
+            }
+        }
+    }
+    let response = response_opt.ok_or_else(|| {
+        AetherError::Api(format!(
+            "access request failed after retries: {}",
+            last_err.unwrap_or_default()
+        ))
+    })?;
 
     let status = response.status();
 
@@ -1072,5 +1101,12 @@ mod tests {
             assert_eq!(answer.status(), reqwest::StatusCode::OK);
         }
         assert_eq!(*counts.lock().expect("the counts"), [1, 1, 1]);
+    }
+
+    #[test]
+    fn cookie_parser_skips_preceding_attributes_before_cf_authorization() {
+        let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.signature1234567890";
+        let header = format!("theme=dark; Path=/; CF_Authorization={jwt}; HttpOnly");
+        assert_eq!(extract_jwt_from_cookie(&header).as_deref(), Some(jwt));
     }
 }
