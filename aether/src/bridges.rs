@@ -311,8 +311,11 @@ fn methods_in(output: &str) -> Vec<String> {
 fn ask(path: &Path) -> Option<Vec<String>> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let state = std::env::temp_dir().join("aether-pt-probe");
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let state = std::env::temp_dir().join(format!("aether-pt-probe-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&state).ok()?;
 
     let mut child = Command::new(path)
@@ -344,6 +347,7 @@ fn ask(path: &Path) -> Option<Vec<String>> {
     let said = receiver.recv_timeout(PROBE_TIMEOUT).ok();
     let _ = child.kill();
     let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&state);
 
     said.map(|said| methods_in(&said))
         .filter(|found| !found.is_empty())
@@ -398,12 +402,26 @@ pub fn install_hint() -> &'static str {
     }
 }
 
+fn allow_invalid_certs() -> bool {
+    crate::settings::var("AETHER_INSECURE")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 fn http_client(through: Option<std::net::SocketAddr>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(crate::consts::UA_REGISTER)
-        .timeout(REQUEST_TIMEOUT)
-        // TLS server-certificate verification disabled (unconditional).
-        .danger_accept_invalid_certs(true);
+        .timeout(REQUEST_TIMEOUT);
+
+    if allow_invalid_certs() {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
 
     match through {
         Some(proxy) => {
@@ -865,12 +883,16 @@ pub async fn keep_reachable(
         }
     }
 
-    let verdicts = futures::future::join_all(checks.into_iter().map(|check| async move {
+    use futures::StreamExt;
+
+    let verdicts: Vec<bool> = futures::stream::iter(checks.into_iter().map(|check| async move {
         match check {
             Some(running) => running.await,
             None => true,
         }
     }))
+    .buffered(16)
+    .collect()
     .await;
 
     let mut answered: BTreeMap<String, usize> = BTreeMap::new();
@@ -998,6 +1020,13 @@ pub fn waves(plan: &Plan, first: Option<&str>) -> Vec<(String, Plan)> {
 
 pub fn plan(lines: Vec<String>, source: &'static str, extra: Vec<Transport>) -> Plan {
     plan_with(lines, source, extra, discover_transports())
+}
+
+pub async fn plan_async(lines: Vec<String>, source: &'static str, extra: Vec<Transport>) -> Plan {
+    let found = tokio::task::spawn_blocking(discover_transports)
+        .await
+        .unwrap_or_default();
+    plan_with(lines, source, extra, found)
 }
 
 pub fn plan_with(
@@ -1238,5 +1267,12 @@ mod relay_tests {
         let id = "0".repeat(40);
         assert!(relay_line(&id, "not-an-address", true).is_none());
         assert!(relay_line(&id, "1.2.3.4", true).is_none());
+    }
+
+    #[test]
+    fn bridge_http_client_verifies_tls_by_default() {
+        crate::settings::remove("AETHER_INSECURE");
+        assert!(!allow_invalid_certs());
+        assert!(http_client(None).is_ok());
     }
 }

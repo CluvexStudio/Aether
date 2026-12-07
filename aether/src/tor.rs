@@ -370,7 +370,7 @@ mod with_tor {
     async fn auto_plan(state: &Path, through: Option<SocketAddr>) -> Plan {
         let (lines, source) = crate::bridges::fetch(state, through).await;
         let lines = crate::bridges::keep_reachable(lines, through).await;
-        let plan = crate::bridges::plan(lines, source, manual_transports());
+        let plan = crate::bridges::plan_async(lines, source, manual_transports()).await;
         announce(&plan);
         plan
     }
@@ -663,7 +663,9 @@ mod with_tor {
         let policy = bridges();
 
         if let Bridges::Manual(lines) = &policy {
-            let plan = crate::bridges::plan(lines.clone(), "given by hand", manual_transports());
+            let plan =
+                crate::bridges::plan_async(lines.clone(), "given by hand", manual_transports())
+                    .await;
             announce(&plan);
             if plan.is_empty() {
                 return Err(TorError::TransportMissing(crate::bridges::install_hint()).into());
