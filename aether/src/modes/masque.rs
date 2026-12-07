@@ -176,8 +176,14 @@ pub(crate) async fn run_masque(
 
     if forced.is_none() && quick_peer.is_none() {
         if let Some(cached) = lastconn::load(&lastconn_path) {
-            let ring = lastconn::usable_peers(&cached, masque_carrier());
-            if !ring.is_empty() && want_quick_reconnect(&cached).await {
+            let ip_filter = crate::settings::var("AETHER_IP")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| prober::IpScan::parse(&v))
+                .unwrap_or(prober::IpScan::V4);
+            let carrier = masque_carrier();
+            let ring = lastconn::usable_peers_for_family(&cached, carrier, ip_filter);
+            if !ring.is_empty() && want_quick_reconnect(&cached, carrier).await {
                 for peer in ring {
                     log::info!("[*] verifying cached gateway {peer} before reuse");
                     if quick_verify_masque_peer(&identity, peer, tls::session_ech(), noize_config())
@@ -210,6 +216,12 @@ pub(crate) async fn run_masque(
     loop {
         if forced.is_none() {
             if let Some(peer) = strikes.give_up(Instant::now(), MASQUE_GATEWAY_REST) {
+                lastconn::record_failure(
+                    &lastconn_path,
+                    &peer.to_string(),
+                    masque_carrier(),
+                    MASQUE_GATEWAY_REST.as_secs(),
+                );
                 log::warn!(
                     "[-] gateway {peer} failed {MASQUE_GATEWAY_STRIKES} times in a row; leaving it out of the scans for {:?}",
                     MASQUE_GATEWAY_REST

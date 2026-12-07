@@ -1,16 +1,20 @@
 use crate::provision::{enrol_zero_trust, team_scope};
 use crate::{lastconn, prober};
 
-pub(crate) async fn want_quick_reconnect(cached: &lastconn::LastConnection) -> bool {
+pub(crate) async fn want_quick_reconnect(
+    cached: &lastconn::LastConnection,
+    carrier: &str,
+) -> bool {
     match crate::settings::var("AETHER_QUICK_RECONNECT").as_deref() {
         Ok("1") | Ok("true") | Ok("yes") | Ok("on") => return true,
         Ok("0") | Ok("false") | Ok("no") | Ok("off") => return false,
         _ => {}
     }
 
+    let peer = lastconn::peer_for(cached, carrier);
+    let profile = lastconn::profile_for(cached, carrier);
     let answer = prompt_line(&format!(
-        "\nLast working gateway: {} (profile '{}')\nReconnect to it now without rescanning? [Y/n]: ",
-        cached.peer, cached.profile
+        "\nLast working gateway: {peer} (profile '{profile}')\nReconnect to it now without rescanning? [Y/n]: "
     ))
     .await;
 
