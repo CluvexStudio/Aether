@@ -1,6 +1,7 @@
 pub mod account;
 pub mod aethernoize;
 pub mod api;
+pub mod auto_transport;
 pub mod bridges;
 mod carrier;
 pub mod cli;
@@ -137,6 +138,8 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     let pinned_wiw = wiw_endpoints_from_env()?;
     let pinned_mim = mim_endpoints_from_env()?;
 
+    auto_transport::apply_default_protocol();
+
     let setting = |key: &str| crate::settings::var(key).ok();
     let protocol =
         match protocol_without_asking(&setting, !pinned_wiw.is_empty(), !pinned_mim.is_empty()) {
@@ -241,9 +244,25 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     }
     drop(core_end);
 
+    let ip_auto_v6 = auto_transport::prepare_ip_family().await;
+
     let session = async {
         match protocol {
             Protocol::Masque => {
+                if auto_transport::enabled() {
+                    let config_path = masque_config_path(&base_config);
+                    let identity = load_or_provision_masque(&config_path).await?;
+                    log::info!(
+                        "[+] identity ready: device={} ipv4={} ipv6={}",
+                        identity.device_id,
+                        identity.ipv4,
+                        identity.ipv6
+                    );
+                    let _ech = tls::EchSession::start(resolve_ech().await?);
+                    let lastconn_path = lastconn_path(&config_path);
+                    return auto_transport::run(identity, listeners, lastconn_path, ip_auto_v6)
+                        .await;
+                }
                 select_masque_transport().await;
                 let config_path = masque_config_path(&base_config);
                 let identity = load_or_provision_masque(&config_path).await?;

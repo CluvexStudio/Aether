@@ -103,6 +103,8 @@ Protocol:
                            of the way gool does, on the same carrier for both
                            hops (HTTP/3 in HTTP/3, or --h2 for HTTP/2 in HTTP/2)
   --protocol <name>        masque | wg | gool | mim
+  --auto                   probe IPv6/IPv4 and MASQUE transport variants automatically,
+                           caching the working selection per identity
 
 Classic gool (WARP-in-WARP) endpoints:
   Naming any of these selects the classic gool. Both hops are found by the
@@ -466,6 +468,7 @@ Environment variables:
   AETHER_PEER                      --peer
   AETHER_WG_PEER                   --wg-peer
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
+  AETHER_AUTO                      1 for --auto (automatic MASQUE transport selection)
   AETHER_GOOL_INNER                --gool-peer
   AETHER_GOOL_MODE                 classic for --gool-classic
   AETHER_WIW_OUTER_PEER            --wiw-outer
@@ -681,6 +684,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--mim-peers" => set("AETHER_MIM_PEERS", next_value!()),
             "--mim-scan" => set("AETHER_MIM_PEERS", "auto"),
             "--protocol" => set("AETHER_PROTOCOL", next_value!()),
+            "--auto" => set("AETHER_AUTO", "1"),
 
             "--scan" => set("AETHER_SCAN", next_value!()),
             "--turbo" => set("AETHER_SCAN", "turbo"),
