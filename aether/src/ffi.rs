@@ -617,6 +617,28 @@ pub extern "C" fn aether_team_token_clear() -> *mut c_char {
     })
 }
 
+#[no_mangle]
+pub extern "C" fn aether_stats_snapshot() -> *mut c_char {
+    respond(|| Ok(crate::control::snapshot().to_json()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aether_profile_apply(payload: *const c_char) -> *mut c_char {
+    respond(|| {
+        let raw = unsafe { read_str(payload) }?;
+        let applied = crate::control::apply_profile_str(&raw, true).map_err(describe)?;
+        Ok(json!({"applied": applied}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_reload() -> *mut c_char {
+    respond(|| {
+        let reloads = crate::control::reload().map_err(describe)?;
+        Ok(json!({"reloads": reloads}))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,6 +774,25 @@ mod tests {
         assert_eq!(result["ok"], json!(false));
         assert_eq!(result["error"], json!("the core panicked"));
         take(aether_job_free(id));
+    }
+
+    #[test]
+    fn stats_snapshot_and_profile_apply_return_structured_json() {
+        let stats = take(aether_stats_snapshot());
+        assert_eq!(stats["ok"], json!(true));
+        assert!(stats["version"].is_string());
+        assert!(stats["bytes_up"].is_u64());
+        assert!(stats["bytes_down"].is_u64());
+
+        let profile = text_of("{\"extra\":{\"AETHER_FFI_PROFILE_TEST\":\"applied_ok\"}}");
+        let applied = take(unsafe { aether_profile_apply(profile.as_ptr()) });
+        assert_eq!(applied["ok"], json!(true));
+        assert_eq!(applied["applied"], json!(1));
+        assert_eq!(
+            crate::settings::var("AETHER_FFI_PROFILE_TEST").as_deref(),
+            Ok("applied_ok")
+        );
+        crate::settings::remove("AETHER_FFI_PROFILE_TEST");
     }
 
     #[test]

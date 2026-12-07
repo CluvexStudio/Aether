@@ -108,6 +108,7 @@ impl Listeners {
     }
 
     async fn serve(&self, stack: &netstack::StackHandle) -> std::convert::Infallible {
+        let _ready = crate::control::ReadyGuard::acquire();
         let http = async {
             match &self.http {
                 Some(listener) => socks::serve_http(listener, stack.clone()).await,

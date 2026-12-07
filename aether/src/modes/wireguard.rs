@@ -452,6 +452,7 @@ pub(crate) async fn run_wireguard(
             Err(e) => log::warn!("[-] WireGuard tunnel ended: {e}; reconnecting"),
         }
         consecutive_fails_on_peer = count_tunnel_end(consecutive_fails_on_peer, started.elapsed());
+        crate::control::inc_reconnects();
 
         tokio::time::sleep(wg_reconnect_delay()).await;
     }

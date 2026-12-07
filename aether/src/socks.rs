@@ -112,10 +112,21 @@ pub fn set_gateway_proxy(address: &str) {
     }
 }
 
-static ROUTES: std::sync::OnceLock<RuleSet> = std::sync::OnceLock::new();
+static ROUTES: std::sync::OnceLock<parking_lot::RwLock<Arc<RuleSet>>> =
+    std::sync::OnceLock::new();
 
-fn routes() -> &'static RuleSet {
-    ROUTES.get_or_init(RuleSet::from_env)
+fn routes() -> Arc<RuleSet> {
+    ROUTES
+        .get_or_init(|| parking_lot::RwLock::new(Arc::new(RuleSet::from_env())))
+        .read()
+        .clone()
+}
+
+pub fn reload_routes() {
+    let fresh = Arc::new(RuleSet::from_env());
+    if let Some(lock) = ROUTES.get() {
+        *lock.write() = fresh;
+    }
 }
 
 fn host_of(target: &Target) -> Host<'_> {
@@ -320,8 +331,17 @@ where
                     }
                 };
                 enable_keepalive(&sock);
+                struct ConnGuard;
+                impl Drop for ConnGuard {
+                    fn drop(&mut self) {
+                        crate::control::dec_active_conns();
+                    }
+                }
+                crate::control::inc_active_conns();
+                let conn_guard = ConnGuard;
                 let client = serve_one(sock, peer);
                 clients.spawn(async move {
+                    let _conn_guard = conn_guard;
                     client.await;
                     drop(permit);
                 });
@@ -885,7 +905,7 @@ async fn handle_connect(
         }
     }
 
-    match decide_route(routes(), &target, named.as_deref(), port) {
+    match decide_route(&routes(), &target, named.as_deref(), port) {
         Action::Block => {
             log::debug!("[route] block tcp {target}:{port}");
             if !replied {
@@ -1625,7 +1645,9 @@ async fn handle_udp_associate(
                                 }
                                 Some(addr) => {
                                     log::trace!("[route] direct udp {dst}:{dst_port}");
-                                    let _ = direct_relay.send_to(&payload.1, addr).await;
+                                    if direct_relay.send_to(&payload.1, addr).await.is_ok() {
+                                        crate::control::add_udp_up(1);
+                                    }
                                 }
                                 None => log::debug!("[route] direct udp {dst} did not resolve"),
                             }
@@ -1643,7 +1665,9 @@ async fn handle_udp_associate(
                             }
                         }
                     };
-                    let _ = sender.send_to(dst, payload.1).await;
+                    if sender.send_to(dst, payload.1).await.is_ok() {
+                        crate::control::add_udp_up(1);
+                    }
                 }
             }
 
@@ -1651,7 +1675,9 @@ async fn handle_udp_associate(
                 let (src, data) = match maybe { Some(v) => v, None => break };
                 if let Some(c) = client {
                     let pkt = build_udp_reply(src, &data);
-                    let _ = relay.send_to(&pkt, c).await;
+                    if relay.send_to(&pkt, c).await.is_ok() {
+                        crate::control::add_udp_down(1);
+                    }
                 }
             }
 
@@ -1659,7 +1685,9 @@ async fn handle_udp_associate(
                 let (n, from) = match r { Ok(v) => v, Err(_) => continue };
                 if let Some(c) = client {
                     let pkt = build_udp_reply(from, &dbuf[..n]);
-                    let _ = relay.send_to(&pkt, c).await;
+                    if relay.send_to(&pkt, c).await.is_ok() {
+                        crate::control::add_udp_down(1);
+                    }
                 }
             }
 

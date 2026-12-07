@@ -303,6 +303,7 @@ pub(crate) async fn run_masque(
             }
         };
         strikes.ended(started.elapsed());
+        crate::control::inc_reconnects();
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] MASQUE tunnel ended: {e}; reconnecting"),

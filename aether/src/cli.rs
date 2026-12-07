@@ -412,6 +412,9 @@ Advanced:
                            debug: adds per-tunnel internals useful for troubleshooting
                            trace: everything, including per-packet noise
   --verbose                shortcut for --log-level debug (RUST_LOG overrides both)
+  --profile-file <path>    load a declarative TOML or JSON settings profile before startup
+  --api-listen <ip:port>   enable local HTTP control and Prometheus /metrics endpoint
+  --api-token <secret>     require Authorization: Bearer <secret> on control API requests
 
   -v, --version            show version and exit
   -h, --help, help         show this help and exit
@@ -426,6 +429,9 @@ Environment variables:
   AETHER_MARK                      --mark
   AETHER_STATS                     --stats
   AETHER_STATS_SECS                --stats-secs
+  AETHER_PROFILE_FILE              --profile-file
+  AETHER_API_LISTEN                --api-listen
+  AETHER_API_TOKEN                 --api-token
   AETHER_EXIT_LOC                  --exit-loc
   AETHER_EXIT_LOC_SECS             --exit-loc-secs
   AETHER_TOR                       chain for --tor, reverse, or only
@@ -729,6 +735,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--api-address" => set("AETHER_API_ADDRESS", next_value!()),
             "--api-sni" => set("AETHER_API_SNI", next_value!()),
             "--api-host" => set("AETHER_API_HOST", next_value!()),
+            "--profile-file" => set("AETHER_PROFILE_FILE", next_value!()),
+            "--api-listen" => set("AETHER_API_LISTEN", next_value!()),
+            "--api-token" => set("AETHER_API_TOKEN", next_value!()),
 
             "--team" | "--organization" => set("AETHER_TEAM", next_value!()),
             "--access-id" => set("AETHER_ACCESS_CLIENT_ID", next_value!()),

@@ -6,6 +6,7 @@ mod carrier;
 pub mod cli;
 pub mod config;
 pub mod consts;
+pub mod control;
 pub mod dns;
 pub mod egress;
 pub mod error;
@@ -72,6 +73,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
     }
+    control::apply_profile_from_env()?;
 
     let level = crate::settings::var("AETHER_LOG_LEVEL")
         .ok()
@@ -90,6 +92,9 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     egress::init()?;
     stats::init();
     let mut reporter = TaskGuard::new();
+    if let Some(task) = control::bind_and_spawn_from_env().await? {
+        reporter.push(task);
+    }
     if let Some(task) = stats::spawn_reporter() {
         reporter.push(task);
     }

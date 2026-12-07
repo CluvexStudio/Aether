@@ -364,6 +364,7 @@ pub(crate) async fn run_mim(
             Err(e) => log::warn!("[-] masque-in-masque tunnel ended: {e}; reconnecting"),
         }
         consecutive_fails = count_tunnel_end(consecutive_fails, started.elapsed());
+        crate::control::inc_reconnects();
 
         tokio::time::sleep(masque_reconnect_delay()).await;
     }
