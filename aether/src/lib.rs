@@ -35,6 +35,7 @@ pub mod tls;
 pub mod tor;
 pub mod tunnelping;
 pub mod upstream;
+pub mod watchdog;
 pub mod wg_prober;
 pub mod wireguard;
 pub mod zerotrust;

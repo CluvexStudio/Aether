@@ -186,7 +186,7 @@ pub async fn report_through_socks(proxy: SocketAddr, what: &str) -> Option<Exit>
 
     let started = std::time::Instant::now();
     let body = client
-        .get(format!("http://{TRACE_HOST}{TRACE_PATH}"))
+        .get(format!("https://{TRACE_HOST}{TRACE_PATH}"))
         .send()
         .await
         .ok()?
@@ -213,7 +213,9 @@ async fn read_trace(stack: &StackHandle) -> Result<String> {
         let mut buf = Vec::new();
         while let Some(chunk) = from_stack.recv().await {
             buf.extend_from_slice(&chunk);
-            if buf.len() > 8192 || parse_trace(&String::from_utf8_lossy(&buf)).is_some() {
+            let text = String::from_utf8_lossy(&buf);
+            if buf.len() > 8192 || (parse_trace(&text).is_some() && field(&text, "warp").is_some())
+            {
                 break;
             }
         }
@@ -262,17 +264,34 @@ fn verdict(policy: &Policy, country: Option<String>) -> Result<()> {
     Err(AetherError::from(ExitLocationError::Unsatisfied(loc)))
 }
 
+const MAX_CONSECUTIVE_WATCH_FAILS: u32 = 3;
+
 pub async fn watch(stack: &StackHandle, policy: &Policy) -> AetherError {
+    let mut consecutive_fails: u32 = 0;
     loop {
         tokio::time::sleep(policy.interval()).await;
 
         match lookup(stack).await {
-            Ok(loc) if policy.accepts(&loc) => log::debug!("exit location is still {loc}"),
+            Ok(loc) if policy.accepts(&loc) => {
+                consecutive_fails = 0;
+                log::debug!("exit location is still {loc}");
+            }
             Ok(loc) => {
                 log::warn!("[-] exit location changed to {loc}; reconnecting");
                 return AetherError::from(ExitLocationError::Changed(loc.to_string()));
             }
-            Err(e) => log::debug!("exit location check did not answer: {e}"),
+            Err(e) => {
+                consecutive_fails = consecutive_fails.saturating_add(1);
+                log::debug!(
+                    "exit location check did not answer ({consecutive_fails}/{MAX_CONSECUTIVE_WATCH_FAILS}): {e}"
+                );
+                if consecutive_fails >= MAX_CONSECUTIVE_WATCH_FAILS {
+                    log::warn!(
+                        "[-] exit location unreadable {consecutive_fails} times in a row; reconnecting"
+                    );
+                    return AetherError::from(ExitLocationError::Unreadable);
+                }
+            }
         }
     }
 }

@@ -136,18 +136,21 @@ pub(crate) fn env_value(key: &str) -> Option<String> {
 }
 
 pub(crate) fn install_netstack_panic_guard() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let from_netstack = info
-            .location()
-            .map(|l| l.file().contains("smoltcp"))
-            .unwrap_or(false);
-        if from_netstack {
-            log::debug!("[netstack] recovered from a malformed segment: {info}");
-        } else {
-            default_hook(info);
-        }
-    }));
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let from_netstack = info
+                .location()
+                .map(|l| l.file().contains("smoltcp"))
+                .unwrap_or(false);
+            if from_netstack {
+                log::debug!("[netstack] recovered from a malformed segment: {info}");
+            } else {
+                default_hook(info);
+            }
+        }));
+    });
 }
 
 fn team_endpoint() -> Option<SocketAddr> {
@@ -186,9 +189,34 @@ async fn exit_policy_guard(
     stack: &netstack::StackHandle,
     policy: &Option<exitloc::Policy>,
 ) -> AetherError {
-    match policy {
-        Some(policy) => exitloc::watch(stack, policy).await,
-        None => std::future::pending().await,
+    let policy_fut = async {
+        match policy {
+            Some(policy) => exitloc::watch(stack, policy).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        reason = policy_fut => reason,
+        reason = crate::watchdog::watch_dataplane(stack) => reason,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgePrefix {
+    V4([u8; 3]),
+    V6([u16; 3]),
+}
+
+fn edge_prefix(ip: IpAddr) -> EdgePrefix {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            EdgePrefix::V4([octets[0], octets[1], octets[2]])
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            EdgePrefix::V6([segs[0], segs[1], segs[2]])
+        }
     }
 }
 
@@ -215,10 +243,10 @@ fn spread_hops(found: &mut [SocketAddr]) {
         return;
     }
     let first = found[0];
-    let network = edge_network(first.ip());
+    let network = edge_prefix(first.ip());
     if let Some(other) = found
         .iter()
-        .position(|peer| edge_network(peer.ip()) != network)
+        .position(|peer| edge_prefix(peer.ip()) != network)
     {
         if other >= 1 {
             found.swap(1, other);

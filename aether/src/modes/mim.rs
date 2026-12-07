@@ -179,21 +179,24 @@ async fn run_masque_in_masque(
 
     let mut chosen: Option<(SocketAddr, MasqueHop, TaskGuard)> = None;
 
+    let inner_h2 = h2 && !crate::settings::flag("AETHER_MIM_INNER_H3");
+
     for inner_peer in inner_peers
         .iter()
         .copied()
         .filter(|candidate| candidate.ip() != peer.ip())
     {
-        let (inner_datagram, inner_mtu) = mim_inner_budget(outer_mtu, inner_peer, h2);
+        let (inner_datagram, inner_mtu) = mim_inner_budget(outer_mtu, inner_peer, inner_h2);
+        let headers = if inner_peer.is_ipv4() { 28 } else { 48 };
 
-        if !h2 && inner_datagram + 28 > outer_mtu {
+        if !inner_h2 && inner_datagram + headers > outer_mtu {
             log::warn!(
                 "[-] the outer link carries {outer_mtu} bytes, too little for an inner quic \
                  datagram; raise AETHER_MASQUE_MTU or use --h2 for both hops"
             );
         }
 
-        let (forwarder, forwarder_guard) = if h2 {
+        let (forwarder, forwarder_guard) = if inner_h2 {
             spawn_tcp_forwarder(&outer.stack, inner_peer).await?
         } else {
             spawn_udp_forwarder(&outer.stack, inner_peer).await?
@@ -207,8 +210,8 @@ async fn run_masque_in_masque(
             Hop {
                 peer: forwarder,
                 ech: None,
-                noize: noize_config(),
-                h2,
+                noize: crate::noize::NoizeConfig::off(),
+                h2: inner_h2,
                 mtu: inner_mtu,
                 datagram: inner_datagram,
                 version_bait: false,
@@ -288,21 +291,25 @@ pub(crate) async fn run_mim(
     let mut inner_peer = pinned.inner;
     let mut consecutive_fails: u32 = 0;
     let mut scan_settings: Option<(String, prober::IpScan)> = None;
+    let mut cooldown = crate::watchdog::PeerCooldown::from_env();
+    let mut backoff = crate::watchdog::ReconnectBackoff::new(masque_reconnect_delay());
     const MAX_CONSECUTIVE_FAILS: u32 = 2;
 
     loop {
         if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
             if pinned.outer.is_none() {
                 if let Some(peer) = outer_peer.take() {
+                    cooldown.ban(peer.ip());
                     log::warn!(
-                        "[-] outer edge {peer} failed {consecutive_fails} times in a row; rescanning"
+                        "[-] outer edge {peer} failed {consecutive_fails} times in a row; blacklisting and rescanning"
                     );
                 }
             }
             if pinned.inner.is_none() {
                 if let Some(peer) = inner_peer.take() {
+                    cooldown.ban(peer.ip());
                     log::warn!(
-                        "[-] inner edge {peer} failed {consecutive_fails} times in a row; trying another"
+                        "[-] inner edge {peer} failed {consecutive_fails} times in a row; blacklisting and trying another"
                     );
                 }
             }
@@ -321,8 +328,10 @@ pub(crate) async fn run_mim(
                     }
                 };
 
-                let avoid: HashSet<IpAddr> =
-                    pinned.inner.map(|peer| peer.ip()).into_iter().collect();
+                let mut avoid: HashSet<IpAddr> = cooldown.active_set();
+                if let Some(peer) = pinned.inner {
+                    avoid.insert(peer.ip());
+                }
                 match hunt_masque_peer(&primary, &mode_str, ip, &avoid).await {
                     Ok(peer) => peer,
                     Err(e) => {
@@ -363,9 +372,13 @@ pub(crate) async fn run_mim(
             Ok(()) => log::warn!("[-] masque-in-masque tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] masque-in-masque tunnel ended: {e}; reconnecting"),
         }
-        consecutive_fails = count_tunnel_end(consecutive_fails, started.elapsed());
+        let lasted = started.elapsed();
+        consecutive_fails = count_tunnel_end(consecutive_fails, lasted);
+        if consecutive_fails == 0 {
+            backoff.reset();
+        }
 
-        tokio::time::sleep(masque_reconnect_delay()).await;
+        tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 
