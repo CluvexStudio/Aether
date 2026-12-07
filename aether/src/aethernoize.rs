@@ -246,17 +246,25 @@ fn wrap_ikev2(payload: &[u8]) -> Vec<u8> {
     }
 
     let mut initiator_spi = [0u8; 8];
-    let mut responder_spi = [0u8; 8];
+    rand::rng().fill_bytes(&mut initiator_spi);
+    let responder_spi = [0u8; 8];
 
-    if payload.len() >= 8 {
-        initiator_spi.copy_from_slice(&payload[..8]);
-    } else {
-        rand::rng().fill_bytes(&mut initiator_spi);
+    // RFC 7296 AEAD proposal: ENCR_AES_GCM_16 (256-bit), PRF_HMAC_SHA2_256, D-H Group 14 (no INTEG).
+    const SA_BODY: [u8; 36] = [
+        0x00, 0x00, 0x00, 0x24, 0x01, 0x01, 0x00, 0x03,
+        0x03, 0x00, 0x00, 0x0c, 0x01, 0x00, 0x00, 0x14, 0x80, 0x0e, 0x01, 0x00,
+        0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x05,
+        0x00, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x0e,
+    ];
+    let mut nonce_data = payload[..payload.len().min(256)].to_vec();
+    if nonce_data.len() < 16 {
+        let start = nonce_data.len();
+        nonce_data.resize(16, 0);
+        rand::rng().fill_bytes(&mut nonce_data[start..]);
     }
-    rand::rng().fill_bytes(&mut responder_spi);
-
-    let total_length = 28u32 + 24 + payload.len() as u32;
-    let sa_payload_length = 24u16 + payload.len() as u16;
+    let sa_payload_len = (4 + SA_BODY.len()) as u16;
+    let nonce_payload_len = (4 + nonce_data.len()) as u16;
+    let total_length = 28u32 + sa_payload_len as u32 + nonce_payload_len as u32;
 
     let mut header = Vec::with_capacity(total_length as usize);
 
@@ -269,17 +277,24 @@ fn wrap_ikev2(payload: &[u8]) -> Vec<u8> {
     header.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
     header.extend_from_slice(&total_length.to_be_bytes());
 
+    header.push(0x28);
+    header.push(0x00);
+    header.extend_from_slice(&sa_payload_len.to_be_bytes());
+    header.extend_from_slice(&SA_BODY);
+
     header.push(0x00);
     header.push(0x00);
-    header.extend_from_slice(&sa_payload_length.to_be_bytes());
-
-    header.extend_from_slice(&[
-        0x00, 0x00, 0x00, 0x14, 0x01, 0x01, 0x00, 0x04, 0x03, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00,
-        0x0c, 0x00, 0x00, 0x00, 0x00,
-    ]);
-
-    header.extend_from_slice(payload);
+    header.extend_from_slice(&nonce_payload_len.to_be_bytes());
+    header.extend_from_slice(&nonce_data);
     header
+}
+
+fn frame_i1(payload: Vec<u8>) -> Vec<u8> {
+    if payload.len() >= 2 && payload[0] == 0x16 && payload[1] == 0x03 {
+        payload
+    } else {
+        wrap_ikev2(&payload)
+    }
 }
 
 fn generate_junk(cfg: &AetherNoizeConfig) -> Vec<u8> {
@@ -322,7 +337,7 @@ pub async fn apply_obfuscation(sock: &UdpSocket, _peer: SocketAddr, cfg: &Aether
     if let Some(ref i1) = cfg.i1 {
         let payload = parse_cps(i1);
         if !payload.is_empty() {
-            let framed = wrap_ikev2(&payload);
+            let framed = frame_i1(payload);
             send_connected(sock, &framed).await;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -376,9 +391,7 @@ pub async fn send_keepalive_junk(sock: &UdpSocket, cfg: &AetherNoizeConfig) {
         return;
     }
 
-    let base = cfg.jc_before_hs.max(1);
-    let extra = rand::rng().random_range(0..=base);
-    let count = base + extra;
+    let count = rand::rng().random_range(1..=2usize);
 
     for _ in 0..count {
         let mut junk = generate_junk(cfg);
@@ -441,5 +454,90 @@ mod tests {
         let counter = parse_cps("<c>");
         let stamp = parse_cps("<t>");
         assert_ne!(counter, stamp);
+    }
+
+    #[test]
+    fn ikev2_wrapper_produces_valid_rfc7296_aead_sa_and_nonce() {
+        for input in [
+            b"short".as_slice(),
+            b"payload1234567890".as_slice(),
+            &[0xabu8; 300],
+        ] {
+            let pkt = wrap_ikev2(input);
+            assert_eq!(&pkt[8..16], &[0u8; 8], "responder SPI must be zero");
+            assert_eq!(pkt[16], 0x21, "next payload must be SA (33)");
+            assert_eq!(pkt[17], 0x20, "version must be IKEv2 (2.0)");
+            assert_eq!(pkt[18], 0x22, "exchange must be IKE_SA_INIT (34)");
+            assert_eq!(pkt[19], 0x08, "flags must set Initiator");
+            assert_eq!(&pkt[20..24], &[0u8; 4], "message ID must be 0");
+            let total = u32::from_be_bytes(pkt[24..28].try_into().unwrap()) as usize;
+            assert_eq!(total, pkt.len());
+
+            // Walk SA payload at offset 28.
+            let sa = &pkt[28..];
+            assert_eq!(sa[0], 0x28, "SA next payload must be Nonce (40)");
+            assert_eq!(sa[1], 0x00);
+            let sa_len = u16::from_be_bytes([sa[2], sa[3]]) as usize;
+            assert!(sa_len >= 12 && 28 + sa_len <= pkt.len());
+
+            // Walk Proposal substructure inside SA.
+            let prop = &sa[4..sa_len];
+            assert_eq!(prop[0], 0x00, "last proposal marker");
+            let prop_len = u16::from_be_bytes([prop[2], prop[3]]) as usize;
+            assert_eq!(prop_len, prop.len(), "proposal length must match SA body");
+            assert_eq!(prop[4], 1, "proposal number 1");
+            assert_eq!(prop[5], 1, "protocol ID must be IKE");
+            assert_eq!(prop[6], 0, "IKE_SA_INIT SPI size must be 0");
+            let num_transforms = prop[7] as usize;
+            assert_eq!(num_transforms, 3);
+
+            let mut cursor = 8usize;
+            let mut transforms = Vec::new();
+            for idx in 0..num_transforms {
+                assert!(cursor + 8 <= prop_len);
+                let last_substruc = prop[cursor];
+                let expected_marker = if idx + 1 == num_transforms { 0x00 } else { 0x03 };
+                assert_eq!(last_substruc, expected_marker);
+                let t_len = u16::from_be_bytes([prop[cursor + 2], prop[cursor + 3]]) as usize;
+                assert!(t_len >= 8 && cursor + t_len <= prop_len);
+                let t_type = prop[cursor + 4];
+                let t_id = u16::from_be_bytes([prop[cursor + 6], prop[cursor + 7]]);
+                transforms.push((t_type, t_id));
+                cursor += t_len;
+            }
+            assert_eq!(cursor, prop_len, "transform lengths must sum to proposal length");
+            assert_eq!(transforms, vec![(1, 20), (2, 5), (4, 14)]);
+            assert!(
+                !transforms.iter().any(|&(ty, _)| ty == 3),
+                "INTEG transform is forbidden with AEAD cipher"
+            );
+
+            // Walk Nonce payload.
+            let nonce = &pkt[28 + sa_len..];
+            assert_eq!(nonce[0], 0x00, "Nonce is the final payload");
+            assert_eq!(nonce[1], 0x00);
+            let nonce_len = u16::from_be_bytes([nonce[2], nonce[3]]) as usize;
+            assert_eq!(nonce_len, nonce.len());
+            let nonce_data_len = nonce_len - 4;
+            assert!(
+                (16..=256).contains(&nonce_data_len),
+                "RFC 7296 requires 16..=256 nonce octets, got {nonce_data_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_shaped_i1_payload_skips_ikev2_wrapper() {
+        let gfw_i1 = AetherNoizeConfig::gfw().i1.expect("gfw i1");
+        let raw = parse_cps(&gfw_i1);
+        assert!(raw.starts_with(&[0x16, 0x03]));
+        let framed = frame_i1(raw.clone());
+        assert_eq!(framed, raw, "TLS-shaped i1 must not be wrapped in IKEv2");
+
+        let balanced_i1 = AetherNoizeConfig::balanced().i1.expect("balanced i1");
+        let balanced_raw = parse_cps(&balanced_i1);
+        let balanced_framed = frame_i1(balanced_raw.clone());
+        assert_ne!(balanced_framed, balanced_raw);
+        assert_eq!(balanced_framed[16], 0x21);
     }
 }
