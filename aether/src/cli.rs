@@ -79,9 +79,14 @@ Connection:
   -4                       scan/connect over IPv4 only (default)
   -6                       scan/connect over IPv6 only
   --dual                   scan/connect over both IPv4 and IPv6
-  --ip <v4|v6|both>        the same choice written out
+  --ip <v4|v6|both|auto>   the same choice written out (auto prefers IPv6 if reachable)
   --peer <ip:port>         force a MASQUE/WireGuard peer, skip scanning
   --wg-peer <ip:port>      force a WireGuard peer (warp-in-warp outer), skip scanning
+  --auto                   zero-touch MASQUE autopilot: probes IPv6, escalates across
+                           H3, PQ out-of-order H3, dedicated-port H2, and fragmented
+                           H2 waves, and caches the winning strategy
+  --quic-ooo-init          offer X25519MLKEM768 so QUIC Initial splits into two packets
+                           and transmit PN=1 before PN=0 to defeat DPI inspection
 
 Protocol:
   --masque                 use MASQUE over QUIC/HTTP-3 (default)
@@ -462,9 +467,11 @@ Environment variables:
                                    working (check.torproject.org:443)
   AETHER_TOR_LOG                   how loud tor is: info, debug or trace
   AETHER_QUICK_RECONNECT           1 or 0, for --quick-reconnect
-  AETHER_IP                        --ip: v4, v6 or both
+  AETHER_IP                        --ip: v4, v6, both or auto
   AETHER_PEER                      --peer
   AETHER_WG_PEER                   --wg-peer
+  AETHER_AUTO                      1 for --auto (zero-touch MASQUE autopilot)
+  AETHER_QUIC_OOO_INIT             1 for --quic-ooo-init (PQ out-of-order QUIC Initial)
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
   AETHER_GOOL_INNER                --gool-peer
   AETHER_GOOL_MODE                 classic for --gool-classic
@@ -654,6 +661,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--peer" => set("AETHER_PEER", next_value!()),
             "--wg-peer" => set("AETHER_WG_PEER", next_value!()),
+            "--auto" => set("AETHER_AUTO", "1"),
+            "--quic-ooo-init" => set("AETHER_QUIC_OOO_INIT", "1"),
 
             "--wiw-outer" | "--gool-outer" | "--outer-peer" => {
                 set("AETHER_WIW_OUTER_PEER", next_value!())

@@ -278,7 +278,13 @@ impl Fingerprint {
         Fingerprint {
             ciphers: TLS_CIPHERS.configured(),
             tls13_ciphers: listed("AETHER_TLS13_CIPHERS"),
-            groups: listed("AETHER_TLS_GROUPS").unwrap_or_else(|| CHROME_GROUPS.to_string()),
+            groups: listed("AETHER_TLS_GROUPS").unwrap_or_else(|| {
+                if crate::autopilot::quic_ooo_init_enabled() {
+                    crate::autopilot::PQ_QUIC_GROUPS.to_string()
+                } else {
+                    CHROME_GROUPS.to_string()
+                }
+            }),
             key_shares: listed("AETHER_TLS_KEY_SHARES"),
             grease: !on("AETHER_DISABLE_GREASE"),
             grease_sigalgs: on("AETHER_ENABLE_GREASE_SIGALGS"),

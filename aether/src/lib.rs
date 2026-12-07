@@ -1,6 +1,7 @@
 pub mod account;
 pub mod aethernoize;
 pub mod api;
+pub mod autopilot;
 pub mod bridges;
 mod carrier;
 pub mod cli;
@@ -101,6 +102,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     upstream::check_setting()?;
     account::forget_api_ech();
     account::forget_answered_api_host();
+    autopilot::prepare_runtime().await;
 
     let base_config =
         crate::settings::var("AETHER_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG.to_string());
@@ -244,6 +246,19 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     let session = async {
         match protocol {
             Protocol::Masque => {
+                if autopilot::enabled() {
+                    let config_path = masque_config_path(&base_config);
+                    let identity = load_or_provision_masque(&config_path).await?;
+                    log::info!(
+                        "[+] identity ready: device={} ipv4={} ipv6={}",
+                        identity.device_id,
+                        identity.ipv4,
+                        identity.ipv6
+                    );
+                    let _ech = tls::EchSession::start(resolve_ech().await?);
+                    let lastconn_path = lastconn_path(&config_path);
+                    return autopilot::run(identity, listeners, lastconn_path).await;
+                }
                 select_masque_transport().await;
                 let config_path = masque_config_path(&base_config);
                 let identity = load_or_provision_masque(&config_path).await?;

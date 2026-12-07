@@ -326,6 +326,7 @@ pub async fn run(
         send_version_bait(&init_sock, target, QUIC_V2_BAIT_WAIT, 2).await;
     }
 
+    let ooo_sock = init_sock.clone();
     let (net_tx, mut net_rx) = mpsc::channel::<NetPacket>(net_queue());
 
     let mut sockets: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
@@ -352,6 +353,7 @@ pub async fn run(
     }
 
     let h3_config = h3::Config::new()?;
+    crate::autopilot::flush_ooo_initial_to(&mut conn, &ooo_sock, peer, datagram).await?;
     let mut h3_conn: Option<h3::Connection> = None;
     let mut req_stream: Option<u64> = None;
     let mut capsules = CapsuleParser::new();
@@ -897,6 +899,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     }
 
     noize::pre_handshake(&sock, p.peer, &p.noize).await;
+    crate::autopilot::flush_ooo_initial_connected(&mut conn, &sock).await?;
 
     flush_connected(&mut conn, &sock).await?;
 
