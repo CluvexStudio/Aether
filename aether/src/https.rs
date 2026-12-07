@@ -82,15 +82,37 @@ pub async fn send_fragmented(
     timeout: Duration,
     fragment: FragmentConfig,
 ) -> Result<Response> {
-    tokio::time::timeout(timeout, exchange(request, fingerprint, ech, fragment))
-        .await
-        .map_err(|_| {
-            AetherError::Api(format!(
-                "{} did not answer within {}s",
-                authority(request.host, request.port),
-                timeout.as_secs()
-            ))
-        })?
+    tokio::time::timeout(
+        timeout,
+        exchange(request, fingerprint, ech, fragment, false),
+    )
+    .await
+    .map_err(|_| {
+        AetherError::Api(format!(
+            "{} did not answer within {}s",
+            authority(request.host, request.port),
+            timeout.as_secs()
+        ))
+    })?
+}
+
+pub(crate) async fn send_record_split(
+    request: &Request<'_>,
+    fingerprint: &Fingerprint,
+    timeout: Duration,
+) -> Result<Response> {
+    tokio::time::timeout(
+        timeout,
+        exchange(request, fingerprint, None, FragmentConfig::disabled(), true),
+    )
+    .await
+    .map_err(|_| {
+        AetherError::Api(format!(
+            "{} did not answer within {}s",
+            authority(request.host, request.port),
+            timeout.as_secs()
+        ))
+    })?
 }
 
 async fn exchange(
@@ -98,9 +120,11 @@ async fn exchange(
     fingerprint: &Fingerprint,
     mut ech: Option<&mut Vec<u8>>,
     fragment: FragmentConfig,
+    mut force_record_split: bool,
 ) -> Result<Response> {
     let (address, port) = request.address.unwrap_or((request.host, request.port));
     let mut retried = false;
+    let mut retried_split = false;
     let tls = loop {
         let mut config = configuration(fingerprint)?;
         if let Some(list) = ech.as_deref() {
@@ -112,11 +136,55 @@ async fn exchange(
         }
         let tcp = dial(address, port).await?;
         let _ = tcp.set_nodelay(true);
-        let stream = FragmentingStream::new(tcp, fragment);
-        match tokio_boring::connect(config, request.sni.unwrap_or(request.host), stream).await {
+        let use_ech_split = force_record_split || (ech.is_some() && fragment.enabled);
+        let inner_frag = if use_ech_split {
+            FragmentConfig::disabled()
+        } else {
+            fragment
+        };
+        let stream = if force_record_split {
+            crate::ech::EchSplitStream::always(FragmentingStream::new(tcp, inner_frag))
+        } else {
+            crate::ech::EchSplitStream::on_ech(
+                FragmentingStream::new(tcp, inner_frag),
+                use_ech_split,
+            )
+        };
+        let can_auto_split = ech.is_some()
+            && !use_ech_split
+            && !retried_split
+            && !crate::ech::is_loopback_host(address);
+        let connect_fut =
+            tokio_boring::connect(config, request.sni.unwrap_or(request.host), stream);
+        let connect_res = if can_auto_split {
+            match tokio::time::timeout(Duration::from_millis(2500), connect_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    log::debug!(
+                        "[https] ECH handshake with {} timed out; retrying with byte-1 record split",
+                        authority(address, port)
+                    );
+                    force_record_split = true;
+                    retried_split = true;
+                    continue;
+                }
+            }
+        } else {
+            connect_fut.await
+        };
+        match connect_res {
             Ok(tls) => break tls,
             Err(e) => {
                 let message = e.to_string();
+                if can_auto_split && !message.contains("ECH_REJECTED") {
+                    log::debug!(
+                        "[https] ECH handshake with {} failed ({message}); retrying with byte-1 record split",
+                        authority(address, port)
+                    );
+                    force_record_split = true;
+                    retried_split = true;
+                    continue;
+                }
                 // BoringSSL reports a key the server turned down as ECH_REJECTED, and only then
                 // hands out the key the server sent back.
                 let retry = match ech.as_deref_mut() {
