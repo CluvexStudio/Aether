@@ -254,6 +254,128 @@ impl Default for Fingerprint {
     }
 }
 
+pub fn load_os_roots(builder: &mut SslContextBuilder) -> usize {
+    #[cfg(windows)]
+    {
+        load_windows_root_store(builder)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(path) = std::env::var("SSL_CERT_FILE") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty()
+                && std::path::Path::new(trimmed).is_file()
+                && builder.set_ca_file(trimmed).is_ok()
+            {
+                return 1;
+            }
+        }
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-bundle.crt",
+        ] {
+            if std::path::Path::new(path).is_file() && builder.set_ca_file(path).is_ok() {
+                return 1;
+            }
+        }
+        if std::path::Path::new("/system/etc/security/cacerts").is_dir()
+            || std::env::var_os("SSL_CERT_DIR").is_some()
+        {
+            if builder.set_default_verify_paths().is_ok() {
+                return 1;
+            }
+        }
+        0
+    }
+}
+
+#[cfg(windows)]
+fn cached_windows_root_ders() -> &'static [Vec<u8>] {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct CertContext {
+        encoding_type: u32,
+        cert_encoded: *const u8,
+        cert_encoded_len: u32,
+        cert_info: *mut c_void,
+        cert_store: *mut c_void,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenSystemStoreW(prov: usize, subsystem_protocol: *const u16) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            store: *mut c_void,
+            prev: *const CertContext,
+        ) -> *const CertContext;
+        fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;
+    }
+
+    static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+        let mut ders = Vec::new();
+        unsafe {
+            let store = CertOpenSystemStoreW(0, store_name.as_ptr());
+            if store.is_null() {
+                return ders;
+            }
+            let mut prev: *const CertContext = std::ptr::null();
+            loop {
+                let ctx = CertEnumCertificatesInStore(store, prev);
+                if ctx.is_null() {
+                    break;
+                }
+                let len = (*ctx).cert_encoded_len as usize;
+                if ((*ctx).encoding_type & X509_ASN_ENCODING) != 0
+                    && !(*ctx).cert_encoded.is_null()
+                    && len > 0
+                    && len < 65536
+                {
+                    let der = std::slice::from_raw_parts((*ctx).cert_encoded, len);
+                    ders.push(der.to_vec());
+                }
+                prev = ctx;
+            }
+            let _ = CertCloseStore(store, 0);
+        }
+        ders
+    })
+}
+
+#[cfg(windows)]
+fn load_windows_root_store(builder: &mut SslContextBuilder) -> usize {
+    let mut loaded = 0usize;
+    let store = builder.cert_store_mut();
+    for der in cached_windows_root_ders() {
+        if let Ok(x509) = X509::from_der(der) {
+            if store.add_cert(x509).is_ok() {
+                loaded += 1;
+            }
+        }
+    }
+    loaded
+}
+
+impl Fingerprint {
+    pub fn chrome_pq() -> Self {
+        Fingerprint {
+            groups: "X25519MLKEM768:X25519:P-256:P-384".to_string(),
+            grease_sigalgs: true,
+            cert_compression: Some("brotli".to_string()),
+            alps: Some("new".to_string()),
+            ech_grease: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// The value of the environment variable `variable`, trimmed, unless it is not set or blank.
 fn listed(variable: &str) -> Option<String> {
     crate::settings::var(variable)
@@ -275,19 +397,24 @@ impl Fingerprint {
     /// --disable-extension-permutation (AETHER_DISABLE_EXTENSION_PERMUTATION).
     pub fn configured() -> Self {
         let on = |variable: &str| crate::settings::flag(variable);
+        let base = if on("AETHER_TLS_CHROME_PQ") {
+            Self::chrome_pq()
+        } else {
+            Self::default()
+        };
         Fingerprint {
             ciphers: TLS_CIPHERS.configured(),
             tls13_ciphers: listed("AETHER_TLS13_CIPHERS"),
-            groups: listed("AETHER_TLS_GROUPS").unwrap_or_else(|| CHROME_GROUPS.to_string()),
+            groups: listed("AETHER_TLS_GROUPS").unwrap_or(base.groups),
             key_shares: listed("AETHER_TLS_KEY_SHARES"),
             grease: !on("AETHER_DISABLE_GREASE"),
-            grease_sigalgs: on("AETHER_ENABLE_GREASE_SIGALGS"),
+            grease_sigalgs: base.grease_sigalgs || on("AETHER_ENABLE_GREASE_SIGALGS"),
             sigalgs: listed("AETHER_TLS_SIGALGS"),
-            cert_compression: listed("AETHER_TLS_CERT_COMPRESSION"),
-            alps: listed("AETHER_TLS_ALPS"),
+            cert_compression: listed("AETHER_TLS_CERT_COMPRESSION").or(base.cert_compression),
+            alps: listed("AETHER_TLS_ALPS").or(base.alps),
             trust_anchors: listed("AETHER_TLS_TRUST_ANCHORS"),
             server_padding: listed("AETHER_TLS_SERVER_PADDING"),
-            ech_grease: on("AETHER_ENABLE_ECH_GREASE"),
+            ech_grease: base.ech_grease || on("AETHER_ENABLE_ECH_GREASE"),
             ocsp_stapling: !on("AETHER_DISABLE_OCSP_STAPLING"),
             sct: !on("AETHER_DISABLE_SCT"),
             session_ticket: !on("AETHER_DISABLE_SESSION_TICKET"),
@@ -938,9 +1065,15 @@ pub struct TlsParams<'a> {
     pub expected_pins: &'a [consts::Pin],
 }
 
-fn verify_enabled() -> bool {
+pub fn verify_enabled() -> bool {
+    if crate::settings::flag("AETHER_INSECURE") {
+        return false;
+    }
     verification_wanted(
-        crate::settings::var("AETHER_TLS_VERIFY").ok().as_deref(),
+        crate::settings::var("AETHER_TLS_VERIFY")
+            .ok()
+            .or_else(|| crate::settings::var("AETHER_TLS_VERIFY_API").ok())
+            .as_deref(),
         crate::settings::var("AETHER_TEAM").ok().as_deref(),
     )
 }

@@ -159,13 +159,23 @@ async fn exchange(
 fn configuration(fingerprint: &Fingerprint) -> Result<ConnectConfiguration> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
-    // TLS server-certificate verification disabled (unconditional), as the fingerprint has it:
-    // the server name may be neither the HTTP host nor the address.
     fingerprint.apply(&mut builder, ALPN_H2_HTTP1)?;
+    let verify = crate::tls::verify_enabled();
+    if verify {
+        if crate::tls::load_os_roots(&mut builder) == 0 {
+            return Err(AetherError::Tls(
+                "TLS verification enabled but no OS root CA certificates could be loaded".into(),
+            ));
+        }
+        builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+    }
     let mut config = builder
         .build()
         .configure()
         .map_err(|e| AetherError::Tls(e.to_string()))?;
+    if verify {
+        config.set_verify_hostname(true);
+    }
     fingerprint.prepare(&mut config, ALPN_H2_HTTP1)?;
     Ok(config)
 }
@@ -1190,6 +1200,58 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn tls_verify_rejects_self_signed_cert_and_chrome_pq_populates_configured_fingerprint() {
+        let _options = crate::tls::hold_options().await;
+        let _setting = crate::upstream::hold_setting().await;
+
+        crate::settings::set("AETHER_TLS_CHROME_PQ", "1");
+        let pq_fp = Fingerprint::configured();
+        assert!(pq_fp.groups.contains("X25519MLKEM768"), "{}", pq_fp.groups);
+        assert_eq!(pq_fp.cert_compression.as_deref(), Some("brotli"));
+        assert_eq!(pq_fp.alps.as_deref(), Some("new"));
+        assert!(pq_fp.ech_grease);
+        assert!(pq_fp.grease_sigalgs);
+        crate::settings::remove("AETHER_TLS_CHROME_PQ");
+
+        // AETHER_TLS_VERIFY=0 must override --team default verification.
+        crate::settings::set("AETHER_TEAM", "acme");
+        assert!(crate::tls::verify_enabled());
+        crate::settings::set("AETHER_TLS_VERIFY", "0");
+        assert!(!crate::tls::verify_enabled());
+        crate::settings::remove("AETHER_TEAM");
+
+        // AETHER_TLS_VERIFY=1 must reject a self-signed loopback server certificate.
+        crate::settings::set("AETHER_TLS_VERIFY", "1");
+        let (addr, listener, acceptor) = test_server(b"\x02h2").await;
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, tcp).await;
+            }
+        });
+        let hdrs = headers();
+        let req = Request {
+            method: "GET",
+            host: "api.example.test",
+            port: addr.port(),
+            address: Some(("127.0.0.1", addr.port())),
+            sni: None,
+            path: "/",
+            headers: &hdrs,
+            body: None,
+        };
+        let err = send(&req, &Fingerprint::default(), None, Duration::from_secs(5))
+            .await
+            .expect_err("self-signed cert must be rejected when AETHER_TLS_VERIFY=1");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CERTIFICATE_VERIFY_FAILED") || msg.contains("verify"),
+            "unexpected error: {msg}"
+        );
+        let _ = server.await;
+        crate::settings::remove("AETHER_TLS_VERIFY");
     }
 
     #[test]

@@ -80,3 +80,16 @@ pub const MASQUE_PINS: &[Pin] = &[
         spki_sha256: *b"\x3f\xbb\x1d\x74\x52\xd3\x2b\x38\x81\xeb\x4b\x5d\x48\x42\x14\x45\xb6\xb9\xd8\xf5\x22\x59\x59\xf0\x33\x53\x2d\x50\x26\x37\xb0\x40",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn os_roots_load_and_chrome_pq_sets_mlkem_and_ech_grease() {
+        let mut builder =
+            boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls()).unwrap();
+        assert!(crate::tls::load_os_roots(&mut builder) > 0);
+        let pq = crate::tls::Fingerprint::chrome_pq();
+        assert!(pq.groups.contains("X25519MLKEM768"));
+        assert!(pq.ech_grease);
+    }
+}
