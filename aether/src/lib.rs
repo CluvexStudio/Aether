@@ -25,6 +25,7 @@ mod provision;
 pub mod psiphon;
 pub mod quic;
 mod relay;
+pub mod resolver;
 pub mod routing;
 pub mod settings;
 pub mod sniff;

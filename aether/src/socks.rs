@@ -64,7 +64,7 @@ pub enum SocksError {
     #[error("gateway {0} sent an oversized response head")]
     GatewayOversized(SocketAddr),
 }
-use crate::netstack::{StackHandle, TcpSender, UdpSender};
+use crate::netstack::{StackHandle, TcpConn, TcpSender};
 use crate::routing::{Action, Host, RuleSet};
 
 pub(crate) const VER: u8 = 0x05;
@@ -237,12 +237,23 @@ pub async fn serve<L: Borrow<TcpListener>>(listener: L, stack: StackHandle) -> R
     log::info!("[+] socks5 server listening on {listen}");
     warn_if_world_reachable("socks5", listen);
     let bind_ip = listen.ip();
+    let dns_mux = crate::resolver::MuxUdp::open(&stack)
+        .await
+        .ok()
+        .map(Arc::new);
 
     accept_clients(listener, "socks5", client_limit(), move |sock, peer| {
         let stack = stack.clone();
+        let dns_mux = dns_mux.clone();
         async move {
-            if let Err(e) = handle_client(sock, stack, bind_ip).await {
-                log::debug!("socks client {peer} ended: {e}");
+            let fut = async {
+                if let Err(e) = handle_client(sock, stack, bind_ip).await {
+                    log::debug!("socks client {peer} ended: {e}");
+                }
+            };
+            match dns_mux {
+                Some(mux) => crate::resolver::with_mux(mux, fut).await,
+                None => fut.await,
             }
         }
     })
@@ -588,233 +599,124 @@ async fn reply_bound(sock: &mut TcpStream, bound: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-async fn resolve(stack: &StackHandle, target: Target) -> Result<IpAddr> {
+async fn resolve_all(stack: &StackHandle, target: Target) -> Result<Vec<IpAddr>> {
     match target {
-        Target::Ip(ip) => Ok(ip),
+        Target::Ip(ip) => Ok(vec![ip]),
         Target::Domain(name) => {
             if let Ok(ip) = name.parse::<IpAddr>() {
-                return Ok(ip);
+                return Ok(vec![ip]);
             }
-            dns_resolve(stack, &name).await
+            crate::resolver::resolve_all_global(stack, &name).await
         }
     }
+}
+
+#[cfg(test)]
+async fn resolve(stack: &StackHandle, target: Target) -> Result<IpAddr> {
+    let ips = resolve_all(stack, target).await?;
+    ips.into_iter()
+        .next()
+        .ok_or_else(|| AetherError::from(SocksError::DnsTimeout))
+}
+
+async fn open_tcp_happy_eyeballs(
+    stack: &StackHandle,
+    ips: &[IpAddr],
+    port: u16,
+) -> Result<TcpConn> {
+    if ips.is_empty() {
+        return Err(AetherError::from(SocksError::DnsTimeout));
+    }
+    if ips.len() == 1 {
+        return stack.open_tcp(SocketAddr::new(ips[0], port)).await;
+    }
+
+    let first = stack.open_tcp(SocketAddr::new(ips[0], port));
+    tokio::pin!(first);
+    let first_early = tokio::select! {
+        biased;
+        res = &mut first => Some(res),
+        _ = tokio::time::sleep(Duration::from_millis(250)) => None,
+    };
+    let mut last_err = match first_early {
+        Some(Ok(conn)) => return Ok(conn),
+        Some(Err(e)) => Some(e),
+        None => None,
+    };
+
+    if last_err.is_none() {
+        let second = stack.open_tcp(SocketAddr::new(ips[1], port));
+        tokio::pin!(second);
+        let mut first_done = false;
+        let mut second_done = false;
+        while !first_done || !second_done {
+            let res = tokio::select! {
+                r = &mut first, if !first_done => { first_done = true; r }
+                r = &mut second, if !second_done => { second_done = true; r }
+            };
+            match res {
+                Ok(conn) => return Ok(conn),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        for &ip in ips.iter().skip(2).take(2) {
+            match stack.open_tcp(SocketAddr::new(ip, port)).await {
+                Ok(conn) => return Ok(conn),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    } else {
+        for &ip in ips.iter().skip(1).take(3) {
+            match stack.open_tcp(SocketAddr::new(ip, port)).await {
+                Ok(conn) => return Ok(conn),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| AetherError::from(SocksError::DnsTimeout)))
 }
 
 pub(crate) async fn dns_resolve(stack: &StackHandle, name: &str) -> Result<IpAddr> {
-    let udp = stack.open_udp().await?;
-    let (sender, mut from_stack) = udp.into_split();
-    let outcome = resolve_preferring_v4(&sender, &mut from_stack, name).await;
-    sender.close().await;
-    outcome
+    let ips = crate::resolver::resolve_all_global(stack, name).await?;
+    ips.into_iter()
+        .next()
+        .ok_or_else(|| AetherError::from(SocksError::NoRecord(name.to_string())))
 }
 
-async fn resolve_preferring_v4(
-    sender: &UdpSender,
-    from_stack: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-    name: &str,
-) -> Result<IpAddr> {
-    match dns_exchange(sender, from_stack, name, QTYPE_A).await? {
-        DnsAnswer::Found(ip) => Ok(ip),
-        DnsAnswer::NoSuchName => Err(AetherError::from(SocksError::NoSuchName(name.to_string()))),
-        DnsAnswer::NoRecord => match dns_exchange(sender, from_stack, name, QTYPE_AAAA).await? {
-            DnsAnswer::Found(ip) => Ok(ip),
-            _ => Err(AetherError::from(SocksError::NoRecord(name.to_string()))),
-        },
-    }
-}
-
-enum DnsAnswer {
-    Found(IpAddr),
-    NoRecord,
-    NoSuchName,
-}
-
+#[cfg(test)]
 pub(crate) fn resolver_addresses() -> Vec<SocketAddr> {
-    let configured = crate::settings::var("AETHER_DNS").unwrap_or_default();
-    let mut servers: Vec<SocketAddr> = Vec::new();
-
-    for token in configured.split([',', ' ', ';']) {
-        let entry = token.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let parsed = entry.parse::<SocketAddr>().ok().or_else(|| {
-            entry
-                .parse::<IpAddr>()
-                .ok()
-                .map(|ip| SocketAddr::new(ip, 53))
-        });
-        if let Some(server) = parsed {
-            if !servers.contains(&server) {
-                servers.push(server);
-            }
-        }
-    }
-
-    if servers.is_empty() {
-        servers.push("1.1.1.1:53".parse().unwrap());
-        servers.push("1.0.0.1:53".parse().unwrap());
-    }
-    servers
+    crate::resolver::ResolverSpec::configured_list()
+        .into_iter()
+        .filter_map(|spec| spec.udp_addr())
+        .collect()
 }
 
-async fn dns_exchange(
-    sender: &UdpSender,
-    from_stack: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-    name: &str,
-    qtype: u16,
-) -> Result<DnsAnswer> {
-    let mut last = AetherError::from(SocksError::DnsTimeout);
-
-    for server in resolver_addresses() {
-        let (query, id) = crate::dns::build_query(name, qtype);
-        if let Err(error) = sender.send_to(server, query).await {
-            last = error;
-            continue;
-        }
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-
-        loop {
-            let resp = match tokio::time::timeout_at(deadline, from_stack.recv()).await {
-                Ok(Some(resp)) => resp,
-                Ok(None) => return Err(AetherError::from(SocksError::DnsClosed)),
-                Err(_) => {
-                    last = AetherError::from(SocksError::DnsTimeoutFrom(server));
-                    break;
-                }
-            };
-
-            if !dns_response_matches(&resp.1, id, name, qtype) {
-                continue;
-            }
-            if let Some(ip) = parse_dns_answer(&resp.1, qtype) {
-                return Ok(DnsAnswer::Found(ip));
-            }
-            if dns_rcode(&resp.1) == Some(RCODE_NXDOMAIN) {
-                return Ok(DnsAnswer::NoSuchName);
-            }
-            return Ok(DnsAnswer::NoRecord);
-        }
-    }
-
-    Err(last)
-}
-
+#[cfg(test)]
 const QTYPE_A: u16 = 1;
+#[cfg(test)]
 const QTYPE_AAAA: u16 = 28;
+#[cfg(test)]
 const RCODE_NXDOMAIN: u8 = 3;
 
+#[cfg(test)]
 fn dns_rcode(resp: &[u8]) -> Option<u8> {
-    resp.get(3).map(|flags| flags & 0x0f)
+    crate::resolver::wire_rcode(resp)
 }
 
+#[cfg(test)]
+fn parse_dns_answer(resp: &[u8], qtype: u16) -> Option<IpAddr> {
+    crate::resolver::parse_first_ip(resp, qtype)
+}
+
+#[cfg(test)]
 pub(crate) fn dns_response_matches(
     resp: &[u8],
     expected_id: u16,
     expected_name: &str,
     expected_qtype: u16,
 ) -> bool {
-    if resp.len() < 12 {
-        return false;
-    }
-    if u16::from_be_bytes([resp[0], resp[1]]) != expected_id {
-        return false;
-    }
-    if resp[2] & 0x80 == 0 {
-        return false;
-    }
-    if u16::from_be_bytes([resp[4], resp[5]]) != 1 {
-        return false;
-    }
-
-    let mut pos = 12;
-    for label in expected_name.split('.') {
-        if label.is_empty() {
-            continue;
-        }
-        let len = match resp.get(pos) {
-            Some(value) => *value as usize,
-            None => return false,
-        };
-        if len != label.len() {
-            return false;
-        }
-        pos += 1;
-        let end = match pos.checked_add(len) {
-            Some(value) if value <= resp.len() => value,
-            _ => return false,
-        };
-        if !resp[pos..end].eq_ignore_ascii_case(label.as_bytes()) {
-            return false;
-        }
-        pos = end;
-    }
-
-    if resp.get(pos) != Some(&0) {
-        return false;
-    }
-    pos += 1;
-
-    if pos + 4 > resp.len() {
-        return false;
-    }
-    u16::from_be_bytes([resp[pos], resp[pos + 1]]) == expected_qtype
-}
-
-fn parse_dns_answer(resp: &[u8], qtype: u16) -> Option<IpAddr> {
-    if resp.len() < 12 {
-        return None;
-    }
-    let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
-    let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
-    let mut pos = 12;
-
-    for _ in 0..qd {
-        pos = skip_name(resp, pos)?;
-        pos = pos.checked_add(4)?;
-    }
-
-    for _ in 0..an {
-        pos = skip_name(resp, pos)?;
-        if pos + 10 > resp.len() {
-            return None;
-        }
-        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
-        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
-        pos += 10;
-        if pos + rdlen > resp.len() {
-            return None;
-        }
-        if rtype == qtype && qtype == QTYPE_A && rdlen == 4 {
-            return Some(IpAddr::V4(Ipv4Addr::new(
-                resp[pos],
-                resp[pos + 1],
-                resp[pos + 2],
-                resp[pos + 3],
-            )));
-        }
-        if rtype == qtype && qtype == QTYPE_AAAA && rdlen == 16 {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&resp[pos..pos + 16]);
-            return Some(IpAddr::V6(Ipv6Addr::from(octets)));
-        }
-        pos += rdlen;
-    }
-    None
-}
-
-fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
-    loop {
-        let len = *buf.get(pos)?;
-        if len & 0xc0 == 0xc0 {
-            return Some(pos + 2);
-        }
-        if len == 0 {
-            return Some(pos + 1);
-        }
-        pos += 1 + len as usize;
-    }
+    crate::dns::response_matches(resp, expected_id, expected_name, expected_qtype)
 }
 
 fn decide_route(set: &RuleSet, target: &Target, sniffed: Option<&str>, port: u16) -> Action {
@@ -916,15 +818,14 @@ async fn handle_connect(
                 }
                 Err(e) => {
                     retire_gateway(&e.to_string());
-                    let ip = match resolve(&stack, target).await {
-                        Ok(ip) => ip,
+                    let ips = match resolve_all(&stack, target).await {
+                        Ok(ips) => ips,
                         Err(e) => {
                             let _ = reply(&mut sock, REP_GENERAL).await;
                             return Err(e);
                         }
                     };
-                    let dst = SocketAddr::new(ip, port);
-                    match stack.open_tcp(dst).await {
+                    match open_tcp_happy_eyeballs(&stack, &ips, port).await {
                         Ok(c) => {
                             let (sender, from_stack) = c.into_split();
                             (sender, from_stack, Vec::new())
@@ -938,16 +839,15 @@ async fn handle_connect(
             }
         }
         None => {
-            let ip = match resolve(&stack, target).await {
-                Ok(ip) => ip,
+            let ips = match resolve_all(&stack, target).await {
+                Ok(ips) => ips,
                 Err(e) => {
                     let _ = reply(&mut sock, REP_GENERAL).await;
                     return Err(e);
                 }
             };
 
-            let dst = SocketAddr::new(ip, port);
-            match stack.open_tcp(dst).await {
+            match open_tcp_happy_eyeballs(&stack, &ips, port).await {
                 Ok(c) => {
                     let (sender, from_stack) = c.into_split();
                     (sender, from_stack, Vec::new())
@@ -1466,7 +1366,13 @@ fn direct_target_allowed(client: IpAddr, address: IpAddr) -> bool {
 
 async fn connect_direct(host: &str, port: u16, client: IpAddr) -> std::io::Result<TcpStream> {
     let mut last_error = None;
-    for address in tokio::net::lookup_host((host, port)).await? {
+    let raw_addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let addrs = if host.parse::<IpAddr>().is_ok() {
+        raw_addrs
+    } else {
+        crate::resolver::filter_direct_addrs(host, raw_addrs)
+    };
+    for address in addrs {
         if !direct_target_allowed(client, address.ip()) {
             last_error = Some(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -1572,6 +1478,8 @@ async fn handle_udp_associate(
 
     let udp = stack.open_udp().await?;
     let (sender, mut from_stack) = udp.into_split();
+    let sender = Arc::new(sender);
+    let udp_dns_budget = Arc::new(Semaphore::new(32));
 
     let direct_relay = crate::egress::udp_bind("0.0.0.0:0".parse().expect("a wildcard address"))?;
 
@@ -1614,7 +1522,14 @@ async fn handle_udp_associate(
                                     tokio::net::lookup_host((name.as_str(), dst_port))
                                         .await
                                         .ok()
-                                        .and_then(|mut found| found.next())
+                                        .and_then(|found| {
+                                            crate::resolver::filter_direct_addrs(
+                                                name,
+                                                found.collect(),
+                                            )
+                                            .into_iter()
+                                            .next()
+                                        })
                                 }
                             };
                             match outside {
@@ -1634,16 +1549,33 @@ async fn handle_udp_associate(
                         Action::Proxy => {}
                     }
 
-                    let dst = match dst {
-                        Target::Ip(ip) => SocketAddr::new(ip, dst_port),
+                    match dst {
+                        Target::Ip(ip) => {
+                            let _ = sender.send_to(SocketAddr::new(ip, dst_port), payload.1).await;
+                        }
                         Target::Domain(name) => {
-                            match dns_resolve(&stack, &name).await {
-                                Ok(ip) => SocketAddr::new(ip, dst_port),
-                                Err(_) => continue,
+                            if let Some(ip) = crate::resolver::lookup_cached_global(&name)
+                                .and_then(|ips| ips.into_iter().next())
+                            {
+                                let _ = sender
+                                    .send_to(SocketAddr::new(ip, dst_port), payload.1)
+                                    .await;
+                            } else if let Ok(permit) = Arc::clone(&udp_dns_budget).try_acquire_owned()
+                            {
+                                let st = stack.clone();
+                                let tx = Arc::clone(&sender);
+                                let body = payload.1;
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    if let Ok(ip) = dns_resolve(&st, &name).await {
+                                        let _ = tx
+                                            .send_to(SocketAddr::new(ip, dst_port), body)
+                                            .await;
+                                    }
+                                });
                             }
                         }
-                    };
-                    let _ = sender.send_to(dst, payload.1).await;
+                    }
                 }
             }
 
@@ -2627,12 +2559,23 @@ pub async fn serve_http<L: Borrow<TcpListener>>(listener: L, stack: StackHandle)
     let listen = listener.borrow().local_addr()?;
     log::info!("[+] http proxy listening on {listen}");
     warn_if_world_reachable("http proxy", listen);
+    let dns_mux = crate::resolver::MuxUdp::open(&stack)
+        .await
+        .ok()
+        .map(Arc::new);
 
     accept_clients(listener, "http proxy", client_limit(), move |sock, peer| {
         let stack = stack.clone();
+        let dns_mux = dns_mux.clone();
         async move {
-            if let Err(e) = handle_http_client(sock, stack).await {
-                log::debug!("http proxy client {peer} ended: {e}");
+            let fut = async {
+                if let Err(e) = handle_http_client(sock, stack).await {
+                    log::debug!("http proxy client {peer} ended: {e}");
+                }
+            };
+            match dns_mux {
+                Some(mux) => crate::resolver::with_mux(mux, fut).await,
+                None => fut.await,
             }
         }
     })
@@ -2898,8 +2841,8 @@ async fn open_tunneled(stack: &StackHandle, target: Target, port: u16) -> Result
         }
     }
 
-    let ip = resolve(stack, target).await?;
-    let conn = stack.open_tcp(SocketAddr::new(ip, port)).await?;
+    let ips = resolve_all(stack, target).await?;
+    let conn = open_tcp_happy_eyeballs(stack, &ips, port).await?;
     let (sender, from_stack) = conn.into_split();
     Ok((sender, from_stack, Vec::new()))
 }
