@@ -365,6 +365,9 @@ pub struct ScanRequest {
     pub ech_config_list: Option<Vec<u8>>,
     pub noize: noize::NoizeConfig,
     pub aethernoize: aethernoize::AetherNoizeConfig,
+    /// The last-connection file of the identity (`lastconn_path`). With `--masque-sni auto`
+    /// the tested server names are cached beside it; with none they are cached in the temp dir.
+    pub lastconn_path: Option<String>,
 }
 
 impl ScanRequest {
@@ -378,7 +381,13 @@ impl ScanRequest {
             ech_config_list: None,
             noize: noize::from_profile("firewall"),
             aethernoize: aethernoize::from_profile("balanced"),
+            lastconn_path: None,
         }
+    }
+
+    pub fn with_lastconn_path(mut self, path: &str) -> Self {
+        self.lastconn_path = Some(path.to_string());
+        self
     }
 
     pub fn with_mode(mut self, mode: &str) -> Self {
@@ -398,33 +407,89 @@ impl ScanRequest {
     }
 }
 
+/// The file the server-name cache is kept beside: the caller's last-connection file, else one in
+/// the temp dir (a failed write there only means the names are tested again next time).
+fn sni_anchor(lastconn_path: Option<&str>) -> String {
+    match lastconn_path.map(str::trim).filter(|path| !path.is_empty()) {
+        Some(path) => path.to_string(),
+        None => std::env::temp_dir()
+            .join("aether-lastconn.toml")
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+/// Makes sure the MASQUE server name is settled for `peer` (`--masque-sni auto`; a no-op in
+/// the other modes and once a name is resolved). The CLI does this in `run_masque`; a client that
+/// calls `scan`, `verify_endpoint` and `connect` itself has no such loop, so each of them does it.
+async fn settle_sni(
+    identity: &Identity,
+    peer: SocketAddr,
+    ech: Option<Vec<u8>>,
+    noize: noize::NoizeConfig,
+    lastconn_path: Option<&str>,
+) -> Result<()> {
+    crate::modes::sni_probe::settle_for_peer(identity, peer, &sni_anchor(lastconn_path), ech, noize)
+        .await
+}
+
 pub async fn scan(identity: &Identity, request: &ScanRequest, cancel: &Cancel) -> Result<Endpoint> {
     match request.transport {
         Transport::Masque => {
-            let probe = prober::MasqueProbe {
-                sni: quic::masque_sni()?,
-                authority: quic::default_authority().to_string(),
-                path: quic::default_path().to_string(),
-                cert_pem: Arc::from(identity.cert_pem.clone()),
-                key_pem: Arc::from(identity.key_pem.clone()),
-                ech_config_list: request.ech_config_list.clone().map(Arc::from),
-                noize: request.noize.clone(),
-                ports: request.ports.clone(),
-                ip: request.ip,
-                local_ipv4: crate::modes::parse_local_v4(&identity.ipv4),
-            };
-            let mode = prober::ScanMode::parse(&request.mode);
-            let avoid: HashSet<IpAddr> = request.excluded.iter().map(|peer| peer.ip()).collect();
-            let best = guard(
-                cancel,
-                prober::hunt_best_gateway_avoiding(&probe, mode, &avoid),
-            )
-            .await?;
-            Ok(Endpoint {
-                ip: best.ip,
-                port: best.port,
-                rtt_ms: best.rtt.as_millis() as u64,
-            })
+            // A name resolved earlier belongs to another network, maybe: start clean.
+            crate::sni::clear_resolved();
+            let mut avoid: HashSet<IpAddr> = request.excluded.iter().map(|peer| peer.ip()).collect();
+            let mut attempt = 0u8;
+            // Scans with the name auto mode would send before any test (the top candidate), then
+            // settles the name on the gateway found; if no name works there, one more gateway.
+            loop {
+                attempt += 1;
+                let probe = prober::MasqueProbe {
+                    sni: quic::masque_sni()?,
+                    authority: quic::default_authority().to_string(),
+                    path: quic::default_path().to_string(),
+                    cert_pem: Arc::from(identity.cert_pem.clone()),
+                    key_pem: Arc::from(identity.key_pem.clone()),
+                    ech_config_list: request.ech_config_list.clone().map(Arc::from),
+                    noize: request.noize.clone(),
+                    ports: request.ports.clone(),
+                    ip: request.ip,
+                    local_ipv4: crate::modes::parse_local_v4(&identity.ipv4),
+                };
+                let mode = prober::ScanMode::parse(&request.mode);
+                let best = guard(
+                    cancel,
+                    prober::hunt_best_gateway_avoiding(&probe, mode, &avoid),
+                )
+                .await?;
+                let peer = SocketAddr::new(best.ip, best.port);
+                let settled = guard(
+                    cancel,
+                    settle_sni(
+                        identity,
+                        peer,
+                        request.ech_config_list.clone(),
+                        request.noize.clone(),
+                        request.lastconn_path.as_deref(),
+                    ),
+                )
+                .await;
+                match settled {
+                    Ok(()) => {
+                        return Ok(Endpoint {
+                            ip: best.ip,
+                            port: best.port,
+                            rtt_ms: best.rtt.as_millis() as u64,
+                        })
+                    }
+                    Err(AetherError::Cancelled) => return Err(AetherError::Cancelled),
+                    Err(e) if attempt >= 2 => return Err(e),
+                    Err(e) => {
+                        log::info!("[sni] {e}; scanning for another gateway");
+                        avoid.insert(best.ip);
+                    }
+                }
+            }
         }
         Transport::WireGuard => {
             let probe = wg_prober::WgProbe {
@@ -460,6 +525,8 @@ pub struct TunnelSpec {
     pub aethernoize: aethernoize::AetherNoizeConfig,
     pub keepalive: u16,
     pub verify_timeout: Duration,
+    /// The last-connection file of the identity; see `ScanRequest::lastconn_path`.
+    pub lastconn_path: Option<String>,
 }
 
 impl TunnelSpec {
@@ -473,7 +540,13 @@ impl TunnelSpec {
             aethernoize: aethernoize::from_profile("balanced"),
             keepalive: 5,
             verify_timeout: Duration::from_secs(10),
+            lastconn_path: None,
         }
+    }
+
+    pub fn with_lastconn_path(mut self, path: &str) -> Self {
+        self.lastconn_path = Some(path.to_string());
+        self
     }
 
     pub fn with_socks(mut self, listen: SocketAddr) -> Self {
@@ -521,13 +594,31 @@ pub async fn verify_endpoint(
             // The check offers the job's ECH key, as its tunnel would.
             let ech = spec.ech.clone();
             let attempt = async {
-                Ok(crate::modes::masque::quick_verify_masque_peer(
+                // No server name passes on this gateway: it does not verify.
+                if let Err(e) = settle_sni(
+                    identity,
+                    peer,
+                    ech.clone(),
+                    spec.noize.clone(),
+                    spec.lastconn_path.as_deref(),
+                )
+                .await
+                {
+                    log::debug!("[-] {peer} did not verify: {e}");
+                    return Ok(false);
+                }
+                let verified = crate::modes::masque::quick_verify_masque_peer(
                     identity,
                     peer,
                     ech,
                     spec.noize.clone(),
                 )
-                .await)
+                .await;
+                if !verified {
+                    // The name may be why: let the next call test the names again.
+                    crate::sni::clear_resolved();
+                }
+                Ok(verified)
             };
             guard(cancel, attempt).await
         }
@@ -575,14 +666,27 @@ pub async fn connect(
         let tunnel = async {
             match spec.transport {
                 Transport::Masque => {
-                    crate::modes::masque::run_masque_tunnel(
+                    match settle_sni(
                         identity,
                         peer,
                         spec.ech.clone(),
                         spec.noize.clone(),
-                        &listeners,
+                        spec.lastconn_path.as_deref(),
                     )
                     .await
+                    {
+                        Ok(()) => {
+                            crate::modes::masque::run_masque_tunnel(
+                                identity,
+                                peer,
+                                spec.ech.clone(),
+                                spec.noize.clone(),
+                                &listeners,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Transport::WireGuard => {
                     crate::modes::wireguard::run_wireguard_tunnel(
@@ -601,7 +705,12 @@ pub async fn connect(
             Some(e) = breaks.recv() => Err(e),
         }
     };
-    guard(cancel, attempt).await
+    let ended = guard(cancel, attempt).await;
+    // A handshake that failed or never answered may be the server name's doing: test again next time.
+    if spec.transport == Transport::Masque && crate::modes::sni_probe::failed_on_name(&ended) {
+        crate::sni::clear_resolved();
+    }
+    ended
 }
 
 #[cfg(test)]
@@ -685,6 +794,25 @@ mod tests {
         let wg = ScanRequest::for_transport(Transport::WireGuard).with_mode("turbo");
         assert_eq!(wg.mode, "turbo");
         assert_eq!(wg.ports, wireguard::WG_PORTS.to_vec());
+    }
+
+    #[test]
+    fn the_last_connection_file_is_optional_and_kept_when_given() {
+        assert!(ScanRequest::for_transport(Transport::Masque).lastconn_path.is_none());
+        assert!(TunnelSpec::for_transport(Transport::Masque).lastconn_path.is_none());
+        let scan = ScanRequest::for_transport(Transport::Masque).with_lastconn_path("a/last.toml");
+        assert_eq!(scan.lastconn_path.as_deref(), Some("a/last.toml"));
+        let spec = TunnelSpec::for_transport(Transport::Masque).with_lastconn_path("a/last.toml");
+        assert_eq!(spec.lastconn_path.as_deref(), Some("a/last.toml"));
+    }
+
+    #[test]
+    fn the_name_cache_sits_beside_the_given_file_else_in_the_temp_dir() {
+        assert_eq!(sni_anchor(Some(" a/last.toml ")), "a/last.toml");
+        for none in [None, Some(""), Some("   ")] {
+            let anchor = sni_anchor(none);
+            assert!(anchor.ends_with("aether-lastconn.toml"), "{anchor}");
+        }
     }
 
     #[test]

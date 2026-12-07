@@ -172,13 +172,23 @@ TLS:
   the calls to the WARP API and the DoH lookup of --ech-dns, have Chrome's
   fingerprint as BoringSSL writes it, with what these change; certificates go
   unchecked, but for the MASQUE gateway's with --team or --tls-verify
-  --masque-sni <name>      the server name the MASQUE handshakes, over HTTP/3 and
-                           HTTP/2, put in their ClientHello (default
-                           www.cloudflare.com; the WARP client sends
-                           consumer-masque.cloudflareclient.com); the HTTP host,
+  --masque-sni <auto|base|name>
+                           the server name the MASQUE handshakes, over HTTP/3 and
+                           HTTP/2, put in their ClientHello. auto (default) picks
+                           the best of a list of names that pass; base is the
+                           old fixed name, www.cloudflare.com; a domain name is
+                           used as it is (the WARP client sends
+                           consumer-masque.cloudflareclient.com). The HTTP host,
                            the :authority of the CONNECT request, stays
                            cloudflareaccess.com. With --ech it is the name
                            inside the encrypted ClientHello
+  --masque-sni-list <a,b,c>
+                           the names --masque-sni auto chooses from, best first
+                           (default chatgpt.com, discord.com, spotify.com,
+                           cloudflare.com, www.cloudflare.com,
+                           cloudflareaccess.com,
+                           consumer-masque.cloudflareclient.com,
+                           one.one.one.one)
   --tls-verify             hold the certificate of the MASQUE gateway to the
                            pins aether carries (on by default with --team;
                            AETHER_TLS_VERIFY=0 turns it off)
@@ -490,7 +500,8 @@ Environment variables:
   AETHER_MASQUE_H2_FRAGMENT        --fragment (default off)
   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
-  AETHER_MASQUE_SNI                --masque-sni
+  AETHER_MASQUE_SNI                --masque-sni (auto, base or a name; default auto)
+  AETHER_MASQUE_SNI_LIST           --masque-sni-list
   AETHER_TLS_VERIFY                --tls-verify (on by default with --team)
   AETHER_ECH                       --ech
   AETHER_ECH_DNS                   --ech-dns
@@ -696,6 +707,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
             "--masque-sni" => set("AETHER_MASQUE_SNI", next_value!()),
+            "--masque-sni-list" => set("AETHER_MASQUE_SNI_LIST", next_value!()),
             "--ech" => set("AETHER_ECH", next_value!()),
             "--ech-dns" => set("AETHER_ECH_DNS", next_value!()),
             "--ech-domain" => set("AETHER_ECH_DOMAIN", next_value!()),

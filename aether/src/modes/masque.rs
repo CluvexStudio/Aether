@@ -8,6 +8,7 @@ use super::{
 };
 use crate::error::{AetherError, Result};
 use crate::modes::gool::run_gool_tunnel;
+use crate::modes::sni_probe::{ensure_sni_or_default, SniWatch};
 use crate::prompt::{select_ip_version, select_scan_mode_str, want_quick_reconnect};
 use crate::relay::TaskGuard;
 use crate::{
@@ -61,12 +62,24 @@ pub(crate) async fn hunt_masque_peer(
     ip: prober::IpScan,
     avoid: &HashSet<IpAddr>,
 ) -> Result<SocketAddr> {
+    hunt_masque_peer_with_sni(identity, mode_str, ip, avoid, &quic::masque_sni()?).await
+}
+
+/// `hunt_masque_peer` with the server name given, so that the SNI selection (`sni_probe::ensure_sni`)
+/// can scan with its best guess before any name is resolved, without touching process-wide state.
+pub(crate) async fn hunt_masque_peer_with_sni(
+    identity: &account::Identity,
+    mode_str: &str,
+    ip: prober::IpScan,
+    avoid: &HashSet<IpAddr>,
+    sni: &str,
+) -> Result<SocketAddr> {
     log::info!(
         "[*] hunting for a working MASQUE gateway (deep connect-ip + data-plane verification)"
     );
     let mode = prober::ScanMode::parse(mode_str);
     let probe = prober::MasqueProbe {
-        sni: quic::masque_sni()?,
+        sni: sni.to_string(),
         authority: quic::default_authority().to_string(),
         path: quic::default_path().to_string(),
         cert_pem: std::sync::Arc::from(identity.cert_pem.clone()),
@@ -88,7 +101,7 @@ pub(crate) async fn hunt_masque_peer(
     Ok(SocketAddr::new(best.ip, best.port))
 }
 
-fn masque_carrier() -> &'static str {
+pub(crate) fn masque_carrier() -> &'static str {
     if masque_h2::enabled() {
         lastconn::CARRIER_MASQUE_H2
     } else {
@@ -96,6 +109,11 @@ fn masque_carrier() -> &'static str {
     }
 }
 
+/// How long `quick_verify_masque_peer` waits for the gateway to answer.
+const QUICK_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A full connect-ip check of `peer` with the server name the active mode gives
+/// (`quic::masque_sni()`). The check itself is `quick_verify_masque_peer_with`.
 pub(crate) async fn quick_verify_masque_peer(
     identity: &account::Identity,
     peer: SocketAddr,
@@ -109,23 +127,37 @@ pub(crate) async fn quick_verify_masque_peer(
             return false;
         }
     };
+    quick_verify_masque_peer_with(identity, peer, ech, noize, &sni, QUICK_VERIFY_TIMEOUT).await
+}
+
+/// The check of `quick_verify_masque_peer` with the server name and the time given. It reads no
+/// process-wide state for the name, so several of these can run at once with different names
+/// (the SNI probing of `sni_probe` does).
+pub(crate) async fn quick_verify_masque_peer_with(
+    identity: &account::Identity,
+    peer: SocketAddr,
+    ech: Option<Vec<u8>>,
+    noize: noize::NoizeConfig,
+    sni: &str,
+    timeout: std::time::Duration,
+) -> bool {
     let vp = quic::VerifyParams {
         peer,
-        sni: sni.clone(),
+        sni: sni.to_string(),
         authority: quic::default_authority().to_string(),
         path: quic::default_path().to_string(),
         cert_pem: identity.cert_pem.clone(),
         key_pem: identity.key_pem.clone(),
         ech_config_list: ech.clone(),
         noize,
-        timeout: std::time::Duration::from_secs(5),
+        timeout,
         local_ipv4: parse_local_v4(&identity.ipv4),
     };
 
     if masque_h2::enabled() {
         let cfg = masque_h2::H2TunnelConfig {
             peer: masque_h2::h2_peer(peer),
-            sni,
+            sni: sni.to_string(),
             authority: quic::default_authority().to_string(),
             path: quic::default_path().to_string(),
             cert_pem: identity.cert_pem.clone(),
@@ -136,15 +168,13 @@ pub(crate) async fn quick_verify_masque_peer(
             expected_pins: consts::MASQUE_PINS,
             ech_config_list: ech,
         };
-        return masque_h2::verify_h2(&cfg, std::time::Duration::from_secs(5))
-            .await
-            .is_ok();
+        return masque_h2::verify_h2(&cfg, timeout).await.is_ok();
     }
 
     quic::verify_masque(&vp).await.is_ok()
 }
 
-fn pinned_peer() -> Option<String> {
+pub(crate) fn pinned_peer() -> Option<String> {
     crate::settings::var("AETHER_PEER").ok()
 }
 
@@ -155,6 +185,16 @@ pub(crate) async fn run_masque(
     gool_inner: Option<String>,
 ) -> Result<()> {
     let forced = pinned_peer();
+
+    // Auto SNI: resolve the server name ONCE, before the first check that depends on it.
+    let mut scan_choice: Option<(String, prober::IpScan)> = None;
+    match forced.as_deref().map(str::parse::<SocketAddr>) {
+        None => ensure_sni_or_default(&identity, &lastconn_path, None, &mut scan_choice, "").await,
+        Some(Ok(peer)) => {
+            ensure_sni_or_default(&identity, &lastconn_path, Some(peer), &mut scan_choice, "").await
+        }
+        Some(Err(_)) => {} // the loop below reports the bad peer
+    }
 
     let mut quick_peer: Option<SocketAddr> = None;
 
@@ -198,6 +238,8 @@ pub(crate) async fn run_masque(
 
     let (mode_str, ip) = if forced.is_some() || quick_peer.is_some() {
         scan_settings_from_env()
+    } else if let Some(choice) = scan_choice.take() {
+        choice
     } else {
         let mode_str = select_scan_mode_str("").await;
         let ip = select_ip_version().await;
@@ -206,8 +248,17 @@ pub(crate) async fn run_masque(
 
     let mut last_good_peer: Option<SocketAddr> = None;
     let mut strikes = GatewayStrikes::default();
+    let mut sni_watch = SniWatch::default(); // server-name failures; NOT the gateway strikes
+    let forced_addr = forced.as_deref().and_then(|p| p.parse::<SocketAddr>().ok());
 
     loop {
+        // Between sessions: re-test the name after repeated handshake failures, or resolve it
+        // if nothing is resolved yet. Never prompts: the scan settings are the ones chosen above.
+        let mut scan_slot = Some((mode_str.clone(), ip));
+        sni_watch
+            .before_cycle(&identity, &lastconn_path, forced_addr, &mut scan_slot, "")
+            .await;
+
         if forced.is_none() {
             if let Some(peer) = strikes.give_up(Instant::now(), MASQUE_GATEWAY_REST) {
                 log::warn!(
@@ -273,6 +324,10 @@ pub(crate) async fn run_masque(
 
         log::info!("[+] using cloudflare edge {peer}");
 
+        // An untested IPv6 name is tested once on this IPv4 gateway (no-op otherwise; a forced
+        // peer is tested on, never replaced).
+        sni_watch.peer_chosen(&identity, &lastconn_path, peer).await;
+
         if forced.is_none() {
             let profile = noize_profile();
             lastconn::save(
@@ -303,6 +358,7 @@ pub(crate) async fn run_masque(
             }
         };
         strikes.ended(started.elapsed());
+        sni_watch.session_ended(&lastconn_path, peer, &ended, started.elapsed());
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] MASQUE tunnel ended: {e}; reconnecting"),
@@ -718,13 +774,26 @@ mod tests {
         let identity = account::handshake_identity();
         let startup = std::time::Duration::from_secs(10);
 
-        for (option, sni) in [
-            (None, "www.cloudflare.com"),
-            (Some(consts::CONNECT_SNI), consts::CONNECT_SNI),
+        // (--masque-sni, the name auto mode resolved before the handshake, the name sent).
+        // The resolved name is the one auto sends and the one base and a manual name ignore.
+        for (option, resolved, sni) in [
+            // None given is auto: before any testing, the top candidate.
+            (None, None, "chatgpt.com"),
+            (Some("auto"), None, "chatgpt.com"),
+            (Some("auto"), Some("discord.com"), "discord.com"),
+            (Some("base"), None, "www.cloudflare.com"),
+            (Some("base"), Some("discord.com"), "www.cloudflare.com"),
+            (Some("front.example.test"), None, "front.example.test"),
+            (Some("front.example.test"), Some("discord.com"), "front.example.test"),
+            (Some(consts::CONNECT_SNI), None, consts::CONNECT_SNI),
         ] {
             match option {
                 Some(name) => crate::settings::set("AETHER_MASQUE_SNI", name),
                 None => crate::settings::remove("AETHER_MASQUE_SNI"),
+            }
+            match resolved {
+                Some(name) => crate::sni::set_resolved(name.to_string()),
+                None => crate::sni::clear_resolved(),
             }
             for h2 in [false, true] {
                 if h2 {
@@ -733,7 +802,9 @@ mod tests {
                     crate::settings::remove("AETHER_MASQUE_HTTP2");
                 }
                 for tunnel in [false, true] {
-                    let case = format!("--masque-sni {option:?}, h2 {h2}, tunnel {tunnel}");
+                    let case = format!(
+                        "--masque-sni {option:?}, resolved {resolved:?}, h2 {h2}, tunnel {tunnel}"
+                    );
                     let (address, reached) = if h2 {
                         h2_masque_server().await
                     } else {

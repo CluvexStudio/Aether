@@ -17,6 +17,7 @@ Unlike traditional VPN clients, Aether is built for environments where Deep Pack
 
 - Automatic endpoint discovery, with end-to-end data-plane validation so a gateway is only trusted once it actually passes traffic, not just once it answers the handshake
 - MASQUE (HTTP/3 & HTTP/2), with optional TLS ClientHello fragmentation on HTTP/2
+- Automatic TLS server name (`--masque-sni auto`, the default): tests a list of names once at connect time, keeps the best one, and remembers it. `--masque-sni base` restores the old fixed `www.cloudflare.com`, and `--masque-sni <domain>` sends a name of your own. Some networks block MASQUE over HTTP/2 on IPv4 when the name is `www.cloudflare.com`
 - WireGuard support
 - WireGuard over MASQUE (`--gool`), a WireGuard tunnel inside a MASQUE one for a different exit address
 - Nested WireGuard mode (`--gool-classic`), with both hops discovered by the scan or given by hand
