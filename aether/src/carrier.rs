@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use crate::error::{AetherError, Result};
 use crate::relay::TaskGuard;
@@ -79,6 +80,121 @@ pub(crate) fn carrier_upstream(name: &str, socks: SocketAddr) -> Result<String> 
         })
     })?;
     Ok(setting)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SupervisorPolicy {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub max_restarts: usize,
+    pub reset_after: Duration,
+}
+
+impl Default for SupervisorPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(30),
+            max_restarts: 5,
+            reset_after: Duration::from_secs(60),
+        }
+    }
+}
+
+fn is_fatal_carrier_error(err: &AetherError) -> bool {
+    matches!(
+        err,
+        AetherError::Cancelled
+            | AetherError::Tor(
+                crate::tor::TorError::NotBuiltIn
+                    | crate::tor::TorError::TransportMissing(_)
+                    | crate::tor::TorError::BlockedWithoutTransport(_)
+                    | crate::tor::TorError::NoReadableBridges
+                    | crate::tor::TorError::Configuration(_)
+                    | crate::tor::TorError::UpstreamProxy(_)
+            )
+            | AetherError::Psiphon(
+                crate::psiphon::PsiphonError::NotInstalled(_)
+                    | crate::psiphon::PsiphonError::Config { .. }
+                    | crate::psiphon::PsiphonError::ConfigNotAnObject(_)
+            )
+            | AetherError::Socks(_)
+    ) || matches!(err, AetherError::Io(io) if io.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+pub(crate) fn supervise_chain<F, Fut>(
+    name: &'static str,
+    place: &'static str,
+    policy: SupervisorPolicy,
+    mut spawn_chain: F,
+    core_end: tokio::sync::mpsc::UnboundedSender<AetherError>,
+    guard: &mut TaskGuard,
+) where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let supervisor = tokio::spawn(async move {
+        let mut restarts = 0usize;
+        let initial = policy.initial_backoff.min(policy.max_backoff);
+        let mut backoff = initial;
+
+        loop {
+            let started = Instant::now();
+            // Keep the child abort handle in a local TaskGuard so aborting the supervisor
+            // immediately cancels the inner carrier task instead of detaching it.
+            let child = tokio::spawn(spawn_chain());
+            let mut child_guard = TaskGuard::new();
+            child_guard.push(child.abort_handle());
+            let outcome = child.await;
+            drop(child_guard);
+
+            let err = match outcome {
+                Ok(Err(e)) => e,
+                Ok(Ok(())) => AetherError::from(CarrierError::Stopped {
+                    name: name.to_string(),
+                    place,
+                }),
+                Err(failed) if failed.is_cancelled() => return,
+                Err(failed) => AetherError::from(CarrierError::Failed {
+                    name: name.to_string(),
+                    place,
+                    reason: failed.to_string(),
+                }),
+            };
+
+            if is_fatal_carrier_error(&err) {
+                log::error!(target: "aether", "[-] {name}: {err}");
+                let _ = core_end.send(err);
+                return;
+            }
+
+            if started.elapsed() >= policy.reset_after {
+                restarts = 0;
+                backoff = initial;
+            }
+
+            restarts += 1;
+            if restarts > policy.max_restarts {
+                log::error!(
+                    target: "aether",
+                    "[-] {name}: {err} (restart budget exhausted after {} retries)",
+                    policy.max_restarts
+                );
+                let _ = core_end.send(err);
+                return;
+            }
+
+            log::warn!(
+                target: "aether",
+                "[-] {name} {place} exited ({err}); restarting in {:?} (attempt {restarts}/{})",
+                backoff,
+                policy.max_restarts
+            );
+            tokio::time::sleep(backoff).await;
+            backoff = backoff.saturating_mul(2).min(policy.max_backoff);
+        }
+    });
+    guard.push(supervisor.abort_handle());
 }
 
 #[cfg(test)]
@@ -267,6 +383,133 @@ mod tests {
                 .any(|(_, message)| message.contains("ended-with-the-core")),
             "{:?}",
             logged_errors()
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_restarts_transient_failures_and_escalates_on_exhaustion() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let policy = SupervisorPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            max_restarts: 2,
+            reset_after: Duration::from_secs(60),
+        };
+        let mut guard = TaskGuard::new();
+        supervise_chain(
+            "supervised-test",
+            INSIDE_THE_TUNNEL,
+            policy,
+            move || {
+                let c = counter.clone();
+                async move {
+                    let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(AetherError::Other(format!("transient failure #{n}")))
+                }
+            },
+            tx,
+            &mut guard,
+        );
+
+        let err = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("circuit breaker must escalate")
+            .expect("error payload");
+        assert!(err.detail().contains("transient failure #2"), "{err:?}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn supervisor_escalates_fatal_error_immediately_without_retry() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut guard = TaskGuard::new();
+        supervise_chain(
+            "fatal-test",
+            INSIDE_THE_TUNNEL,
+            SupervisorPolicy::default(),
+            move || {
+                let c = counter.clone();
+                async move {
+                    c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(AetherError::Tor(crate::tor::TorError::NotBuiltIn))
+                }
+            },
+            tx,
+            &mut guard,
+        );
+        let err = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("fatal error must escalate immediately")
+            .expect("error payload");
+        assert!(matches!(
+            err,
+            AetherError::Tor(crate::tor::TorError::NotBuiltIn)
+        ));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn supervisor_resets_budget_after_healthy_window_and_aborts_inner_child_on_drop() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct DropFlag(std::sync::Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let inner_dropped = std::sync::Arc::new(AtomicBool::new(false));
+        let drop_ref = inner_dropped.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let policy = SupervisorPolicy {
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+            max_restarts: 1,
+            reset_after: Duration::from_millis(15),
+        };
+        let mut guard = TaskGuard::new();
+        supervise_chain(
+            "reset-test",
+            INSIDE_THE_TUNNEL,
+            policy,
+            move || {
+                let c = counter.clone();
+                let d = drop_ref.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if n < 2 {
+                        Err(AetherError::Other("recoverable".into()))
+                    } else {
+                        let _flag = DropFlag(d);
+                        std::future::pending::<Result<()>>().await
+                    }
+                }
+            },
+            tx,
+            &mut guard,
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(attempts.load(Ordering::SeqCst) >= 3);
+        assert!(rx.try_recv().is_err());
+        assert!(!inner_dropped.load(Ordering::SeqCst));
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !inner_dropped.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            inner_dropped.load(Ordering::SeqCst),
+            "dropping TaskGuard must abort the inner supervised child task"
         );
     }
 }

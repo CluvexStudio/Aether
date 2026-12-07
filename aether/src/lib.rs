@@ -42,7 +42,8 @@ pub mod zerotrust;
 use std::net::SocketAddr;
 
 use crate::carrier::{
-    carrier_upstream, until_core_end, watch_chain, CARRYING_THE_TUNNEL, INSIDE_THE_TUNNEL,
+    carrier_upstream, supervise_chain, until_core_end, watch_chain, SupervisorPolicy,
+    CARRYING_THE_TUNNEL, INSIDE_THE_TUNNEL,
 };
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::{mim_endpoints_from_env, wiw_endpoints_from_env};
@@ -174,11 +175,11 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         tor::Mode::Chain => {
             let through = held;
             let state = tor::state_dir(&base_config);
-            let chain = tokio::spawn(tor::run_chain(through, state));
-            watch_chain(
+            supervise_chain(
                 "tor",
                 INSIDE_THE_TUNNEL,
-                chain,
+                SupervisorPolicy::default(),
+                move || tor::run_chain(through, state.clone()),
                 core_end.clone(),
                 &mut tor_and_psiphon,
             );
@@ -209,11 +210,11 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         psiphon::Mode::Chain => {
             let through = held;
             let state = psiphon::state_dir(&base_config);
-            let chain = tokio::spawn(psiphon::run_chain(through, state));
-            watch_chain(
+            supervise_chain(
                 "psiphon",
                 INSIDE_THE_TUNNEL,
-                chain,
+                SupervisorPolicy::default(),
+                move || psiphon::run_chain(through, state.clone()),
                 core_end.clone(),
                 &mut tor_and_psiphon,
             );
