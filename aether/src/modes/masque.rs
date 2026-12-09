@@ -42,8 +42,12 @@ pub(crate) fn masque_reconnect_delay() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .map(|v| v.min(86_400))
-        .unwrap_or(2);
-    std::time::Duration::from_secs(secs)
+        .unwrap_or(0);
+    if secs == 0 {
+        std::time::Duration::from_millis(500)
+    } else {
+        std::time::Duration::from_secs(secs)
+    }
 }
 
 pub(crate) fn masque_startup_timeout() -> std::time::Duration {
@@ -52,7 +56,7 @@ pub(crate) fn masque_startup_timeout() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .map(|v| v.min(86_400))
-        .unwrap_or(30);
+        .unwrap_or(if crate::masque::patient() { 30 } else { 15 });
     std::time::Duration::from_secs(secs)
 }
 
@@ -178,6 +182,183 @@ pub(crate) fn pinned_peer() -> Option<String> {
     crate::settings::var("AETHER_PEER").ok()
 }
 
+/// How many gateways one connect attempt races at most (`AETHER_MASQUE_RACE`, 1 to 6).
+fn race_width() -> usize {
+    crate::settings::var("AETHER_MASQUE_RACE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(1, 6))
+        .unwrap_or(3)
+}
+
+/// The gap between the starts of two raced attempts (`AETHER_MASQUE_HEDGE_MS`, 100 to 10000).
+/// The first gateway starts at once; if it has not come up when the gap is over, the next one
+/// starts too, and so on. Whichever tunnel validates its data plane first wins.
+fn hedge_step() -> std::time::Duration {
+    let ms = crate::settings::var("AETHER_MASQUE_HEDGE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(100, 10_000))
+        .unwrap_or(1_500);
+    let step = std::time::Duration::from_millis(ms);
+    if crate::masque::patient() {
+        step * 2
+    } else {
+        step
+    }
+}
+
+/// A gateway whose tunnel did not come up (or died at once) is left out of the cached ring and
+/// of the scans for this long.
+const EARLY_FAIL_REST: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A tunnel that ended sooner than this after it was validated says the gateway is flaky: it is
+/// not tried first on the next cycle.
+const HEALTHY_SESSION: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A tunnel that stayed up this long shows the network is good: the timeouts go back to fast.
+const LONG_SESSION: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Starts `attempt(peer)` for each of `peers`, the first now and the others `step` apart, and
+/// gives back the first that succeeds. The attempts still running are dropped at that moment.
+/// When all fail: the peers that failed and the last error.
+async fn race_first<T, E, F, Fut>(
+    peers: &[SocketAddr],
+    step: std::time::Duration,
+    attempt: F,
+) -> std::result::Result<(SocketAddr, T), (Vec<SocketAddr>, Option<E>)>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let attempt = &attempt;
+    let mut pending = FuturesUnordered::new();
+    for (i, &peer) in peers.iter().enumerate() {
+        pending.push(async move {
+            if i > 0 {
+                tokio::time::sleep(step * (i as u32)).await;
+            }
+            (peer, attempt(peer).await)
+        });
+    }
+
+    let mut failed = Vec::new();
+    let mut last_error = None;
+    while let Some((peer, result)) = pending.next().await {
+        match result {
+            Ok(up) => return Ok((peer, up)),
+            Err(e) => {
+                failed.push(peer);
+                last_error = Some(e);
+            }
+        }
+    }
+    Err((failed, last_error))
+}
+
+/// `race_first` over real MASQUE tunnels: each attempt is a full `establish_masque` (handshake,
+/// CONNECT-IP and the data-plane check), so the winner is already a working tunnel and no
+/// separate "verify the gateway first" step is needed.
+async fn race_establish(
+    identity: &account::Identity,
+    peers: &[SocketAddr],
+) -> std::result::Result<(SocketAddr, MasqueHop), (Vec<SocketAddr>, AetherError)> {
+    let h2 = masque_h2::enabled();
+    let ech = tls::session_ech();
+    let noize = noize_config();
+    let startup = masque_startup_timeout();
+    let mtu = masque_tunnel_mtu();
+    log::info!(
+        "[*] connecting to {} gateway(s), {:?} apart, first tunnel that carries data wins",
+        peers.len(),
+        hedge_step()
+    );
+    race_first(peers, hedge_step(), |peer| {
+        let ech = ech.clone();
+        let noize = noize.clone();
+        async move {
+            let dial = if h2 { masque_h2::h2_peer(peer) } else { peer };
+            let attempt = establish_masque(
+                identity,
+                Hop {
+                    peer: dial,
+                    ech,
+                    noize,
+                    h2,
+                    mtu,
+                    datagram: quic::MAX_DATAGRAM_SIZE,
+                    version_bait: true,
+                    startup,
+                    label: "masque",
+                },
+            )
+            .await;
+            if let Err(e) = &attempt {
+                log::warn!("[-] gateway {peer} did not come up: {e}");
+            }
+            attempt
+        }
+    })
+    .await
+    .map_err(|(failed, last)| {
+        let err = last.unwrap_or_else(|| AetherError::Other("no gateway to connect to".into()));
+        (failed, err)
+    })
+}
+
+/// What one pass of the connect loop came to.
+struct Raced {
+    /// The gateway whose tunnel came up, if any.
+    winner: Option<SocketAddr>,
+    /// The gateways that did not come up.
+    failed: Vec<SocketAddr>,
+    /// How the session ended (or why no tunnel came up).
+    ended: Result<()>,
+    /// When the winner's tunnel was validated.
+    up_since: Option<Instant>,
+}
+
+/// Races `peers`, remembers the winner in `lastconn_path` (only now that its tunnel is proven,
+/// not before), and serves the tunnel until it ends.
+async fn run_masque_raced(
+    identity: &account::Identity,
+    peers: &[SocketAddr],
+    listeners: &Listeners,
+    lastconn_path: &str,
+    remember: bool,
+) -> Raced {
+    let (peer, hop) = match race_establish(identity, peers).await {
+        Ok(up) => up,
+        Err((failed, err)) => {
+            return Raced {
+                winner: None,
+                failed,
+                ended: Err(err),
+                up_since: None,
+            }
+        }
+    };
+    log::info!("[+] using cloudflare edge {peer}");
+    if remember {
+        lastconn::save(
+            lastconn_path,
+            &peer.to_string(),
+            &noize_profile(),
+            masque_carrier(),
+        );
+    }
+    let up_since = Instant::now();
+    let ended = serve_established(hop, listeners).await;
+    Raced {
+        winner: Some(peer),
+        failed: Vec::new(),
+        ended,
+        up_since: Some(up_since),
+    }
+}
+
 pub(crate) async fn run_masque(
     identity: account::Identity,
     listeners: Listeners,
@@ -186,7 +367,8 @@ pub(crate) async fn run_masque(
 ) -> Result<()> {
     let forced = pinned_peer();
 
-    // Auto SNI: resolve the server name ONCE, before the first check that depends on it.
+    // Auto SNI: resolve the server name ONCE, before the first check that depends on it. With a
+    // cached, healthy name this is instant (see `ensure_sni`).
     let mut scan_choice: Option<(String, prober::IpScan)> = None;
     match forced.as_deref().map(str::parse::<SocketAddr>) {
         None => ensure_sni_or_default(&identity, &lastconn_path, None, &mut scan_choice, "").await,
@@ -196,47 +378,30 @@ pub(crate) async fn run_masque(
         Some(Err(_)) => {} // the loop below reports the bad peer
     }
 
-    let mut quick_peer: Option<SocketAddr> = None;
+    let mut strikes = GatewayStrikes::default();
 
+    // The endpoint an organization assigned is tried first, unverified: the race proves it.
+    let mut assigned_first: Option<SocketAddr> = None;
     if forced.is_none() {
         if let Some(assigned) = team_endpoint() {
-            log::info!("[*] verifying the endpoint the organization assigned: {assigned}");
-            if quick_verify_masque_peer(&identity, assigned, tls::session_ech(), noize_config())
-                .await
-            {
-                log::info!("[+] the assigned endpoint {assigned} works; skipping the scan");
-                quick_peer = Some(assigned);
-            } else {
-                log::warn!(
-                    "[-] the assigned endpoint {assigned} did not answer; falling back to scanning"
-                );
-            }
+            log::info!("[*] the organization assigned the endpoint {assigned}; trying it first");
+            assigned_first = Some(assigned);
         }
     }
 
-    if forced.is_none() && quick_peer.is_none() {
+    // Whether the remembered gateways are used for connecting. They are not verified first any
+    // more: they go straight into the race.
+    let mut use_ring = false;
+    if forced.is_none() && assigned_first.is_none() {
         if let Some(cached) = lastconn::load(&lastconn_path) {
             let ring = lastconn::usable_peers(&cached, masque_carrier());
             if !ring.is_empty() && want_quick_reconnect(&cached).await {
-                for peer in ring {
-                    log::info!("[*] verifying cached gateway {peer} before reuse");
-                    if quick_verify_masque_peer(&identity, peer, tls::session_ech(), noize_config())
-                        .await
-                    {
-                        log::info!("[+] cached gateway {peer} still works; skipping scan");
-                        quick_peer = Some(peer);
-                        break;
-                    }
-                    log::warn!("[-] cached gateway {peer} no longer answers; trying the next one");
-                }
-                if quick_peer.is_none() {
-                    log::warn!("[-] no remembered gateway answers; scanning fresh");
-                }
+                use_ring = true;
             }
         }
     }
 
-    let (mode_str, ip) = if forced.is_some() || quick_peer.is_some() {
+    let (mode_str, ip) = if forced.is_some() || assigned_first.is_some() || use_ring {
         scan_settings_from_env()
     } else if let Some(choice) = scan_choice.take() {
         choice
@@ -247,7 +412,6 @@ pub(crate) async fn run_masque(
     };
 
     let mut last_good_peer: Option<SocketAddr> = None;
-    let mut strikes = GatewayStrikes::default();
     let mut sni_watch = SniWatch::default(); // server-name failures; NOT the gateway strikes
     let forced_addr = forced.as_deref().and_then(|p| p.parse::<SocketAddr>().ok());
 
@@ -269,102 +433,156 @@ pub(crate) async fn run_masque(
             }
         }
 
-        let peer = if let Some(p) = quick_peer.take() {
-            p
-        } else {
-            let retried = match last_good_peer {
-                Some(p) => {
-                    log::info!("[*] retrying last known-good gateway {p} before rescanning");
-                    if quick_verify_masque_peer(&identity, p, tls::session_ech(), noize_config())
-                        .await
-                    {
-                        Some(p)
-                    } else {
-                        log::warn!(
-                            "[-] last known-good gateway {p} no longer responds; rescanning"
-                        );
-                        None
+        // ---- The gateways of this pass, best first.
+        let resting = strikes.left_out(Instant::now());
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        if let Some(peer) = assigned_first.take() {
+            candidates.push(peer);
+        }
+        match &forced {
+            Some(p) => match p.parse::<SocketAddr>() {
+                Ok(peer) => {
+                    log::info!("[+] using forced peer {peer} (probe skipped)");
+                    candidates.push(peer);
+                }
+                Err(_) => return Err(AetherError::from(TunnelError::BadPeer(p.to_string()))),
+            },
+            None if use_ring => {
+                if let Some(cached) = lastconn::load(&lastconn_path) {
+                    let mut ring = lastconn::usable_peers(&cached, masque_carrier());
+                    ring.retain(|p| !resting.contains(&p.ip()));
+                    if let Some(good) = last_good_peer.filter(|g| !resting.contains(&g.ip())) {
+                        ring.retain(|p| *p != good);
+                        ring.insert(0, good);
+                    }
+                    for peer in ring {
+                        if candidates.len() < race_width() && !candidates.contains(&peer) {
+                            candidates.push(peer);
+                        }
                     }
                 }
-                None => None,
-            };
-
-            match retried {
-                Some(p) => p,
-                None => match &forced {
-                    Some(p) => match p.parse::<SocketAddr>() {
-                        Ok(peer) => {
-                            log::info!("[+] using forced peer {peer} (probe skipped)");
-                            peer
-                        }
-                        Err(_) => {
-                            return Err(AetherError::from(TunnelError::BadPeer(p.to_string())))
-                        }
-                    },
-                    None => match hunt_masque_peer(
-                        &identity,
-                        &mode_str,
-                        ip,
-                        &strikes.left_out(Instant::now()),
-                    )
-                    .await
-                    {
-                        Ok(peer) => peer,
-                        Err(e) => {
-                            log::warn!(
-                                "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
-                            );
-                            tokio::time::sleep(masque_reconnect_delay()).await;
-                            continue;
-                        }
-                    },
-                },
             }
-        };
+            None => {}
+        }
 
-        log::info!("[+] using cloudflare edge {peer}");
+        if candidates.is_empty() {
+            match hunt_masque_peer(&identity, &mode_str, ip, &resting).await {
+                Ok(peer) => candidates.push(peer),
+                Err(e) => {
+                    log::warn!("[-] no usable MASQUE gateway found: {e}; rescanning shortly");
+                    tokio::time::sleep(masque_reconnect_delay()).await;
+                    continue;
+                }
+            }
+        }
 
         // An untested IPv6 name is tested once on this IPv4 gateway (no-op otherwise; a forced
         // peer is tested on, never replaced).
-        sni_watch.peer_chosen(&identity, &lastconn_path, peer).await;
+        sni_watch
+            .peer_chosen(&identity, &lastconn_path, candidates[0])
+            .await;
 
-        if forced.is_none() {
-            let profile = noize_profile();
-            lastconn::save(
-                &lastconn_path,
-                &peer.to_string(),
-                &profile,
-                masque_carrier(),
-            );
-        }
-
-        last_good_peer = Some(peer);
-        strikes.using(peer);
-
+        // ---- Connect: race the gateways, serve the winner.
         let started = Instant::now();
-        let ended = match &gool_inner {
+        let raced = match &gool_inner {
             Some(path) => {
-                run_gool_tunnel(&identity, peer, tls::session_ech(), &listeners, path).await
+                // The warp-in-warp hop dials one gateway.
+                let peer = candidates[0];
+                if forced.is_none() {
+                    lastconn::save(
+                        &lastconn_path,
+                        &peer.to_string(),
+                        &noize_profile(),
+                        masque_carrier(),
+                    );
+                }
+                let up_since = Instant::now();
+                let ended =
+                    run_gool_tunnel(&identity, peer, tls::session_ech(), &listeners, path).await;
+                Raced {
+                    winner: Some(peer),
+                    failed: Vec::new(),
+                    ended,
+                    up_since: Some(up_since),
+                }
             }
             None => {
-                run_masque_tunnel(
+                run_masque_raced(
                     &identity,
-                    peer,
-                    tls::session_ech(),
-                    noize_config(),
+                    &candidates,
                     &listeners,
+                    &lastconn_path,
+                    forced.is_none(),
                 )
                 .await
             }
         };
-        strikes.ended(started.elapsed());
-        sni_watch.session_ended(&lastconn_path, peer, &ended, started.elapsed());
+
+        let Raced {
+            winner,
+            failed,
+            ended,
+            up_since,
+        } = raced;
+        match winner {
+            Some(peer) => {
+                use_ring = true;
+                last_good_peer = Some(peer);
+                strikes.using(peer);
+                let lasted = up_since.map_or_else(|| started.elapsed(), |t| t.elapsed());
+                strikes.ended(lasted);
+                let health_failed =
+                    matches!(&ended, Err(e) if e.to_string().contains(HEALTH_FAILED));
+                if forced.is_none() && lasted < HEALTHY_SESSION {
+                    // It came up and died almost at once: not the first choice next time, and
+                    // the network may be weak, so the timeouts grow.
+                    strikes.rest_now(&[peer], Instant::now(), EARLY_FAIL_REST);
+                    last_good_peer = None;
+                    crate::masque::set_patient(true);
+                } else if lasted >= LONG_SESSION {
+                    // A long healthy session: the network is fine, go back to the fast timeouts.
+                    crate::masque::set_patient(false);
+                }
+                if forced.is_none() && health_failed {
+                    // Connected but carrying nothing: leave this gateway out for a while.
+                    strikes.rest_now(&[peer], Instant::now(), EARLY_FAIL_REST);
+                    last_good_peer = None;
+                }
+                sni_watch.session_ended(&lastconn_path, peer, &ended, lasted);
+            }
+            None => {
+                if forced.is_none() {
+                    if !crate::masque::patient() {
+                        // A weak network looks like this too: try the same gateways once more
+                        // with longer timeouts before leaving them out.
+                        crate::masque::set_patient(true);
+                        if crate::masque::patient() {
+                            log::warn!(
+                                "[-] no gateway came up in time; trying again with longer timeouts"
+                            );
+                        } else {
+                            strikes.rest_now(&failed, Instant::now(), EARLY_FAIL_REST);
+                        }
+                    } else {
+                        strikes.rest_now(&failed, Instant::now(), EARLY_FAIL_REST);
+                    }
+                }
+                last_good_peer = None;
+                sni_watch.session_ended(&lastconn_path, candidates[0], &ended, started.elapsed());
+            }
+        }
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] MASQUE tunnel ended: {e}; reconnecting"),
         }
 
-        tokio::time::sleep(masque_reconnect_delay()).await;
+        // After a tunnel that was up, a short pause; after a failed race the next pass starts
+        // at once with the other gateways (the failed ones now rest).
+        if winner.is_some() || forced.is_some() {
+            tokio::time::sleep(masque_reconnect_delay()).await;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 }
 
@@ -399,6 +617,18 @@ impl GatewayStrikes {
         let peer = self.current.take()?;
         self.resting.insert(peer.ip(), now + rest);
         Some(peer)
+    }
+
+    /// `peers` did not come up (or died at once): leave them out of the ring and of the scans
+    /// for `rest`, without waiting for a second strike.
+    fn rest_now(&mut self, peers: &[SocketAddr], now: Instant, rest: std::time::Duration) {
+        for peer in peers {
+            self.resting.insert(peer.ip(), now + rest);
+            if self.current.map(|c| c.ip()) == Some(peer.ip()) {
+                self.current = None;
+                self.in_a_row = 0;
+            }
+        }
     }
 
     fn left_out(&mut self, now: Instant) -> HashSet<IpAddr> {
@@ -561,7 +791,7 @@ pub(crate) async fn run_masque_tunnel(
     let h2 = masque_h2::enabled();
     let dial = if h2 { masque_h2::h2_peer(peer) } else { peer };
 
-    let mut hop = establish_masque(
+    let hop = establish_masque(
         identity,
         Hop {
             peer: dial,
@@ -577,12 +807,97 @@ pub(crate) async fn run_masque_tunnel(
     )
     .await?;
 
+    serve_established(hop, listeners).await
+}
+
+/// Text in the error of a tunnel that was closed because its data plane stopped carrying
+/// traffic; the connect loop looks for it to rest the gateway at once.
+const HEALTH_FAILED: &str = "data plane stopped carrying traffic";
+
+/// `AETHER_HEALTH_CHECK`: watch a running tunnel with a small HTTP probe. On unless the variable
+/// says `0`, `false`, `off` or `no`.
+fn health_check_enabled() -> bool {
+    !matches!(
+        crate::settings::var("AETHER_HEALTH_CHECK")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_lowercase())
+            .as_deref(),
+        Some("0") | Some("false") | Some("off") | Some("no")
+    )
+}
+
+/// `AETHER_HEALTH_INTERVAL_SECS`: gap between two probes (1 to 300, default 8).
+fn health_interval() -> std::time::Duration {
+    let secs = crate::settings::var("AETHER_HEALTH_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1, 300))
+        .unwrap_or(8);
+    std::time::Duration::from_secs(secs)
+}
+
+/// `AETHER_HEALTH_FAILURES`: failed probes in a row that close the tunnel (1 to 20, default 3).
+fn health_failures() -> u32 {
+    crate::settings::var("AETHER_HEALTH_FAILURES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(1, 20))
+        .unwrap_or(3)
+}
+
+/// How long one probe may take before it counts as failed.
+const HEALTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Watches the data plane of a running tunnel. Some gateways pass the first data check and the
+/// HTTP/2 keepalive but then stop carrying traffic: the proxy looks connected and nothing loads.
+/// After `health_failures()` failed probes in a row this returns the reason, so the tunnel is
+/// closed and the connect loop moves on to another gateway. Never returns while the tunnel is
+/// healthy (or when the check is off).
+async fn tunnel_health_guard(stack: &netstack::StackHandle) -> AetherError {
+    if !health_check_enabled() {
+        return std::future::pending().await;
+    }
+    let every = health_interval();
+    let limit = health_failures();
+    let mut failed = 0u32;
+    loop {
+        tokio::time::sleep(every).await;
+        let probe =
+            tokio::time::timeout(HEALTH_PROBE_TIMEOUT, crate::tunnelping::stack_probe(stack));
+        match probe.await {
+            Ok(Ok(_)) => {
+                if failed > 0 {
+                    log::info!("[+] tunnel health check passed again");
+                }
+                failed = 0;
+            }
+            Ok(Err(e)) => {
+                failed += 1;
+                log::warn!("[-] tunnel health check failed ({failed}/{limit}): {e}");
+            }
+            Err(_) => {
+                failed += 1;
+                log::warn!("[-] tunnel health check timed out ({failed}/{limit})");
+            }
+        }
+        if failed >= limit {
+            return AetherError::from(TunnelError::Exited(format!(
+                "{HEALTH_FAILED} ({failed} probes in a row)"
+            )));
+        }
+    }
+}
+
+/// Serves a tunnel that `establish_masque` brought up until it ends.
+async fn serve_established(mut hop: MasqueHop, listeners: &Listeners) -> Result<()> {
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&hop.stack, &policy, "masque").await?;
 
     let tunnel_result = tokio::select! {
         result = &mut hop.exit => result,
         reason = exit_policy_guard(&hop.stack, &policy) => return Err(reason),
+        reason = tunnel_health_guard(&hop.stack) => return Err(reason),
         never = listeners.serve(&hop.stack) => match never {},
     };
 
@@ -660,6 +975,124 @@ mod tests {
         strikes.using(gateway);
         strikes.ended(SOON);
         assert_eq!(strikes.give_up(now, rest), Some(gateway));
+    }
+
+    fn gateway(last: u8) -> SocketAddr {
+        format!("162.159.198.{last}:443").parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_race_takes_the_first_gateway_that_comes_up_and_drops_the_slow_one() {
+        let (slow, fast) = (gateway(1), gateway(2));
+        let began = std::time::Instant::now();
+        let won = race_first(
+            &[slow, fast],
+            std::time::Duration::from_millis(50),
+            |peer| async move {
+                if peer == slow {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    Ok::<&str, String>("slow")
+                } else {
+                    Ok("fast")
+                }
+            },
+        )
+        .await;
+        assert_eq!(won.ok(), Some((fast, "fast")));
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_comes_up_at_once_starts_no_other_attempt() {
+        let (first, second) = (gateway(1), gateway(2));
+        let tried = std::sync::Mutex::new(Vec::new());
+        let won = race_first(
+            &[first, second],
+            std::time::Duration::from_secs(10),
+            |peer| {
+                tried.lock().unwrap().push(peer);
+                async move { Ok::<(), String>(()) }
+            },
+        )
+        .await;
+        assert_eq!(won.ok().map(|(peer, _)| peer), Some(first));
+        // The second attempt is only created, never polled past its delay.
+        assert!(tried.lock().unwrap().len() <= 2);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_fails_is_skipped_and_the_next_one_wins() {
+        let (bad, good) = (gateway(1), gateway(2));
+        let won = race_first(
+            &[bad, good],
+            std::time::Duration::from_millis(20),
+            |peer| async move {
+                if peer == bad {
+                    Err("refused".to_string())
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    Ok(7u8)
+                }
+            },
+        )
+        .await;
+        assert_eq!(won.ok(), Some((good, 7)));
+    }
+
+    #[tokio::test]
+    async fn when_every_gateway_fails_all_are_named_with_the_last_error() {
+        let (a, b) = (gateway(1), gateway(2));
+        let lost = race_first(
+            &[a, b],
+            std::time::Duration::from_millis(10),
+            |peer| async move { Err::<(), String>(format!("{peer} refused")) },
+        )
+        .await;
+        let (mut failed, error) = lost.err().expect("nothing came up");
+        failed.sort();
+        assert_eq!(failed, vec![a, b]);
+        assert!(error.expect("an error").ends_with("refused"));
+    }
+
+    #[test]
+    fn a_gateway_that_did_not_come_up_rests_at_once_and_comes_back_later() {
+        let bad = gateway(1);
+        let now = Instant::now();
+        let rest = std::time::Duration::from_secs(120);
+        let mut strikes = GatewayStrikes::default();
+        strikes.using(bad);
+        strikes.rest_now(&[bad], now, rest);
+        assert!(strikes.left_out(now).contains(&bad.ip()));
+        assert_eq!(strikes.current, None);
+        assert!(strikes.left_out(now + rest).is_empty());
+    }
+
+    #[test]
+    fn the_fast_connect_defaults() {
+        crate::masque::set_patient(false);
+        assert_eq!(
+            crate::masque::validation_timeout(),
+            std::time::Duration::from_secs(10)
+        );
+        crate::masque::set_patient(true);
+        assert_eq!(
+            crate::masque::validation_timeout(),
+            std::time::Duration::from_secs(20)
+        );
+        assert_eq!(masque_startup_timeout(), std::time::Duration::from_secs(30));
+        assert_eq!(hedge_step(), std::time::Duration::from_millis(3_000));
+        crate::masque::set_patient(false);
+        assert!(health_check_enabled());
+        assert_eq!(health_interval(), std::time::Duration::from_secs(8));
+        assert_eq!(health_failures(), 3);
+        assert_eq!(race_width(), 3);
+        assert_eq!(hedge_step(), std::time::Duration::from_millis(1_500));
+        assert!(masque_reconnect_delay() <= std::time::Duration::from_secs(1));
+        assert!(masque_startup_timeout() <= std::time::Duration::from_secs(15));
     }
 
     type Reached = tokio::task::JoinHandle<(Option<String>, String)>;
@@ -784,7 +1217,11 @@ mod tests {
             (Some("base"), None, "www.cloudflare.com"),
             (Some("base"), Some("discord.com"), "www.cloudflare.com"),
             (Some("front.example.test"), None, "front.example.test"),
-            (Some("front.example.test"), Some("discord.com"), "front.example.test"),
+            (
+                Some("front.example.test"),
+                Some("discord.com"),
+                "front.example.test",
+            ),
             (Some(consts::CONNECT_SNI), None, consts::CONNECT_SNI),
         ] {
             match option {

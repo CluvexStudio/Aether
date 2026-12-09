@@ -1,6 +1,6 @@
 [package]
 name = "aether"
-version = "2.4.8"
+version = "2.8.8"
 edition = "2021"
 authors = ["CluvexStudio"]
 license = "AGPL-3.0-only"

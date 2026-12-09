@@ -93,6 +93,13 @@ async fn http_probe(stack: &netstack::StackHandle) -> Result<()> {
     }
 }
 
+/// One HTTP round trip (DNS, TCP, a `generate_204` request) over a tunnel that is already up,
+/// used to watch its data plane while it runs. Gives back how long it took.
+pub async fn stack_probe(stack: &netstack::StackHandle) -> Result<Duration> {
+    let start = Instant::now();
+    http_probe(stack).await.map(|()| start.elapsed())
+}
+
 fn http_status_code(status_line: &str) -> Option<u16> {
     let mut parts = status_line.split(' ');
     let version = parts.next()?;

@@ -800,6 +800,14 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_MASQUE_STARTUP_SECS` | startup deadline |
 | `AETHER_MASQUE_VALIDATE_SECS`, `AETHER_WG_VALIDATE_SECS` | data-check timeout |
 | `AETHER_MASQUE_NO_DATA_CHECK`, `AETHER_WG_NO_DATA_CHECK` | skip the data check |
+| `AETHER_MASQUE_RACE` | how many remembered gateways a connect races at once, 1 to 6 (default 3). The first tunnel that validates its data plane wins; the others are dropped |
+| `AETHER_MASQUE_HEDGE_MS` | gap between the starts of the raced gateways, 100 to 10000 ms (default 1500) |
+| `AETHER_SNI_TRUST_CACHE` | on by default; `0`, `false`, `off` or `no` tests the cached server name before connecting instead of trusting it |
+| `AETHER_SNI_SECOND_GATEWAY` | off by default; `1` tests the server names on a second gateway when the first one failed all of them |
+| `AETHER_HEALTH_CHECK` | on by default; `0`, `false`, `off` or `no` turns it off. Watches a running MASQUE tunnel with a small HTTP probe (`www.gstatic.com`). If it fails several times in a row the tunnel is closed, the gateway rests for 2 minutes and Aether reconnects through another one. It catches gateways that pass the handshake and keepalive but carry no traffic |
+| `AETHER_HEALTH_INTERVAL_SECS` | gap between health probes, 1 to 300 (default 8) |
+| `AETHER_HEALTH_FAILURES` | failed probes in a row that close the tunnel, 1 to 20 (default 3) |
+| `AETHER_MASQUE_ADAPTIVE` | on by default; `0`, `false`, `off` or `no` turns it off. Connects fast on a good network and patiently on a weak one: when every gateway fails in time or a tunnel dies at once, Aether tries again with longer timeouts (startup 30 s, data check 20 s, HTTP/2 keepalive 20 s, gateways raced 3 s apart) and goes back to the fast ones after a tunnel has stayed up for 5 minutes |
 | `AETHER_MASQUE_RECONNECT_SECS`, `AETHER_WG_RECONNECT_SECS` | reconnect delay |
 | `AETHER_WG_KEEPALIVE` | WireGuard keepalive |
 | `AETHER_WG_NO_PROFILE_RETRY` | do not retry other profiles |

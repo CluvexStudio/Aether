@@ -45,9 +45,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            parallel: 4,
-            per_probe: Duration::from_millis(3000),
-            global_cap: Duration::from_secs(6),
+            parallel: 6,
+            per_probe: Duration::from_millis(2500),
+            global_cap: Duration::from_secs(4),
             grace_after_first: Duration::from_millis(250),
         }
     }
@@ -287,6 +287,32 @@ pub async fn resolve_auto(
 // ensure_sni: which gateway to test on, and when (connect time only)
 // ---------------------------------------------------------------------------------------------
 
+/// `AETHER_SNI_TRUST_CACHE`: use a cached, healthy name without testing it first. On unless
+/// the variable says `0`, `false`, `off` or `no`.
+fn trust_cached_name() -> bool {
+    !matches!(
+        crate::settings::var("AETHER_SNI_TRUST_CACHE")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_lowercase())
+            .as_deref(),
+        Some("0") | Some("false") | Some("off") | Some("no")
+    )
+}
+
+/// `AETHER_SNI_SECOND_GATEWAY`: test the names on a second gateway when the first one failed.
+/// Off unless the variable says `1`, `true`, `on` or `yes`.
+fn second_gateway_enabled() -> bool {
+    matches!(
+        crate::settings::var("AETHER_SNI_SECOND_GATEWAY")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_lowercase())
+            .as_deref(),
+        Some("1") | Some("true") | Some("on") | Some("yes")
+    )
+}
+
 /// The gateway the names are first tested on: the pinned one, else the organization's endpoint,
 /// else the newest remembered one. `None` means a scan is needed. Pure.
 fn first_test_peer(
@@ -371,6 +397,21 @@ pub(crate) async fn ensure_sni(
 
     let carrier = masque_carrier();
     let cache_path = sni::cache_path_for(lastconn_path);
+
+    // Fast path: a name that worked last time is used at once, untested. The tunnel's own
+    // data-plane check proves it a moment later, and `SniWatch` tests every name again after
+    // two handshake failures in a row. Testing it first cost 3-6 s on every connect, and on a
+    // flaky gateway the test failed even though the name was fine.
+    if trust_cached_name() && forced.is_none() {
+        if let Some(entry) = sni::load(&cache_path, carrier, sni::FAMILY_V4) {
+            if !sni::needs_full_retest(&entry) {
+                sni::log_using_cached(&entry.sni);
+                sni::set_resolved(entry.sni);
+                return Ok(());
+            }
+        }
+    }
+
     let ech = tls::session_ech();
     let noize = noize_config();
     let ring = remembered_peers(lastconn_path);
@@ -401,8 +442,10 @@ pub(crate) async fn ensure_sni(
         Err(no_works) => failures.push((first, no_works.tested)),
     }
 
-    // One more gateway, unless the first was pinned by hand.
-    if forced.is_none() {
+    // One more gateway, unless the first was pinned by hand. Off by default: when every name
+    // fails on one gateway it is nearly always the gateway, and a second round costs another
+    // 4-6 s. The run goes on with the default name and tests again at the next reconnect.
+    if forced.is_none() && second_gateway_enabled() {
         let second = match second_test_peer(first, &ring) {
             Some(peer) => Some(peer),
             None => {
