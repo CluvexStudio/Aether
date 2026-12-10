@@ -264,6 +264,32 @@ pub(crate) async fn serve_own(listener: TcpListener, stack: StackHandle) -> Resu
     .await
 }
 
+pub(crate) async fn serve_pool<L: Borrow<TcpListener>>(
+    listener: L,
+    pool: crate::h2_pool::StackPool,
+) -> Result<()> {
+    let listen = listener.borrow().local_addr()?;
+    log::info!(
+        "[+] socks5 server listening on {listen} (pool size {})",
+        pool.len()
+    );
+    warn_if_world_reachable("socks5", listen);
+
+    accept_clients(listener, "socks5", client_limit(), move |sock, peer| {
+        let picked = pool.pick();
+        async move {
+            let Some((stack, _guard)) = picked else {
+                log::debug!("socks client {peer}: no live tunnel in pool");
+                return;
+            };
+            if let Err(e) = handle_client(sock, stack).await {
+                log::debug!("socks client {peer} ended: {e}");
+            }
+        }
+    })
+    .await
+}
+
 async fn carry_own(mut sock: TcpStream, stack: StackHandle) -> Result<()> {
     let (cmd, target, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_request(&mut sock))
         .await
@@ -287,7 +313,6 @@ async fn carry_own(mut sock: TcpStream, stack: StackHandle) -> Result<()> {
     relay_tunneled(sock, sender, from_stack, half_close_linger()).await;
     Ok(())
 }
-
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const ACCEPT_WARN_EVERY: Duration = Duration::from_secs(10);
@@ -2762,6 +2787,32 @@ pub async fn serve_http<L: Borrow<TcpListener>>(listener: L, stack: StackHandle)
     accept_clients(listener, "http proxy", client_limit(), move |sock, peer| {
         let stack = stack.clone();
         async move {
+            if let Err(e) = handle_http_client(sock, stack).await {
+                log::debug!("http proxy client {peer} ended: {e}");
+            }
+        }
+    })
+    .await
+}
+
+pub(crate) async fn serve_http_pool<L: Borrow<TcpListener>>(
+    listener: L,
+    pool: crate::h2_pool::StackPool,
+) -> Result<()> {
+    let listen = listener.borrow().local_addr()?;
+    log::info!(
+        "[+] http proxy listening on {listen} (pool size {})",
+        pool.len()
+    );
+    warn_if_world_reachable("http proxy", listen);
+
+    accept_clients(listener, "http proxy", client_limit(), move |sock, peer| {
+        let picked = pool.pick();
+        async move {
+            let Some((stack, _guard)) = picked else {
+                log::debug!("http proxy client {peer}: no live tunnel in pool");
+                return;
+            };
             if let Err(e) = handle_http_client(sock, stack).await {
                 log::debug!("http proxy client {peer} ended: {e}");
             }
