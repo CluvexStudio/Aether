@@ -139,7 +139,7 @@ MASQUE-in-MASQUE endpoints:
                            left in the environment
 
 Scan mode:
-  --scan <mode>            turbo | balanced | thorough | verified | ironclad
+  --scan <mode>            turbo | balanced | thorough | verified | stealth | ironclad
   --turbo                  stop at the first candidate that answers
   --balanced               default: collect a few, keep the fastest
   --thorough               sweep whole ranges, for when everything looks blocked
@@ -147,6 +147,9 @@ Scan mode:
                            never a guessed neighbour. On --gool and --mim it also
                            keeps the two hops in separate ranges, which is what
                            moves the exit address; the plain modes are untouched
+  --stealth                low-concurrency verified-gateway scan prioritizing
+                           non-443 ports (4443, 8095, 8443) with paced probes
+  --masque-ports <list>    comma-separated UDP/TCP ports for MASQUE scanning
   --ironclad               open a real tunnel and make a real HTTP request per
                            candidate, so a gateway is only trusted once it has
                            genuinely carried traffic
@@ -200,19 +203,22 @@ TLS:
   sign-in and the bridge fetches check the server's certificate against the
   system's roots; with --team or --tls-verify, the WARP API calls and the DoH
   lookup do too, and the MASQUE gateway's is held to aether's pins
-  --masque-sni <names>     the server names the MASQUE handshakes, over HTTP/3 and
-                           HTTP/2, put in their ClientHello: one name to always
-                           send it, a comma list to pick from, or auto (default:
-                           www.cloudflare.com first, then a few more names of
-                           Cloudflare's own). A scan tries about one gateway in
-                           four with another name of the list, or with another
-                           opener; when only those answer, the run moves to
-                           that and keeps it for the next start. The WARP
-                           client sends
+  --masque-sni <spec>      server name(s) the MASQUE handshakes, over HTTP/3 and
+                           HTTP/2, put in their ClientHello: one name, a comma
+                           list, auto (default: www.cloudflare.com first, then a
+                           few more names of Cloudflare's own), none (omit SNI),
+                           or *.domain (random subdomain per dial). A scan tries
+                           about one gateway in four with another name of the
+                           list, or with another opener; when only those answer,
+                           the run moves to that and keeps it for the next start.
+                           The WARP client sends
                            consumer-masque.cloudflareclient.com; the HTTP host,
                            the :authority of the CONNECT request, stays
                            cloudflareaccess.com. With --ech it is the name
                            inside the encrypted ClientHello
+  --masque-sni-file <path> load one or more MASQUE SNI entries (domain, none, auto,
+                           or *.domain) from a newline- or comma-separated file;
+                           # starts a comment
   --tls-verify             hold the certificate of the MASQUE gateway to the
                            pins aether carries, and check the WARP API's and
                            the DoH lookup's against the system's roots (on by
@@ -518,6 +524,7 @@ Environment variables:
   AETHER_MIM_INNER_PEER            --mim-inner
   AETHER_MIM_PEERS                 --mim-peers, or auto for --mim-scan
   AETHER_SCAN                      --scan
+  AETHER_MASQUE_PORTS              --masque-ports (comma-separated port list)
   AETHER_NOIZE                     --noize
   AETHER_MASQUE_HTTP2              --h2 (1), or --h3 (0)
   AETHER_HANDSHAKE_VIA             --handshake-via
@@ -536,6 +543,7 @@ Environment variables:
   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
   AETHER_MASQUE_SNI                --masque-sni
+  AETHER_MASQUE_SNI_FILE           --masque-sni-file
   AETHER_TLS_VERIFY                --tls-verify (on by default with --team)
   AETHER_INSECURE                  1 for --insecure
   AETHER_ECH                       --ech
@@ -734,7 +742,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--turbo" => set("AETHER_SCAN", "turbo"),
             "--balanced" => set("AETHER_SCAN", "balanced"),
             "--thorough" => set("AETHER_SCAN", "thorough"),
-            "--verified" | "--stealth" => set("AETHER_SCAN", "verified"),
+            "--verified" => set("AETHER_SCAN", "verified"),
+            "--stealth" => set("AETHER_SCAN", "stealth"),
+            "--masque-ports" => set("AETHER_MASQUE_PORTS", next_value!()),
             "--ironclad" => set("AETHER_SCAN", "ironclad"),
 
             "--noize" => set("AETHER_NOIZE", next_value!()),
@@ -746,6 +756,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
             "--masque-sni" => set("AETHER_MASQUE_SNI", next_value!()),
+            "--masque-sni-file" => set("AETHER_MASQUE_SNI_FILE", next_value!()),
             "--ech" => set("AETHER_ECH", next_value!()),
             "--ech-dns" => set("AETHER_ECH_DNS", next_value!()),
             "--ech-domain" => set("AETHER_ECH_DOMAIN", next_value!()),

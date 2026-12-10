@@ -366,9 +366,46 @@ const MASQUE_H3_ENOUGH: usize = 2;
 
 const MASQUE_H3_LAST_LOOK: Duration = Duration::from_secs(1);
 
+pub const MASQUE_STEALTH_GATEWAYS: &[&str] = &[
+    "162.159.199.2",
+    "162.159.197.2",
+    "162.159.199.1",
+    "162.159.198.2",
+    "162.159.198.1",
+];
+
+pub const MASQUE_STEALTH_GATEWAYS_V6: &[&str] = &["2606:4700:103::1"];
+
 pub const MASQUE_ALT_PORTS: &[u16] = &[1701, 8095, 500, 4500];
 
 pub const MASQUE_PORTS: &[u16] = &[443, 500, 1701, 4500, 4443, 8443, 8095];
+
+pub const MASQUE_STEALTH_PORTS: &[u16] = &[4443, 8095, 8443, 443, 4500, 1701, 500];
+
+pub fn parse_masque_ports(raw: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        if let Ok(p) = part.trim().parse::<u16>() {
+            if p > 0 && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+pub fn configured_masque_ports() -> Vec<u16> {
+    if let Ok(raw) = crate::settings::var("AETHER_MASQUE_PORTS") {
+        let parsed = parse_masque_ports(&raw);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+        if !raw.trim().is_empty() {
+            log::warn!("[-] ignoring invalid AETHER_MASQUE_PORTS={raw:?}; using default ports");
+        }
+    }
+    MASQUE_PORTS.to_vec()
+}
 
 pub const MASQUE_CIDRS_V6: &[&str] = &[
     "2606:4700:d0::/48",
@@ -482,6 +519,7 @@ pub enum ScanMode {
     Balanced,
     Thorough,
     Verified,
+    Stealth,
     Ironclad,
 }
 
@@ -490,7 +528,8 @@ impl ScanMode {
         match s.trim().to_lowercase().as_str() {
             "turbo" | "fast" => ScanMode::Turbo,
             "thorough" | "deep" | "pro" => ScanMode::Thorough,
-            "verified" | "proven" | "stealth" | "quiet" => ScanMode::Verified,
+            "verified" | "proven" => ScanMode::Verified,
+            "stealth" | "quiet" => ScanMode::Stealth,
             "ironclad" | "real" | "verify" | "guaranteed" => ScanMode::Ironclad,
             _ => ScanMode::Balanced,
         }
@@ -502,6 +541,7 @@ impl ScanMode {
             ScanMode::Balanced => "balanced",
             ScanMode::Thorough => "thorough",
             ScanMode::Verified => "verified",
+            ScanMode::Stealth => "stealth",
             ScanMode::Ironclad => "ironclad",
         }
     }
@@ -517,6 +557,8 @@ impl ScanMode {
                 early_exit_first: true,
                 full_subnet: false,
                 sample_per_cidr: 64,
+                interleave_verified: false,
+                probe_pace: Duration::ZERO,
             },
             ScanMode::Balanced => Strategy {
                 concurrency: 16,
@@ -527,6 +569,8 @@ impl ScanMode {
                 early_exit_first: false,
                 full_subnet: false,
                 sample_per_cidr: 140,
+                interleave_verified: false,
+                probe_pace: Duration::ZERO,
             },
             ScanMode::Thorough => Strategy {
                 concurrency: 20,
@@ -537,6 +581,8 @@ impl ScanMode {
                 early_exit_first: false,
                 full_subnet: true,
                 sample_per_cidr: 0,
+                interleave_verified: false,
+                probe_pace: Duration::ZERO,
             },
             ScanMode::Verified => Strategy {
                 concurrency: 16,
@@ -547,6 +593,20 @@ impl ScanMode {
                 early_exit_first: false,
                 full_subnet: false,
                 sample_per_cidr: 48,
+                interleave_verified: false,
+                probe_pace: Duration::ZERO,
+            },
+            ScanMode::Stealth => Strategy {
+                concurrency: 3,
+                per_probe_timeout: Duration::from_millis(5000),
+                overall_deadline: Duration::from_secs(45),
+                quiet_after_first: Duration::from_secs(0),
+                target_successes: 1,
+                early_exit_first: true,
+                full_subnet: false,
+                sample_per_cidr: 16,
+                interleave_verified: true,
+                probe_pace: Duration::from_millis(160),
             },
             ScanMode::Ironclad => Strategy {
                 concurrency: 4,
@@ -557,6 +617,8 @@ impl ScanMode {
                 early_exit_first: false,
                 full_subnet: false,
                 sample_per_cidr: 140,
+                interleave_verified: false,
+                probe_pace: Duration::ZERO,
             },
         }
     }
@@ -573,6 +635,8 @@ struct Strategy {
     early_exit_first: bool,
     full_subnet: bool,
     sample_per_cidr: usize,
+    interleave_verified: bool,
+    probe_pace: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,7 +743,12 @@ pub async fn hunt_best_gateway_avoiding(
         }
     }
     let team = zero_trust_mode();
-    let mut candidates = build_candidates(&st, &probe.ports, effective_ip, team);
+    let effective_ports: &[u16] = if st.interleave_verified && probe.ports == MASQUE_PORTS {
+        MASQUE_STEALTH_PORTS
+    } else {
+        &probe.ports
+    };
+    let mut candidates = build_candidates(&st, effective_ports, effective_ip, team);
     if !team && !crate::masque_h2::enabled() {
         candidates = keep_h3_gateways(candidates);
         st.target_successes = st.target_successes.min(MASQUE_H3_ENOUGH);
@@ -698,7 +767,7 @@ pub async fn hunt_best_gateway_avoiding(
         mode.label(),
         effective_ip.label(),
         candidates.len(),
-        probe.ports,
+        effective_ports,
         st.concurrency,
         st.per_probe_timeout,
         st.overall_deadline,
@@ -709,9 +778,21 @@ pub async fn hunt_best_gateway_avoiding(
     let ironclad = mode == ScanMode::Ironclad;
     let count = probe.guises.len();
     let turn = rand::random::<u32>() as usize;
+    let probe_pace = st.probe_pace;
 
-    let stream = futures::stream::iter(candidates.into_iter().enumerate().map(
-        |(index, (ip, port))| {
+    let paced = futures::stream::unfold(
+        (candidates.into_iter().enumerate(), false),
+        move |(mut iter, started)| async move {
+            let next = iter.next()?;
+            if started && !probe_pace.is_zero() {
+                let jitter_ms = rand::rng().random_range(0..=80u64);
+                tokio::time::sleep(probe_pace + Duration::from_millis(jitter_ms)).await;
+            }
+            Some((next, (iter, true)))
+        },
+    );
+    let stream = paced
+        .map(|(index, (ip, port))| async move {
             verify_one(
                 probe,
                 ip,
@@ -720,9 +801,9 @@ pub async fn hunt_best_gateway_avoiding(
                 timeout,
                 ironclad,
             )
-        },
-    ))
-    .buffer_unordered(st.concurrency);
+            .await
+        })
+        .buffer_unordered(st.concurrency);
 
     match select_best(stream, &st, &probe.guises).await {
         Some(pr) => {
@@ -989,7 +1070,43 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
     let mut out: Vec<(IpAddr, u16)> = Vec::new();
     let mut seen: HashSet<(IpAddr, u16)> = HashSet::new();
 
-    if ip.want_v4() && !team {
+    if st.interleave_verified {
+        let stealth_ports: Vec<u16> = if ports == MASQUE_PORTS {
+            MASQUE_STEALTH_PORTS.to_vec()
+        } else {
+            ports.to_vec()
+        };
+        if ip.want_v4() {
+            let stealth_ips: Vec<Ipv4Addr> = if team {
+                MASQUE_SEEDS.iter().filter_map(|s| s.parse().ok()).collect()
+            } else {
+                MASQUE_STEALTH_GATEWAYS
+                    .iter()
+                    .filter_map(|s| s.parse().ok())
+                    .collect()
+            };
+            for &port in &stealth_ports {
+                for &a in &stealth_ips {
+                    if seen.insert((IpAddr::V4(a), port)) {
+                        out.push((IpAddr::V4(a), port));
+                    }
+                }
+            }
+        }
+        if ip.want_v6() {
+            let stealth_v6: Vec<Ipv6Addr> = MASQUE_STEALTH_GATEWAYS_V6
+                .iter()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            for &port in &stealth_ports {
+                for &a in &stealth_v6 {
+                    if seen.insert((IpAddr::V6(a), port)) {
+                        out.push((IpAddr::V6(a), port));
+                    }
+                }
+            }
+        }
+    } else if ip.want_v4() && !team {
         for &port in ports {
             for gateway in MASQUE_VERIFIED_GATEWAYS {
                 let Ok(address) = gateway.parse::<IpAddr>() else {
@@ -1283,7 +1400,22 @@ mod tests {
             ScanMode::Ironclad,
         ] {
             let v4 = build_candidates(&mode.strategy(), MASQUE_PORTS, IpScan::V4, false);
-            assert_eq!(v4, expected, "{}", mode.label());
+            let allowed: HashSet<IpAddr> = MASQUE_GATEWAYS_V4
+                .iter()
+                .chain(MASQUE_VERIFIED_GATEWAYS.iter())
+                .chain(MASQUE_STEALTH_GATEWAYS.iter())
+                .map(|g| g.parse().expect("an address"))
+                .collect();
+            let unique: HashSet<(IpAddr, u16)> = v4.iter().copied().collect();
+            assert_eq!(unique.len(), v4.len(), "duplicate candidate in {}", mode.label());
+            assert!(
+                v4.iter().all(|(ip, port)| allowed.contains(ip) && MASQUE_PORTS.contains(port)),
+                "unexpected candidate in {}",
+                mode.label()
+            );
+            for pair in &expected {
+                assert!(unique.contains(pair), "missing {:?} in {}", pair, mode.label());
+            }
         }
     }
 
@@ -1661,5 +1793,38 @@ mod tests {
         });
         assert!(quic::hears_a_client_hello(&peer, Duration::from_secs(4)).await);
         check.abort();
+    }
+
+    #[test]
+    fn stealth_mode_leads_with_verified_gateways_on_non_443_ports_and_low_concurrency() {
+        assert_eq!(ScanMode::parse("stealth"), ScanMode::Stealth);
+        assert_eq!(ScanMode::parse("quiet"), ScanMode::Stealth);
+        assert_eq!(ScanMode::parse("verified"), ScanMode::Verified);
+
+        let st = ScanMode::Stealth.strategy();
+        assert_eq!(st.concurrency, 3);
+        assert!(st.early_exit_first);
+        assert!(!st.probe_pace.is_zero());
+
+        let v4 = build_candidates(&st, MASQUE_PORTS, IpScan::V4, false);
+        assert_eq!(v4[0], ("162.159.199.2".parse().unwrap(), 4443));
+        assert_eq!(v4[1], ("162.159.197.2".parse().unwrap(), 4443));
+        assert_eq!(v4[2], ("162.159.199.1".parse().unwrap(), 4443));
+        assert_eq!(v4[5], ("162.159.199.2".parse().unwrap(), 8095));
+        assert_eq!(v4[10], ("162.159.199.2".parse().unwrap(), 8443));
+        assert_eq!(v4[15], ("162.159.199.2".parse().unwrap(), 443));
+
+        let v6 = build_candidates(&st, MASQUE_PORTS, IpScan::V6, false);
+        assert_eq!(v6[0], ("2606:4700:103::1".parse().unwrap(), 4443));
+        assert_eq!(v6[1], ("2606:4700:103::1".parse().unwrap(), 8095));
+    }
+
+    #[test]
+    fn parse_masque_ports_deduplicates_and_filters_invalid_values() {
+        assert_eq!(
+            parse_masque_ports("4443, 8095, 8443, 4443, 0, bad, 443"),
+            vec![4443, 8095, 8443, 443]
+        );
+        assert!(parse_masque_ports("0, , invalid").is_empty());
     }
 }
