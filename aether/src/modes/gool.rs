@@ -443,6 +443,7 @@ pub(crate) async fn run_gool_tunnel(
             mtu: masque_tunnel_mtu(),
             datagram: quic::MAX_DATAGRAM_SIZE,
             outer: true,
+            fragment: true,
             startup: masque_startup_timeout(),
             label: "outer",
         },

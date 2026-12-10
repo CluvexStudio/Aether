@@ -7,6 +7,7 @@ pub mod cli;
 pub mod config;
 pub mod consts;
 pub mod dns;
+pub mod ech;
 pub mod egress;
 pub mod error;
 pub mod exitloc;
