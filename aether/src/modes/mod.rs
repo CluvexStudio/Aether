@@ -64,6 +64,45 @@ const H2_TUNNEL_MTU: usize = 1500;
 
 const H3_MAX_TUNNEL_MTU: usize = crate::quic::MAX_DATAGRAM_SIZE - 50;
 
+/// Official WireGuard maximum IPv6-safe Ethernet MTU: 1500 - 40 (IPv6) - 8 (UDP) - 32 (WG) = 1420.
+const WG_MAX_TUNNEL_MTU: usize = 1420;
+
+fn wg_tunnel_mtu() -> usize {
+    let asked = crate::settings::var("AETHER_WG_MTU")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    resolve_wg_mtu(asked)
+}
+
+fn resolve_wg_mtu(asked: Option<usize>) -> usize {
+    match asked {
+        Some(mtu) if mtu > WG_MAX_TUNNEL_MTU => {
+            log::warn!(
+                "[-] AETHER_WG_MTU {mtu} exceeds WireGuard maximum {WG_MAX_TUNNEL_MTU}; using {WG_MAX_TUNNEL_MTU}"
+            );
+            WG_MAX_TUNNEL_MTU
+        }
+        Some(mtu) if mtu < 576 => {
+            log::warn!("[-] AETHER_WG_MTU {mtu} is below IPv4 minimum 576; using 576");
+            576
+        }
+        Some(mtu) => {
+            if mtu < TUNNEL_MTU {
+                log::warn!(
+                    "[-] AETHER_WG_MTU {mtu} is below RFC 8200 IPv6 minimum {TUNNEL_MTU}; IPv6 inside the tunnel may fail"
+                );
+            }
+            mtu
+        }
+        None => TUNNEL_MTU,
+    }
+}
+
+pub(crate) fn gool_inner_mtu(outer_mtu: usize) -> usize {
+    let aligned = (outer_mtu.saturating_sub(60) / 16) * 16;
+    aligned.clamp(INNER_MTU, TUNNEL_MTU)
+}
+
 fn masque_tunnel_mtu() -> usize {
     let asked = crate::settings::var("AETHER_MASQUE_MTU")
         .ok()
@@ -136,18 +175,21 @@ pub(crate) fn env_value(key: &str) -> Option<String> {
 }
 
 pub(crate) fn install_netstack_panic_guard() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let from_netstack = info
-            .location()
-            .map(|l| l.file().contains("smoltcp"))
-            .unwrap_or(false);
-        if from_netstack {
-            log::debug!("[netstack] recovered from a malformed segment: {info}");
-        } else {
-            default_hook(info);
-        }
-    }));
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let from_netstack = info
+                .location()
+                .map(|l| l.file().contains("smoltcp"))
+                .unwrap_or(false);
+            if from_netstack {
+                log::debug!("[netstack] recovered from a malformed segment: {info}");
+            } else {
+                default_hook(info);
+            }
+        }));
+    });
 }
 
 fn team_endpoint() -> Option<SocketAddr> {
@@ -167,7 +209,7 @@ fn noize_config() -> noize::NoizeConfig {
 }
 
 fn aethernoize_config() -> aethernoize::AetherNoizeConfig {
-    let profile = crate::settings::var("AETHER_NOIZE").unwrap_or_else(|_| "balanced".to_string());
+    let profile = crate::settings::var("AETHER_NOIZE").unwrap_or_else(|_| "firewall".to_string());
     log::info!("[+] aethernoize profile: {profile}");
     aethernoize::from_profile(&profile)
 }
@@ -192,16 +234,6 @@ async fn exit_policy_guard(
     }
 }
 
-fn edge_network(ip: IpAddr) -> Option<[u8; 3]> {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            Some([octets[0], octets[1], octets[2]])
-        }
-        IpAddr::V6(_) => None,
-    }
-}
-
 fn verified_scan_selected(settings: &Option<(String, prober::IpScan)>) -> bool {
     let named = match settings {
         Some((mode, _)) => mode.clone(),
@@ -210,15 +242,34 @@ fn verified_scan_selected(settings: &Option<(String, prober::IpScan)>) -> bool {
     prober::ScanMode::parse(&named) == prober::ScanMode::Verified
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgePrefix {
+    V4([u8; 3]),
+    V6([u16; 3]),
+}
+
+fn edge_prefix(ip: IpAddr) -> EdgePrefix {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            EdgePrefix::V4([octets[0], octets[1], octets[2]])
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            EdgePrefix::V6([segs[0], segs[1], segs[2]])
+        }
+    }
+}
+
 fn spread_hops(found: &mut [SocketAddr]) {
     if found.len() < 2 {
         return;
     }
     let first = found[0];
-    let network = edge_network(first.ip());
+    let network = edge_prefix(first.ip());
     if let Some(other) = found
         .iter()
-        .position(|peer| edge_network(peer.ip()) != network)
+        .position(|peer| edge_prefix(peer.ip()) != network)
     {
         if other >= 1 {
             found.swap(1, other);
@@ -273,6 +324,21 @@ mod tests {
         assert_eq!(tunnel_mtu(None, true), H2_TUNNEL_MTU);
         assert_eq!(tunnel_mtu(Some(9000), false), TUNNEL_MTU);
         const { assert!(H3_MAX_TUNNEL_MTU >= TUNNEL_MTU) };
+    }
+
+    #[test]
+    fn wg_mtu_clamps_bounds_and_gool_inner_mtu_scales_with_outer() {
+        assert_eq!(resolve_wg_mtu(None), TUNNEL_MTU);
+        assert_eq!(resolve_wg_mtu(Some(1500)), WG_MAX_TUNNEL_MTU);
+        assert_eq!(resolve_wg_mtu(Some(1420)), 1420);
+        assert_eq!(resolve_wg_mtu(Some(1360)), 1360);
+        assert_eq!(resolve_wg_mtu(Some(400)), 576);
+
+        assert_eq!(gool_inner_mtu(1280), 1216);
+        assert_eq!(gool_inner_mtu(1350), 1280);
+        assert_eq!(gool_inner_mtu(1420), 1280);
+        assert_eq!(gool_inner_mtu(1500), 1280);
+        assert_eq!(gool_inner_mtu(1200), INNER_MTU);
     }
 
     async fn http_answers(address: SocketAddr) -> bool {
@@ -382,11 +448,30 @@ mod tests {
         ];
         spread_hops(&mut found);
 
-        assert_eq!(edge_network(found[0].ip()), Some([162, 159, 192]));
+        assert_eq!(edge_prefix(found[0].ip()), EdgePrefix::V4([162, 159, 192]));
         assert_ne!(
-            edge_network(found[1].ip()),
-            edge_network(found[0].ip()),
+            edge_prefix(found[1].ip()),
+            edge_prefix(found[0].ip()),
             "the second hop must sit in another range"
+        );
+    }
+
+    #[test]
+    fn spreading_hops_puts_a_different_ipv6_slash48_second() {
+        let mut found: Vec<SocketAddr> = vec![
+            "[2606:4700:d0:1::1]:2408".parse().unwrap(),
+            "[2606:4700:d0:9::2]:2408".parse().unwrap(),
+            "[2606:4700:d1::1]:2408".parse().unwrap(),
+        ];
+        spread_hops(&mut found);
+
+        assert_eq!(
+            edge_prefix(found[0].ip()),
+            EdgePrefix::V6([0x2606, 0x4700, 0x00d0])
+        );
+        assert_eq!(
+            edge_prefix(found[1].ip()),
+            EdgePrefix::V6([0x2606, 0x4700, 0x00d1])
         );
     }
 }

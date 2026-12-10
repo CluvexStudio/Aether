@@ -208,7 +208,8 @@ pub async fn wg_http_ping_established(
     session: wireguard::EstablishedSession,
     p: &WgPingParams,
     timeout: Duration,
-) -> Result<Duration> {
+) -> Result<(Duration, Option<wireguard::EstablishedSession>)> {
+    let retained = session.clone();
     let attempt = async {
         let (outbound_tx, outbound_rx) =
             tokio::sync::mpsc::channel(crate::sysprofile::channel_capacity());
@@ -232,17 +233,29 @@ pub async fn wg_http_ping_established(
             outbound_tx,
         )?;
 
-        let tunnel_task = AbortGuard(tokio::spawn(tunnel.run(outbound_rx)));
+        let mut tunnel_task = AbortGuard(tokio::spawn(tunnel.run(outbound_rx)));
 
         let start = Instant::now();
         let result = http_probe(&stack).await.map(|()| start.elapsed());
 
+        drop(stack);
+        tunnel_task.0.abort();
+        let _ = (&mut tunnel_task.0).await;
         drop(tunnel_task);
         result
     };
 
     match tokio::time::timeout(timeout, attempt).await {
-        Ok(Ok(rtt)) => Ok(rtt),
+        Ok(Ok(rtt)) => {
+            // Wait briefly for the aborted tunnel subtasks to release their Arc refs so the
+            // caller can reuse the validated session without a competing socket reader.
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while !retained.is_exclusive() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let reusable = retained.is_exclusive().then_some(retained);
+            Ok((rtt, reusable))
+        }
         Ok(Err(e)) => Err(e),
         Err(_) => Err(AetherError::from(TunnelPingError::IroncladTimeout)),
     }

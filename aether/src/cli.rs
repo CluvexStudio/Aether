@@ -142,9 +142,11 @@ Scan mode:
                            genuinely carried traffic
 
 Obfuscation:
-  --noize <profile>        off | light | firewall | balanced | gfw | aggressive
-                           firewall is the default for MASQUE, balanced for
-                           WireGuard and gool; reach for gfw when the default
+  --noize <profile>        off | light | firewall (ikev2) | dtls (gfw) | quic |
+                           stun | dns | ntp | aggressive
+                           firewall (RFC 7296 IKEv2) is the default for both
+                           MASQUE and WireGuard; try dtls, quic, or stun on ISPs
+                           that filter IKEv2
                            does not get through
 
 MASQUE transport:
@@ -255,7 +257,9 @@ TLS:
                            Chrome's change on each handshake
 
 WireGuard:
-  --keepalive <n>          persistent keepalive interval in seconds (default 5)
+  --keepalive <n>          persistent keepalive interval in seconds (default 15)
+  --wg-mtu <n>             WireGuard inner IP MTU (576..=1420, default 1280)
+  --wg-ports <list>        comma-separated WireGuard UDP ports to scan
   --no-profile-retry       don't retry other obfuscation profiles during scan
 
 Tor:
@@ -524,6 +528,8 @@ Environment variables:
   AETHER_DISABLE_EXTENSION_PERMUTATION
                                    --disable-extension-permutation
   AETHER_WG_KEEPALIVE              --keepalive
+  AETHER_WG_MTU                    --wg-mtu
+  AETHER_WG_PORTS                  --wg-ports
   AETHER_WG_NO_PROFILE_RETRY       --no-profile-retry
   AETHER_TEAM                      --team
   AETHER_ACCESS_CLIENT_ID          --access-id
@@ -553,7 +559,7 @@ Environment variables:
                                    its tunnel ended twice in a row, each time within
                                    five minutes of starting (default 300)
   AETHER_WG_STALE_SECS             silence on a wireguard tunnel before it counts
-                                   as dead (default 10)
+                                   as dead (default 35)
   AETHER_MASQUE_H2_KEEPALIVE_SECS  HTTP/2 keepalive interval (default 15)
   AETHER_MASQUE_H2_KEEPALIVE_TIMEOUT_SECS
                                    how long a keepalive may go unanswered (default 20)
@@ -732,6 +738,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--fragment-delay" => set("AETHER_MASQUE_H2_FRAGMENT_DELAY", next_value!()),
 
             "--keepalive" => set("AETHER_WG_KEEPALIVE", next_value!()),
+            "--wg-mtu" => set("AETHER_WG_MTU", next_value!()),
+            "--wg-ports" => set("AETHER_WG_PORTS", next_value!()),
             "--no-profile-retry" => set("AETHER_WG_NO_PROFILE_RETRY", "1"),
 
             "--config" => set("AETHER_CONFIG", next_value!()),
