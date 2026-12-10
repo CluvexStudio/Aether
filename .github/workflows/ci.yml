@@ -1,0 +1,84 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  test-and-lint:
+    name: Test + Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: aether
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install CMake and Ninja
+        uses: lukka/get-cmake@latest
+
+      - name: Install NASM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install nasm --no-progress -y
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if (Test-Path "C:\Program Files\NASM\nasm.exe") {
+              "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8NoBOM -Append
+            }
+          }
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aether
+
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings -D clippy::await_holding_lock
+
+      - name: Clippy (--features tor)
+        run: cargo clippy --all-targets --features tor -- -D warnings -D clippy::await_holding_lock
+
+      - name: Nextest (default features)
+        run: cargo nextest run --no-fail-fast --all-targets
+
+      - name: Nextest (--features tor)
+        run: cargo nextest run --no-fail-fast --all-targets --features tor
+
+      - name: Doc tests (default + tor)
+        run: |
+          cargo test --doc
+          cargo test --doc --features tor
