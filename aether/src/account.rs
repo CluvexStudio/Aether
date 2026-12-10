@@ -177,6 +177,27 @@ impl std::fmt::Debug for Identity {
     }
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.wg_private_key);
+        zeroize_bytes(&mut self.key_pem);
+        self.key_pem.clear();
+        // Zeroing a String's bytes yields valid UTF-8 (NULs) before clearing.
+        unsafe {
+            zeroize_bytes(self.access_token.as_bytes_mut());
+        }
+        self.access_token.clear();
+    }
+}
 pub struct MasqueKeyPair {
     pub key_pem: Vec<u8>,
     pub cert_pem: Vec<u8>,
@@ -201,7 +222,8 @@ pub fn generate_masque_keypair() -> Result<MasqueKeyPair> {
         .set_version(2)
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
-    let serial = BigNum::from_u32(0)
+    let random_serial = (rand::random::<u64>() & 0x7fff_ffff_ffff_ffff) | 1;
+    let serial = BigNum::from_slice(&random_serial.to_be_bytes())
         .and_then(|bn| bn.to_asn1_integer())
         .map_err(|e| AetherError::Tls(e.to_string()))?;
     builder
@@ -1078,7 +1100,7 @@ pub fn endpoint_from(reg: &AccountData) -> String {
     }
 }
 
-pub async fn refresh_profile(identity: Identity) -> Identity {
+pub async fn refresh_profile(mut identity: Identity) -> Identity {
     let reg = match fetch_device(&identity.device_id, &identity.access_token).await {
         Ok(reg) => reg,
         Err(AetherError::IdentityRefused(reason)) => {
@@ -1089,10 +1111,8 @@ pub async fn refresh_profile(identity: Identity) -> Identity {
             log::warn!(
                 "[-] the tunnel will handshake but carry no traffic until this identity is replaced"
             );
-            return Identity {
-                refused: true,
-                ..identity
-            };
+            identity.refused = true;
+            return identity;
         }
         Err(error) => {
             log::warn!("[!] could not reach the account api to check the identity: {error}");
@@ -1125,15 +1145,17 @@ pub async fn refresh_profile(identity: Identity) -> Identity {
         );
     }
 
-    Identity {
-        ipv4: if ipv4.is_empty() { identity.ipv4 } else { ipv4 },
-        ipv6: if ipv6.is_empty() { identity.ipv6 } else { ipv6 },
-        organization,
-        gateway_proxy,
-        assigned_endpoint,
-        refused: false,
-        ..identity
+    if !ipv4.is_empty() {
+        identity.ipv4 = ipv4;
     }
+    if !ipv6.is_empty() {
+        identity.ipv6 = ipv6;
+    }
+    identity.organization = organization;
+    identity.gateway_proxy = gateway_proxy;
+    identity.assigned_endpoint = assigned_endpoint;
+    identity.refused = false;
+    identity
 }
 
 fn finish_provision(reg: AccountData, wg_private: [u8; 32]) -> Result<Identity> {
@@ -2378,5 +2400,24 @@ mod identity_refusal_tests {
                 "{status} cannot be both retryable and a dead identity"
             );
         }
+    }
+
+    #[test]
+    fn identity_debug_redacts_secrets_and_keypair_uses_random_serial() {
+        let mut id = super::handshake_identity();
+        id.access_token = "secret-bearer-token".to_string();
+        let dbg = format!("{id:?}");
+        assert!(!dbg.contains("BEGIN PRIVATE KEY"));
+        assert!(!dbg.contains("secret-bearer-token"));
+        assert!(dbg.contains("<redacted>"));
+
+        let k1 = super::generate_masque_keypair().unwrap();
+        let k2 = super::generate_masque_keypair().unwrap();
+        let x1 = boring::x509::X509::from_pem(&k1.cert_pem).unwrap();
+        let x2 = boring::x509::X509::from_pem(&k2.cert_pem).unwrap();
+        assert_ne!(
+            x1.serial_number().to_bn().unwrap().to_vec(),
+            x2.serial_number().to_bn().unwrap().to_vec()
+        );
     }
 }

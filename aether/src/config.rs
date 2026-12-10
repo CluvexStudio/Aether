@@ -224,19 +224,22 @@ pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Resu
             use std::os::windows::fs::OpenOptionsExt;
             const GENERIC_WRITE: u32 = 0x4000_0000;
             const WRITE_DAC: u32 = 0x0004_0000;
+            // Exclusive share_mode(0) prevents another local user opening a read handle before ACL lockdown.
             options.access_mode(GENERIC_WRITE | WRITE_DAC).share_mode(0);
         }
 
         let mut file = options.open(&temporary)?;
 
+        // Lock down NTFS ACL directly on the exclusive file handle before writing secrets.
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             if let Err(e) = restrict_windows_acl_handle(file.as_raw_handle()) {
                 log::warn!(
-                    "[!] could not limit who may read {}: {e}; it is saved with the folder's permissions",
+                    "[!] could not restrict ACL on {}: {e}",
                     temporary.display()
                 );
+                return Err(e);
             }
         }
 
@@ -633,5 +636,36 @@ wg_peer_public_key = \"AAAA\"
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_private_applies_windows_acl_without_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        let dir = scratch("winacl");
+        let path = dir.join("aether.toml");
+        let path_str = path.to_str().unwrap();
+
+        write_private(path_str, "secret = \"first\"").expect("write_private should succeed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret = \"first\"");
+
+        write_private(path_str, "secret = \"second\"").expect("overwrite should succeed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret = \"second\"");
+
+        let probe = dir.join("exclusive.tmp");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(0x4000_0000 | 0x0004_0000)
+            .share_mode(0)
+            .open(&probe)
+            .expect("exclusive create");
+        assert!(
+            std::fs::File::open(&probe).is_err(),
+            "concurrent reader must be blocked by share_mode(0) before ACL lockdown"
+        );
+        restrict_windows_acl_handle(file.as_raw_handle()).expect("handle ACL update should succeed");
     }
 }

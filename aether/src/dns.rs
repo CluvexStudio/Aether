@@ -960,8 +960,10 @@ mod tests {
             own.tls12_suites(),
             crate::tls::client_hello::chrome_tls12_suites()
         );
-        assert_eq!(own.groups(), [0x0017, 0x001d, 0x0018]);
-        assert!(!own.offers_ech() && !changed.offers_ech());
+        assert_eq!(own.groups(), [0x11ec, 0x001d, 0x0017, 0x0018]);
+        // Chrome 154 sends GREASE ECH (0xfe0d) when GREASE is enabled; disabling GREASE removes it
+        // (and DoH lookup never injects a real ECHConfigList).
+        assert!(own.offers_ech() && !changed.offers_ech());
         // Every suite of the list, in its order, AES256-SHA among them; the groups; no GREASE.
         assert_eq!(changed.tls12_suites(), [0xc02f, 0xcca9, 0x0035]);
         assert_ne!(own.tls12_suites(), changed.tls12_suites());

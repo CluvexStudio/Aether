@@ -257,7 +257,7 @@ pub(crate) async fn enable_warp_on(identity: &account::Identity) -> Result<()> {
 }
 
 pub(crate) async fn load_or_provision_masque(config_path: &str) -> Result<account::Identity> {
-    if let Some(identity) = config::load(config_path)? {
+    if let Some(mut identity) = config::load(config_path)? {
         log::info!("[+] loaded existing masque identity from {config_path}");
         let refused = if identity.has_masque_credentials() {
             let identity = adopt_team_profile(identity, MASQUE_TEAM_PORT).await;
@@ -270,21 +270,16 @@ pub(crate) async fn load_or_provision_masque(config_path: &str) -> Result<accoun
             log::info!("[+] masque identity needs a certificate; enrolling masque key");
             match account::ensure_masque_enrolled(&identity).await {
                 Ok(enrollment) => {
-                    let identity = account::Identity {
-                        cert_pem: enrollment.cert_pem,
-                        key_pem: enrollment.key_pem,
-                        cert_issued_at: enrollment.issued_at,
-                        ..identity
-                    };
+                    identity.cert_pem = enrollment.cert_pem;
+                    identity.key_pem = enrollment.key_pem;
+                    identity.cert_issued_at = enrollment.issued_at;
                     config::save(config_path, &identity)?;
                     return Ok(identity);
                 }
                 Err(AetherError::IdentityRefused(reason)) => {
                     log::warn!("[-] the saved masque identity was refused: {reason}");
-                    account::Identity {
-                        refused: true,
-                        ..identity
-                    }
+                    identity.refused = true;
+                    identity
                 }
                 Err(error) => return Err(error),
             }
@@ -297,14 +292,11 @@ pub(crate) async fn load_or_provision_masque(config_path: &str) -> Result<accoun
     }
 
     log::info!("[+] no masque identity found; provisioning dedicated masque account");
-    let identity = provision_account().await?;
+    let mut identity = provision_account().await?;
     let enrollment = account::ensure_masque_enrolled(&identity).await?;
-    let identity = account::Identity {
-        cert_pem: enrollment.cert_pem,
-        key_pem: enrollment.key_pem,
-        cert_issued_at: enrollment.issued_at,
-        ..identity
-    };
+    identity.cert_pem = enrollment.cert_pem;
+    identity.key_pem = enrollment.key_pem;
+    identity.cert_issued_at = enrollment.issued_at;
     let identity = adopt_team_profile(identity, MASQUE_TEAM_PORT).await;
     enable_warp_on(&identity).await?;
     config::save(config_path, &identity)?;

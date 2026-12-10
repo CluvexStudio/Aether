@@ -597,7 +597,6 @@ fn write_cache(state: &Path, cached: &Cached) {
     let Ok(body) = serde_json::to_string_pretty(cached) else {
         return;
     };
-
     let _ = crate::config::write_private_file(&state.join(CACHE_FILE), &body);
 }
 
@@ -898,12 +897,16 @@ pub async fn keep_reachable(
         }
     }
 
-    let verdicts = futures::future::join_all(checks.into_iter().map(|check| async move {
+    use futures::StreamExt;
+
+    let verdicts: Vec<bool> = futures::stream::iter(checks.into_iter().map(|check| async move {
         match check {
             Some(running) => running.await,
             None => true,
         }
     }))
+    .buffered(16)
+    .collect()
     .await;
 
     let mut answered: BTreeMap<String, usize> = BTreeMap::new();
@@ -1031,6 +1034,13 @@ pub fn waves(plan: &Plan, first: Option<&str>) -> Vec<(String, Plan)> {
 
 pub fn plan(lines: Vec<String>, source: &'static str, extra: Vec<Transport>) -> Plan {
     plan_with(lines, source, extra, discover_transports())
+}
+
+pub async fn plan_async(lines: Vec<String>, source: &'static str, extra: Vec<Transport>) -> Plan {
+    let found = tokio::task::spawn_blocking(discover_transports)
+        .await
+        .unwrap_or_default();
+    plan_with(lines, source, extra, found)
 }
 
 pub fn plan_with(
@@ -1293,5 +1303,28 @@ mod relay_tests {
         crate::settings::remove("AETHER_NATIVE_LIB_DIR");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, Some(fake));
+    }
+
+    #[tokio::test]
+    async fn bridge_http_client_verifies_tls_by_default() {
+        let _upstream = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_INSECURE");
+
+        let (address, listener, acceptor) = crate::https::test_server(b"\x08http/1.1").await;
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, tcp).await;
+            }
+        });
+
+        let client = http_client(None).expect("bridge http client");
+        let err = client
+            .get(format!("https://127.0.0.1:{}/", address.port()))
+            .send()
+            .await
+            .expect_err("default bridge http_client must reject self-signed certificates");
+        assert!(err.is_connect() || err.is_request(), "unexpected error: {err}");
+        let _ = server.await;
     }
 }
