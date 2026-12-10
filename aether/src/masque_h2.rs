@@ -221,10 +221,16 @@ async fn connect_tls(
                 .set_ech_config_list(list)
                 .map_err(|e| AetherError::Tls(format!("h2 ech config: {e}")))?;
         }
+        let connect_sni = if cfg.sni.is_empty() {
+            tls_config.set_use_server_name_indication(false);
+            "ignored.invalid"
+        } else {
+            cfg.sni.as_str()
+        };
         let tcp = dial(cfg.peer).await?;
         let _ = tcp.set_nodelay(true);
         let stream = FragmentingStream::new(tcp, fragment);
-        match tokio_boring::connect(tls_config, &cfg.sni, stream).await {
+        match tokio_boring::connect(tls_config, connect_sni, stream).await {
             Ok(tls) => {
                 if ech.is_some() {
                     // Nothing goes over a handshake that went without the key it was given.

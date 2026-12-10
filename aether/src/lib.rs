@@ -27,6 +27,7 @@ pub mod quic;
 mod relay;
 pub mod routing;
 pub mod settings;
+pub mod sni;
 pub mod sniff;
 pub mod socks;
 pub mod stats;
@@ -96,7 +97,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
 
     install_netstack_panic_guard();
     tls::check_tls_options()?;
-    quic::masque_sni()?;
+    sni::check_sni_options()?;
     account::check_api_settings()?;
     upstream::check_setting()?;
     account::forget_api_ech();
