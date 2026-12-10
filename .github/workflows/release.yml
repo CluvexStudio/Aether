@@ -58,7 +58,7 @@ jobs:
         working-directory: aether
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -68,16 +68,27 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.22"
+          go-version: "stable"
+          cache: false
 
       - name: Install CMake and Ninja
         uses: lukka/get-cmake@latest
 
       - name: Install NASM
         if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install nasm --no-progress -y
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if (Test-Path "C:\Program Files\NASM\nasm.exe") {
+              "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8NoBOM -Append
+            }
+          }
 
       - name: Build pluggable transports
         shell: bash
@@ -88,7 +99,7 @@ jobs:
         run: bash ../psiphon-build.sh ${{ matrix.goos }} ${{ matrix.goarch }} "$PWD/pt" "" "$PWD/LICENSES"
 
       - name: Build release binary
-        run: cargo build --release --features tor --target ${{ matrix.target }}
+        run: cargo build --release --bin aether --features tor --target ${{ matrix.target }}
 
       - name: Collect licenses
         shell: bash
@@ -115,7 +126,7 @@ jobs:
           Compress-Archive -Path target/${{ matrix.target }}/release/aether.exe,target/${{ matrix.target }}/release/pt,target/${{ matrix.target }}/release/LICENSES,run-aether.bat -DestinationPath ${{ matrix.archive }}
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: aether/${{ matrix.archive }}
@@ -160,7 +171,7 @@ jobs:
             curl git tar gzip xz unzip findutils which python3 diffutils
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -180,7 +191,7 @@ jobs:
         run: bash ../psiphon-build.sh ${{ matrix.goos }} ${{ matrix.goarch }} "$PWD/pt" "" "$PWD/LICENSES"
 
       - name: Build release binary
-        run: cargo build --release --features tor --target ${{ matrix.target }}
+        run: cargo build --release --bin aether --features tor --target ${{ matrix.target }}
 
       - name: Collect licenses
         run: |
@@ -195,7 +206,7 @@ jobs:
           tar -czf ../../../${{ matrix.archive }}  aether pt LICENSES
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: aether/${{ matrix.archive }}
@@ -220,7 +231,7 @@ jobs:
       AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -230,9 +241,10 @@ jobs:
           targets: armv7-unknown-linux-gnueabihf
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.22"
+          go-version: "stable"
+          cache: false
 
       - name: Install CMake and Ninja
         uses: lukka/get-cmake@latest
@@ -249,7 +261,7 @@ jobs:
         run: bash ../psiphon-build.sh linux arm "$PWD/pt" 7 "$PWD/LICENSES"
 
       - name: Build release binary
-        run: cargo build --release --features tor --target armv7-unknown-linux-gnueabihf
+        run: cargo build --release --bin aether --features tor --target armv7-unknown-linux-gnueabihf
 
       - name: Collect licenses
         run: |
@@ -264,7 +276,7 @@ jobs:
           tar -czf ../../../aether-linux-armv7.tar.gz aether pt LICENSES
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aether-linux-armv7.tar.gz
           path: aether/aether-linux-armv7.tar.gz
@@ -312,7 +324,7 @@ jobs:
       RUSTFLAGS: --cfg libc_unstable_musl_v1_2_3
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -322,9 +334,10 @@ jobs:
           targets: armv7-unknown-linux-musleabihf
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.22"
+          go-version: "stable"
+          cache: false
 
       - name: Install CMake and Ninja
         uses: lukka/get-cmake@latest
@@ -362,7 +375,7 @@ jobs:
         run: bash ../psiphon-build.sh linux arm "$PWD/pt" 7 "$PWD/LICENSES"
 
       - name: Build release binary
-        run: cargo build --release --features tor --target armv7-unknown-linux-musleabihf
+        run: cargo build --release --bin aether --features tor --target armv7-unknown-linux-musleabihf
 
       - name: Collect licenses
         run: |
@@ -377,7 +390,7 @@ jobs:
           tar -czf ../../../aether-linux-armv7-musl.tar.gz aether pt LICENSES
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aether-linux-armv7-musl.tar.gz
           path: aether/aether-linux-armv7-musl.tar.gz
@@ -414,7 +427,7 @@ jobs:
       RUST_LIBC_UNSTABLE_MUSL_V1_2_3: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -424,9 +437,10 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.22"
+          go-version: "stable"
+          cache: false
 
       - name: Install CMake and Ninja
         uses: lukka/get-cmake@latest
@@ -474,7 +488,7 @@ jobs:
         run: bash ../psiphon-build.sh ${{ matrix.goos }} ${{ matrix.goarch }} "$PWD/pt" "" "$PWD/LICENSES"
 
       - name: Build release binary
-        run: cargo build --release --features tor --target ${{ matrix.target }}
+        run: cargo build --release --bin aether --features tor --target ${{ matrix.target }}
 
       - name: Collect licenses
         run: |
@@ -489,7 +503,7 @@ jobs:
           tar -czf ../../../${{ matrix.archive }} aether pt LICENSES
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: aether/${{ matrix.archive }}
@@ -533,7 +547,7 @@ jobs:
         working-directory: aether
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -543,9 +557,10 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.22"
+          go-version: "stable"
+          cache: false
 
       - name: Install CMake and Ninja
         uses: lukka/get-cmake@latest
@@ -572,7 +587,7 @@ jobs:
         run: |
           under=$(echo "${{ matrix.target }}" | tr '-' '_')
           export "BORING_BSSL_RUST_CPPLIB_${under}=static:-bundle=c++"
-          cargo ndk -t ${{ matrix.abi }} --platform 29 build --release --features tor
+          cargo ndk -t ${{ matrix.abi }} --platform 29 build --release --bin aether --features tor
           bin="target/${{ matrix.target }}/release/aether"
           needed=$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
           echo "[android ${{ matrix.abi }}] aether NEEDED: $needed"
@@ -593,7 +608,7 @@ jobs:
           tar -czf ../../../${{ matrix.archive }}  aether pt LICENSES
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: aether/${{ matrix.archive }}
@@ -613,7 +628,7 @@ jobs:
     if: ${{ always() && startsWith(github.ref, 'refs/tags/') }}
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -631,7 +646,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: false
           prerelease: false
@@ -736,15 +751,15 @@ jobs:
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -758,7 +773,7 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ env.IMAGE_NAME }}
           tags: |
@@ -766,7 +781,7 @@ jobs:
             type=raw,value=latest
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: true
