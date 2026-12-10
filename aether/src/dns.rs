@@ -566,16 +566,29 @@ fn parse_svcparams_ech(msg: &[u8], rdata_start: usize, rdlen: usize) -> Option<V
     None
 }
 
-fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+pub(crate) fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let mut steps = 0usize;
     loop {
+        steps += 1;
+        if steps > 128 {
+            return None;
+        }
         let len = *buf.get(pos)?;
-        if len & 0xc0 == 0xc0 {
-            return Some(pos + 2);
+        let tag = len & 0xc0;
+        if tag == 0xc0 {
+            let next = pos.checked_add(2)?;
+            return (next <= buf.len()).then_some(next);
+        }
+        if tag != 0 {
+            return None;
         }
         if len == 0 {
             return Some(pos + 1);
         }
-        pos += 1 + len as usize;
+        pos = pos.checked_add(1 + len as usize)?;
+        if pos > buf.len() {
+            return None;
+        }
     }
 }
 
@@ -1146,5 +1159,15 @@ mod tests {
             assert_eq!(asked.host, format!("doh.example.test:{}", server.port()));
             assert_eq!(asked.path, "/dns-query");
         }
+    }
+
+    #[test]
+    fn skip_name_rejects_truncated_pointers_reserved_bits_and_overflow() {
+        assert_eq!(skip_name(&[0xc0], 0), None);
+        assert_eq!(skip_name(&[0xc0, 0x0c], 0), Some(2));
+        assert_eq!(skip_name(&[0x40, 0x00], 0), None);
+        assert_eq!(skip_name(&[0x80, 0x00], 0), None);
+        assert_eq!(skip_name(&[0x05, b'a', b'b'], 0), None);
+        assert_eq!(skip_name(&[0x01, b'a', 0x00], 0), Some(3));
     }
 }
