@@ -269,6 +269,19 @@ fn runnable(path: &Path) -> bool {
 }
 
 fn locate(name: &str) -> Option<PathBuf> {
+    if let Ok(native_dir) = crate::settings::var("AETHER_NATIVE_LIB_DIR") {
+        let trimmed = native_dir.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            for candidate_name in [format!("lib{name}.so"), name.to_string()] {
+                let candidate = dir.join(candidate_name);
+                if runnable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
     let filenames: Vec<String> = if cfg!(windows) {
         vec![format!("{name}.exe"), name.to_string()]
     } else {
@@ -307,20 +320,55 @@ fn methods_in(output: &str) -> Vec<String> {
 fn ask(path: &Path) -> Option<Vec<String>> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let state = std::env::temp_dir().join("aether-pt-probe");
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_tmp = crate::settings::var("AETHER_CONFIG_DIR")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let state = base_tmp.join(format!(
+        "aether-pt-probe-{}-{seq}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     std::fs::create_dir_all(&state).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700));
+    }
+    let _cleanup = TempDirGuard(state.clone());
 
-    let mut child = Command::new(path)
-        .env("TOR_PT_MANAGED_TRANSPORT_VER", "1")
+    let mut cmd = Command::new(path);
+    cmd.env("TOR_PT_MANAGED_TRANSPORT_VER", "1")
         .env("TOR_PT_STATE_LOCATION", &state)
         .env("TOR_PT_EXIT_ON_STDIN_CLOSE", "1")
         .env("TOR_PT_CLIENT_TRANSPORTS", ASKABLE.join(","))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::process::CommandExt;
+        // Ensure a SIGKILL on the parent app never leaves an orphan PT probe child behind.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
 
     let stdout = child.stdout.take()?;
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1234,5 +1282,27 @@ mod relay_tests {
         let id = "0".repeat(40);
         assert!(relay_line(&id, "not-an-address", true).is_none());
         assert!(relay_line(&id, "1.2.3.4", true).is_none());
+    }
+
+    #[test]
+    fn locate_checks_native_lib_dir_for_android_jnilibs_layout() {
+        let _ctx = crate::settings::fresh();
+        let dir = std::env::temp_dir().join(format!(
+            "aether-native-lib-test-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let fake = dir.join("liblyrebird.so");
+        std::fs::write(&fake, b"stub").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755));
+        }
+        crate::settings::set("AETHER_NATIVE_LIB_DIR", dir.to_string_lossy());
+        let found = locate("lyrebird");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(fake));
     }
 }

@@ -399,6 +399,13 @@ mod with_tor {
         builder
             .storage()
             .state_dir(CfgPath::new(data.to_string_lossy().to_string()));
+        #[cfg(target_os = "android")]
+        {
+            // Android ancestor paths (/data/local/tmp, /data/user/0) carry system/group bits that
+            // fs-mistrust rejects even when our state/cache dirs are 0700; SELinux/UID sandboxing
+            // enforces per-app isolation on Android.
+            builder.storage().permissions().dangerously_trust_everyone();
+        }
 
         // Without a tunnel to dial through, tor leaves through the upstream proxy, if there is one.
         let proxy = match through {
