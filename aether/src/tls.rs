@@ -1053,6 +1053,19 @@ pub fn check_tls_options() -> Result<()> {
     }
     let context = builder.build();
     let mut ssl = Ssl::new(&context).map_err(tls)?;
+    if crate::settings::flag("AETHER_INSECURE") {
+        log::warn!(
+            "[!] --insecure (AETHER_INSECURE=1) is active: TLS certificate verification is disabled"
+        );
+    } else if crate::settings::var("AETHER_TEAM")
+        .ok()
+        .is_some_and(|t| !t.trim().is_empty())
+        && !verify_enabled()
+    {
+        log::warn!(
+            "[!] AETHER_TLS_VERIFY=0 overrides --team TLS pin verification; connections are not pinned"
+        );
+    }
     if let Some(list) = &fingerprint.key_shares {
         set_key_shares(&mut ssl, list).map_err(|e| named("--tls-key-shares", e))?;
     }
@@ -1215,11 +1228,19 @@ fn install_pins(builder: &mut SslContextBuilder, expected_pins: &[consts::Pin]) 
             log::warn!("tls pin: failed to compute SPKI hash");
             SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
         })?;
+        let extra_pin_match = extra_masque_pins().contains(&hash);
         match pins.iter().find(|pin| pin.spki_sha256 == hash) {
             Some(pin) => {
                 log::debug!(
                     "tls pin: the gateway's key is the pinned one of {}",
                     pin.name
+                );
+                Ok(())
+            }
+            None if extra_pin_match => {
+                log::debug!(
+                    "tls pin: gateway key {} matched AETHER_EXTRA_MASQUE_PINS",
+                    hex::encode(hash)
                 );
                 Ok(())
             }
@@ -1231,6 +1252,26 @@ fn install_pins(builder: &mut SslContextBuilder, expected_pins: &[consts::Pin]) 
             }
         }
     });
+}
+
+/// Parses optional backup SPKI SHA-256 hex pins from `AETHER_EXTRA_MASQUE_PINS` so operators can
+/// handle emergency Cloudflare certificate rotations without disabling pin verification.
+pub(crate) fn extra_masque_pins() -> Vec<[u8; 32]> {
+    let Ok(raw) = crate::settings::var("AETHER_EXTRA_MASQUE_PINS") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tok in raw.split([',', ';', ' ']) {
+        let hex_s = tok.trim().strip_prefix("sha256:").unwrap_or(tok.trim());
+        if hex_s.len() == 64 {
+            if let Ok(bytes) = hex::decode(hex_s) {
+                if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                    out.push(arr);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn warn_unpinned(key: &[u8; 32]) {

@@ -177,6 +177,26 @@ impl std::fmt::Debug for Identity {
     }
 }
 
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, exclusively borrowed mutable reference to a single byte.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.wg_private_key);
+        zeroize_bytes(&mut self.key_pem);
+        // SAFETY: overwriting all bytes with ASCII 0x00 preserves valid UTF-8 before clearing.
+        unsafe { zeroize_bytes(self.access_token.as_bytes_mut()) };
+        self.access_token.clear();
+    }
+}
+
 pub struct MasqueKeyPair {
     pub key_pem: Vec<u8>,
     pub cert_pem: Vec<u8>,
@@ -1078,7 +1098,7 @@ pub fn endpoint_from(reg: &AccountData) -> String {
     }
 }
 
-pub async fn refresh_profile(identity: Identity) -> Identity {
+pub async fn refresh_profile(mut identity: Identity) -> Identity {
     let reg = match fetch_device(&identity.device_id, &identity.access_token).await {
         Ok(reg) => reg,
         Err(AetherError::IdentityRefused(reason)) => {
@@ -1089,10 +1109,8 @@ pub async fn refresh_profile(identity: Identity) -> Identity {
             log::warn!(
                 "[-] the tunnel will handshake but carry no traffic until this identity is replaced"
             );
-            return Identity {
-                refused: true,
-                ..identity
-            };
+            identity.refused = true;
+            return identity;
         }
         Err(error) => {
             log::warn!("[!] could not reach the account api to check the identity: {error}");
@@ -1125,15 +1143,17 @@ pub async fn refresh_profile(identity: Identity) -> Identity {
         );
     }
 
-    Identity {
-        ipv4: if ipv4.is_empty() { identity.ipv4 } else { ipv4 },
-        ipv6: if ipv6.is_empty() { identity.ipv6 } else { ipv6 },
-        organization,
-        gateway_proxy,
-        assigned_endpoint,
-        refused: false,
-        ..identity
+    if !ipv4.is_empty() {
+        identity.ipv4 = ipv4;
     }
+    if !ipv6.is_empty() {
+        identity.ipv6 = ipv6;
+    }
+    identity.organization = organization;
+    identity.gateway_proxy = gateway_proxy;
+    identity.assigned_endpoint = assigned_endpoint;
+    identity.refused = false;
+    identity
 }
 
 fn finish_provision(reg: AccountData, wg_private: [u8; 32]) -> Result<Identity> {

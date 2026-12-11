@@ -16,13 +16,43 @@ const INSTALL_ID_LEN: usize = 22;
 const FCM_SUFFIX_LEN: usize = 134;
 const ALPHANUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TeamSettings {
     pub team: String,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub token: Option<String>,
     pub email: Option<String>,
+}
+
+impl std::fmt::Debug for TeamSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamSettings")
+            .field("team", &self.team)
+            .field("client_id", &self.client_id.as_ref().map(|_| "<redacted>"))
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("email", &self.email.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl Drop for TeamSettings {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.client_secret {
+            // SAFETY: overwriting all bytes with ASCII 0x00 preserves valid UTF-8 before clearing.
+            unsafe { crate::account::zeroize_bytes(secret.as_bytes_mut()) };
+            secret.clear();
+        }
+        if let Some(ref mut tok) = self.token {
+            // SAFETY: overwriting all bytes with ASCII 0x00 preserves valid UTF-8 before clearing.
+            unsafe { crate::account::zeroize_bytes(tok.as_bytes_mut()) };
+            tok.clear();
+        }
+    }
 }
 
 impl TeamSettings {
@@ -1092,7 +1122,10 @@ mod tests {
     fn the_team_domain_and_login_url_follow_cloudflares_shape() {
         let settings = TeamSettings {
             team: "acme".to_string(),
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         };
         assert_eq!(settings.team_domain(), "https://acme.cloudflareaccess.com");
         assert_eq!(
@@ -1248,8 +1281,10 @@ mod tests {
     fn an_email_address_alone_is_enough_to_start_the_code_flow() {
         let settings = TeamSettings {
             team: "example-team".to_string(),
+            client_id: None,
+            client_secret: None,
+            token: None,
             email: Some("me@example.com".to_string()),
-            ..Default::default()
         };
         assert!(!settings.has_service_token());
         assert!(settings.email.is_some());
@@ -1265,8 +1300,10 @@ mod tests {
         let beta = jwt("{\"exp\":9999999999,\"team\":\"beta\"}");
         let with = |team: &str, token: &str| TeamSettings {
             team: team.to_string(),
+            client_id: None,
+            client_secret: None,
             token: Some(token.to_string()),
-            ..Default::default()
+            email: None,
         };
 
         assert_eq!(
@@ -1279,7 +1316,10 @@ mod tests {
         );
         let bare = TeamSettings {
             team: "beta".to_string(),
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         };
         assert_eq!(resolve_token(&bare).await.expect("cached"), beta);
 
@@ -1298,8 +1338,10 @@ mod tests {
         let token = jwt("{\"exp\":9999999999}");
         let settings = TeamSettings {
             team: "acme".to_string(),
+            client_id: None,
+            client_secret: None,
             token: Some(token.clone()),
-            ..Default::default()
+            email: None,
         };
 
         let first = resolve_token(&settings).await.expect("first");
@@ -1307,7 +1349,10 @@ mod tests {
 
         let bare = TeamSettings {
             team: "acme".to_string(),
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         };
         let second = resolve_token(&bare).await.expect("cached");
         assert_eq!(second, token);
@@ -1329,7 +1374,10 @@ mod tests {
     fn a_service_token_is_only_complete_with_both_halves() {
         let mut settings = TeamSettings {
             team: "acme".to_string(),
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         };
         assert!(!settings.has_service_token());
         settings.client_id = Some("id.access".to_string());

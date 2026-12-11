@@ -156,7 +156,15 @@ fn quarantine(path: &str) -> Option<PathBuf> {
     }
 }
 
+/// Returns true when `--ephemeral` (`AETHER_EPHEMERAL=1`) zero-disk / RAM-only mode is active.
+pub fn ephemeral_enabled() -> bool {
+    crate::settings::flag("AETHER_EPHEMERAL")
+}
+
 pub fn load(path: &str) -> Result<Option<Identity>> {
+    if ephemeral_enabled() {
+        return Ok(None);
+    }
     if !Path::new(path).exists() {
         return Ok(None);
     }
@@ -251,7 +259,7 @@ pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Resu
             std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
         }
 
-        std::fs::rename(&temporary, target)?;
+        rename_with_retry(&temporary, target)?;
         Ok(())
     })();
 
@@ -260,6 +268,143 @@ pub(crate) fn write_private_file(target: &Path, contents: &str) -> std::io::Resu
     }
 
     outcome
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    )
+                    && attempt < 3 =>
+            {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// Runs `f` while holding an advisory cross-process exclusive lock on a sidecar `.lock` file
+/// beside `target`, preventing read-modify-write races between concurrent Aether instances.
+pub(crate) fn with_file_lock<T>(target: &Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    if let Some(dir) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut lock_path = target.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(Path::new(&lock_path))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = lock_file.as_raw_fd();
+        loop {
+            // SAFETY: `fd` is borrowed from open `lock_file` which outlives the `flock` call.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        struct UnlockGuard(libc::c_int);
+        impl Drop for UnlockGuard {
+            fn drop(&mut self) {
+                // SAFETY: `UnlockGuard` is dropped before `lock_file`, so `self.0` is still a valid open FD.
+                unsafe {
+                    libc::flock(self.0, libc::LOCK_UN);
+                }
+            }
+        }
+        let _guard = UnlockGuard(fd);
+        Ok(f())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            event: *mut c_void,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LockFileEx(
+                file: *mut c_void,
+                flags: u32,
+                reserved: u32,
+                bytes_low: u32,
+                bytes_high: u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
+            fn UnlockFileEx(
+                file: *mut c_void,
+                reserved: u32,
+                bytes_low: u32,
+                bytes_high: u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        let handle = lock_file.as_raw_handle();
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
+        // SAFETY: `handle` is borrowed from open `lock_file` and `ov` is a valid zeroed `Overlapped`.
+        let ok = unsafe { LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut ov) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        struct UnlockGuard(*mut c_void);
+        impl Drop for UnlockGuard {
+            fn drop(&mut self) {
+                let mut ov = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    event: std::ptr::null_mut(),
+                };
+                // SAFETY: `UnlockGuard` drops before `lock_file`, so `self.0` is a valid open Windows handle.
+                unsafe {
+                    UnlockFileEx(self.0, 0, 1, 0, &mut ov);
+                }
+            }
+        }
+        let _guard = UnlockGuard(handle);
+        Ok(f())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = lock_file;
+        Ok(f())
+    }
 }
 
 fn write_private(path: &str, contents: &str) -> Result<()> {
@@ -354,10 +499,14 @@ fn restrict_windows_acl_handle(handle: *mut std::ffi::c_void) -> std::io::Result
 }
 
 pub fn save(path: &str, identity: &Identity) -> Result<()> {
+    if ephemeral_enabled() {
+        return Ok(());
+    }
     let persisted = PersistedIdentity::from(identity);
     let text = toml::to_string_pretty(&persisted)
         .map_err(|e| AetherError::from(ConfigError::Encode(e.to_string())))?;
-    write_private(path, &text)
+    let target = Path::new(path);
+    with_file_lock(target, || write_private(path, &text))?
 }
 
 pub fn save_masque_creds(
@@ -366,21 +515,27 @@ pub fn save_masque_creds(
     key_pem: &[u8],
     issued_at: u64,
 ) -> Result<()> {
+    if ephemeral_enabled() {
+        return Ok(());
+    }
     if !Path::new(path).exists() {
         return Ok(());
     }
 
-    let text = std::fs::read_to_string(path)?;
-    let mut persisted: PersistedIdentity =
-        toml::from_str(&text).map_err(|e| AetherError::from(ConfigError::Parse(e.to_string())))?;
+    let target = Path::new(path);
+    with_file_lock(target, || {
+        let text = std::fs::read_to_string(path)?;
+        let mut persisted: PersistedIdentity = toml::from_str(&text)
+            .map_err(|e| AetherError::from(ConfigError::Parse(e.to_string())))?;
 
-    persisted.cert_pem = String::from_utf8_lossy(cert_pem).to_string();
-    persisted.key_pem = String::from_utf8_lossy(key_pem).to_string();
-    persisted.cert_issued_at = issued_at;
+        persisted.cert_pem = String::from_utf8_lossy(cert_pem).to_string();
+        persisted.key_pem = String::from_utf8_lossy(key_pem).to_string();
+        persisted.cert_issued_at = issued_at;
 
-    let updated = toml::to_string_pretty(&persisted)
-        .map_err(|e| AetherError::from(ConfigError::Encode(e.to_string())))?;
-    write_private(path, &updated)
+        let updated = toml::to_string_pretty(&persisted)
+            .map_err(|e| AetherError::from(ConfigError::Encode(e.to_string())))?;
+        write_private(path, &updated)
+    })?
 }
 
 #[cfg(test)]
@@ -633,5 +788,47 @@ wg_peer_public_key = \"AAAA\"
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn file_lock_and_write_private_work_on_non_ascii_unicode_paths() {
+        let dir = scratch("unicode").join("test-unicode-αβγ");
+        let path = dir.join("aether.toml");
+        with_file_lock(&path, || {
+            write_private_file(&path, "device_id = \"unicode-ok\"").expect("write unicode path");
+        })
+        .expect("file lock on unicode path");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read unicode path"),
+            "device_id = \"unicode-ok\""
+        );
+    }
+
+    #[test]
+    fn ephemeral_mode_writes_zero_files_to_disk() {
+        let _ctx = crate::settings::fresh();
+        crate::settings::set("AETHER_EPHEMERAL", "1");
+        let dir = std::env::temp_dir().join(format!(
+            "aether-ephemeral-zero-disk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("aether.toml");
+        let lastconn_path = dir.join("aether-lastconn.toml");
+
+        let id = sample();
+        save(cfg_path.to_str().unwrap(), &id).expect("ephemeral save");
+        assert!(load(cfg_path.to_str().unwrap()).unwrap().is_none());
+        crate::lastconn::save(
+            lastconn_path.to_str().unwrap(),
+            "162.159.199.2:4443",
+            "off",
+            crate::lastconn::CARRIER_MASQUE_H3,
+        );
+        assert!(crate::lastconn::load(lastconn_path.to_str().unwrap()).is_none());
+        assert!(
+            !dir.exists(),
+            "ephemeral mode must create zero directories or files on disk"
+        );
     }
 }
