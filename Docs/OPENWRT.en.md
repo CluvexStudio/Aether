@@ -131,5 +131,15 @@ Restart later with:
 
 ## Add to passwall
 
-In Passwall2 create a SOCKS5 node ponting to 127.0.0.1:1819 and name it aether.
-Create a shunt and use aether as default node.
+In Passwall2 create a SOCKS5 node pointing to `127.0.0.1:1819` and name it `aether`.
+Create a shunt and use `aether` as default node.
+
+## Ready-to-use procd + nftables templates
+
+Production `procd` and `nftables` (`SO_MARK` loop-avoidance) templates are provided in:
+
+- [`aether/examples/openwrt/aether.init`](../aether/examples/openwrt/aether.init)
+- [`aether/examples/openwrt/aether.nft`](../aether/examples/openwrt/aether.nft)
+
+On routers with <=128 MB RAM, Aether automatically selects the `UltraLow` memory tier. Pass `--scan-max-bytes 1M` on metered uplinks, or run `aether doctor` on the router to diagnose egress and UDP reachability.
+

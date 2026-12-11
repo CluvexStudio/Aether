@@ -1,0 +1,10 @@
+# OpenWrt fw4 / nftables bypass rules for Aether (--mark 0xff)
+# Place in /etc/nftables.d/90-aether.nft and reload firewall (`service firewall reload`).
+# Prevents Aether's marked egress sockets from looping back into a TPROXY/TUN transparent proxy.
+
+chain aether_egress_bypass {
+    type route hook output priority mangle; policy accept;
+    meta mark 0xff return
+    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } return
+    ip6 daddr { ::1/128, fe80::/10, fc00::/7 } return
+}
