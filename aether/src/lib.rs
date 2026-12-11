@@ -7,6 +7,7 @@ pub mod cli;
 pub mod config;
 pub mod consts;
 pub mod dns;
+pub mod doctor;
 pub mod egress;
 pub mod error;
 pub mod exitloc;
@@ -69,8 +70,13 @@ pub async fn run() -> Result<()> {
 
 pub async fn run_with(args: Vec<String>) -> Result<()> {
     let _settings = crate::settings::fresh();
-    if cli::parse_args(args)? == cli::Parsed::Done {
-        return Ok(());
+    match cli::parse_args(args)? {
+        cli::Parsed::Done => return Ok(()),
+        cli::Parsed::Doctor { json } => {
+            let _ = egress::init();
+            return Box::pin(doctor::run_cli(json)).await;
+        }
+        cli::Parsed::Run => {}
     }
 
     let level = crate::settings::var("AETHER_LOG_LEVEL")

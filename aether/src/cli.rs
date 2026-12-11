@@ -37,6 +37,7 @@ network, opens an encrypted tunnel, and serves it as a local SOCKS5 proxy.
 
 Usage:
   aether [OPTIONS]
+  aether doctor [--json]   run read-only network, PoP, clock-skew & port diagnostics
   aether help              show this text
 
 Run it with no options and it asks for what it needs: protocol, scan mode, IP
@@ -421,6 +422,8 @@ Advanced:
                            debug: adds per-tunnel internals useful for troubleshooting
                            trace: everything, including per-packet noise
   --verbose                shortcut for --log-level debug (RUST_LOG overrides both)
+  --healthcheck <target>   probe local SOCKS5 (ip:port) or HTTP health endpoint
+                           (http://ip:port/healthz) and exit 0/1 (for containers)
 
   -v, --version            show version and exit
   -h, --help, help         show this help and exit
@@ -588,6 +591,7 @@ with your network.
 pub enum Parsed {
     Run,
     Done,
+    Doctor { json: bool },
 }
 
 pub fn parse_and_apply() -> crate::error::Result<Parsed> {
@@ -596,6 +600,8 @@ pub fn parse_and_apply() -> crate::error::Result<Parsed> {
 
 pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     let mut i = 0;
+    let mut doctor = false;
+    let mut doctor_json = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -616,6 +622,18 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "-h" | "--help" | "help" => {
                 print!("{USAGE}");
+                return Ok(Parsed::Done);
+            }
+
+            "doctor" | "--doctor" => {
+                doctor = true;
+            }
+            "--json" => {
+                doctor_json = true;
+            }
+            "--healthcheck" => {
+                let target = next_value!();
+                run_healthcheck(target)?;
                 return Ok(Parsed::Done);
             }
 
@@ -783,7 +801,69 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
         i += 1;
     }
 
+    if doctor {
+        return Ok(Parsed::Doctor { json: doctor_json });
+    }
+    if doctor_json {
+        return Err(CliError::UnknownOption("--json".to_string()).into());
+    }
+
     Ok(Parsed::Run)
+}
+
+fn run_healthcheck(raw: &str) -> crate::error::Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let trimmed = raw.trim();
+    let is_http = trimmed.starts_with("http://") || trimmed.contains('/');
+    let stripped = trimmed.strip_prefix("http://").unwrap_or(trimmed);
+    let (host_port, path) = match stripped.split_once('/') {
+        Some((hp, rest)) => (hp, format!("/{rest}")),
+        None => (stripped, "/healthz".to_string()),
+    };
+    let addr: SocketAddr = host_port.parse().map_err(|_| {
+        crate::error::AetherError::Other(format!(
+            "invalid --healthcheck target '{raw}' (expected ip:port or http://ip:port/healthz)"
+        ))
+    })?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    if is_http {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes())?;
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf)?;
+        let head = String::from_utf8_lossy(&buf[..n]);
+        let ok = head
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("HTTP/1.") && l.contains(" 200"));
+        if ok {
+            Ok(())
+        } else {
+            Err(crate::error::AetherError::Other(format!(
+                "healthcheck failed for {raw}: {}",
+                head.lines().next().unwrap_or("empty response")
+            )))
+        }
+    } else {
+        // Minimal SOCKS5 greeting to verify the local proxy listener is live and responsive.
+        stream.write_all(&[0x05, 0x01, 0x00])?;
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply)?;
+        if reply[0] == 0x05 {
+            Ok(())
+        } else {
+            Err(crate::error::AetherError::Other(format!(
+                "healthcheck failed for {raw}: unexpected SOCKS5 reply {:02x?}",
+                reply
+            )))
+        }
+    }
 }
 
 fn set(key: &str, value: &str) {
