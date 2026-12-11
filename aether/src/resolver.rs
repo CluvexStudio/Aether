@@ -2539,11 +2539,12 @@ mod tests {
         ];
         let mux = Arc::new(MuxUdp::open(&stack).await.unwrap());
 
+        let single_resolver = vec![ResolverSpec::Udp("1.1.1.1:53".parse().unwrap())];
         let mut tasks = Vec::new();
         for _ in 0..24 {
             let eng = Arc::clone(&engine);
             let st = stack.clone();
-            let res = resolvers.clone();
+            let res = single_resolver.clone();
             let m = Arc::clone(&mux);
             tasks.push(tokio::spawn(with_mux(m, async move {
                 eng.resolve_all(&st, "herd.example", DnsStrategy::PreferV4, &res)

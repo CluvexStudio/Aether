@@ -283,8 +283,8 @@ async fn carry_own(mut sock: TcpStream, stack: StackHandle) -> Result<()> {
         reply(&mut sock, REP_NOT_SUPPORTED).await?;
         return Err(AetherError::from(SocksError::UnsupportedCommand));
     }
-    let opened = match resolve(&stack, target).await {
-        Ok(ip) => stack.open_tcp(SocketAddr::new(ip, port)).await,
+    let opened = match resolve_all(&stack, target).await {
+        Ok(ips) => open_tcp_happy_eyeballs(&stack, &ips, port).await,
         Err(e) => Err(e),
     };
     let (sender, from_stack) = match opened {
