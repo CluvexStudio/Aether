@@ -304,10 +304,37 @@ where
     outcome
 }
 
+fn validate_http1_request(request: &Request<'_>) -> Result<()> {
+    let has_ctl_or_space = |s: &str| s.bytes().any(|b| b <= b' ' || b == 0x7f);
+    if request.method.is_empty()
+        || has_ctl_or_space(request.method)
+        || request.path.is_empty()
+        || has_ctl_or_space(request.path)
+        || request.host.is_empty()
+        || has_ctl_or_space(request.host)
+    {
+        return Err(AetherError::Api(
+            "invalid control character or whitespace in HTTP/1.1 request line".into(),
+        ));
+    }
+    for (name, value) in request.headers {
+        if name.is_empty()
+            || name.bytes().any(|b| b <= b' ' || b == 0x7f || b == b':')
+            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(AetherError::Api(
+                "invalid control character in HTTP/1.1 header".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn over_http1<S>(mut tls: S, request: &Request<'_>) -> Result<Response>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    validate_http1_request(request)?;
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n",
         request.method,
@@ -489,24 +516,34 @@ fn framing(status: u16, fields: &[(String, String)]) -> Result<Framing> {
     if status == 204 || status == 304 {
         return Ok(Framing::Length(0));
     }
-    let field = |wanted: &str| {
-        fields
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-            .map(|(_, value)| value)
-    };
-    if field("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
-    {
+    if fields.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    }) {
         return Ok(Framing::Chunked(Dechunker::default()));
     }
-    match field("content-length") {
-        Some(value) => value
-            .parse::<usize>()
-            .map(Framing::Length)
-            .map_err(|_| AetherError::Api(format!("bad Content-Length: {value}"))),
-        None => Ok(Framing::Close),
+    let mut content_length: Option<usize> = None;
+    for (name, value) in fields {
+        if !name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        for part in value.split(',') {
+            let parsed = part
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| AetherError::Api(format!("bad Content-Length: {value}")))?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(AetherError::Api(format!(
+                        "conflicting Content-Length values: {prev} vs {parsed}"
+                    )));
+                }
+            } else {
+                content_length = Some(parsed);
+            }
+        }
     }
+    Ok(content_length.map_or(Framing::Close, Framing::Length))
 }
 
 /// A chunked body (RFC 9112, 7.1), joined as it comes in, each byte looked at about once.
