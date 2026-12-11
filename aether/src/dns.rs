@@ -267,39 +267,123 @@ async fn fetch_ech_config_with(
     lookup: &EchLookup,
     fingerprint: &crate::tls::Fingerprint,
 ) -> Result<Vec<u8>> {
+    let explicit_dns = crate::settings::var(lookup.dns_variable)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
     let dns = configured_dns(lookup)
         .map_err(|e| AetherError::Ech(format!("{}: {e}", lookup.dns_flag)))?;
     let domain = configured_domain(lookup)
         .map_err(|e| AetherError::Ech(format!("{}: {e}", lookup.domain_flag)))?;
-    let lookup = async {
+    let deadline = tokio::time::Instant::now() + ECH_LOOKUP_TIMEOUT;
+    let primary_timeout = if !explicit_dns && matches!(dns, EchDns::Udp(_)) {
+        Duration::from_secs(3)
+    } else {
+        ECH_LOOKUP_TIMEOUT
+    };
+    let lookup_fut = async {
         match &dns {
             EchDns::Udp(server) => query_udp(*server, &domain).await,
             EchDns::Tcp(server) => query_tcp(*server, &domain).await,
             EchDns::Https(endpoint) => query_https(endpoint, &domain, fingerprint).await,
         }
     };
-    let ech = match tokio::time::timeout(ECH_LOOKUP_TIMEOUT, lookup).await {
-        Ok(Ok(ech)) => ech,
+    let primary_result = match tokio::time::timeout(primary_timeout, lookup_fut).await {
+        Ok(Ok(ech)) => Ok(ech),
         Ok(Err(e)) => {
             let reason = match e {
                 AetherError::Ech(reason) => reason,
                 other => other.to_string(),
             };
-            return Err(AetherError::Ech(format!(
+            Err(AetherError::Ech(format!(
                 "{domain} via {dns} failed: {reason}"
-            )));
+            )))
         }
-        Err(_) => {
-            return Err(AetherError::Ech(format!(
-                "{dns} did not answer for {domain}"
-            )));
+        Err(_) => Err(AetherError::Ech(format!(
+            "{dns} did not answer for {domain}"
+        ))),
+    };
+    let (ech, source) = match primary_result {
+        Ok(ech) => (ech, dns.to_string()),
+        Err(primary_err) if !explicit_dns => {
+            log::debug!(
+                "primary ECH lookup failed ({primary_err}); trying TLS retry bootstrap"
+            );
+            let rem1 = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match crate::ech::bootstrap_via_tls_retry(&domain, fingerprint, rem1).await {
+                Ok(ech) => (ech, "tls retry_configs".to_string()),
+                Err(tls_err) => {
+                    let rem2 = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match fallback_doh_lookup(&domain, fingerprint, rem2).await {
+                        Ok((ech, addr)) => (ech, format!("fallback doh {addr}")),
+                        Err(doh_err) => {
+                            return Err(AetherError::Ech(format!(
+                                "{primary_err}; tls retry failed: {tls_err}; fallback doh failed: {doh_err}"
+                            )));
+                        }
+                    }
+                }
+            }
         }
+        Err(primary_err) => return Err(primary_err),
     };
     log::info!(
-        "fetched ECHConfigList ({} bytes) for {domain} via {dns}",
+        "fetched ECHConfigList ({} bytes) for {domain} via {source}",
         ech.len()
     );
     Ok(ech)
+}
+
+async fn fallback_doh_lookup(
+    domain: &str,
+    fingerprint: &crate::tls::Fingerprint,
+    timeout: Duration,
+) -> Result<(Vec<u8>, &'static str)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (mut query, _) = build_query(domain, RR_HTTPS);
+    query[0] = 0;
+    query[1] = 0;
+    let headers = [
+        (
+            "Content-Type".to_string(),
+            "application/dns-message".to_string(),
+        ),
+        ("Accept".to_string(), "application/dns-message".to_string()),
+    ];
+    let mut last_err = AetherError::Ech("no fallback DoH server answered".into());
+    for &(address, host, path) in crate::ech::FALLBACK_DOH_ENDPOINTS {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let per_try = remaining.min(Duration::from_secs(4));
+        let request = crate::https::Request {
+            method: "POST",
+            host,
+            port: 443,
+            address: Some((address, 443)),
+            sni: Some(host),
+            path,
+            headers: &headers,
+            body: Some(&query),
+        };
+        match crate::https::send_record_split(&request, fingerprint, per_try).await {
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                if response_matches(&resp.body, 0, domain, RR_HTTPS) {
+                    if let Ok(ech) = answer_ech(&resp.body, domain) {
+                        return Ok((ech, address));
+                    }
+                }
+            }
+            Ok(resp) => {
+                last_err =
+                    AetherError::Ech(format!("fallback doh {address} answered {}", resp.status));
+            }
+            Err(e) => {
+                last_err = AetherError::Ech(format!("fallback doh {address}: {e}"));
+            }
+        }
+    }
+    Err(last_err)
 }
 
 async fn query_udp(server: SocketAddr, domain: &str) -> Result<Vec<u8>> {
@@ -390,9 +474,15 @@ async fn query_https(
         headers: &headers,
         body: Some(&query),
     };
-    let response = crate::https::send(&request, fingerprint, None, ECH_LOOKUP_TIMEOUT)
-        .await
-        .map_err(|e| AetherError::Ech(e.to_string()))?;
+    let response = crate::https::send_fragmented(
+        &request,
+        fingerprint,
+        None,
+        ECH_LOOKUP_TIMEOUT,
+        crate::fragment::FragmentConfig::from_env(),
+    )
+    .await
+    .map_err(|e| AetherError::Ech(e.to_string()))?;
     if !(200..300).contains(&response.status) {
         return Err(AetherError::Ech(format!("answered {}", response.status)));
     }
