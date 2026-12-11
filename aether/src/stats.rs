@@ -16,7 +16,7 @@ pub struct Counters {
 }
 
 pub fn init() {
-    let on = crate::settings::flag("AETHER_STATS");
+    let on = crate::settings::flag("AETHER_STATS") || crate::control::api_configured();
 
     ENABLED.store(on, Ordering::Relaxed);
     UP.store(0, Ordering::Relaxed);
@@ -94,7 +94,7 @@ fn report_interval() -> Duration {
 }
 
 pub fn spawn_reporter() -> Option<tokio::task::AbortHandle> {
-    if !enabled() {
+    if !crate::settings::flag("AETHER_STATS") {
         return None;
     }
 

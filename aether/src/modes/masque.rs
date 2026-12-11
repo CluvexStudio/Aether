@@ -260,6 +260,9 @@ pub(crate) async fn run_masque(
                     {
                         Ok(peer) => peer,
                         Err(e) => {
+                            if crate::watchdog::wait_if_network_offline(None).await {
+                                continue;
+                            }
                             log::warn!(
                                 "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
                             );
@@ -302,11 +305,15 @@ pub(crate) async fn run_masque(
                 .await
             }
         };
-        strikes.ended(started.elapsed());
+        crate::control::inc_reconnects();
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] MASQUE tunnel ended: {e}; reconnecting"),
         }
+        if crate::watchdog::wait_if_network_offline(Some(peer.ip())).await {
+            continue;
+        }
+        strikes.ended(started.elapsed());
 
         tokio::time::sleep(masque_reconnect_delay()).await;
     }

@@ -955,6 +955,7 @@ mod with_tor {
         let client = establish(&state, None, FOREVER).await?;
         log::info!("[+] tor is ready; {listen} leaves through tor");
         announce_exit(listen, "tor");
+        let _ready = crate::control::ReadyGuard::acquire();
 
         serve(listener, http, client, "tor socks5").await
     }
