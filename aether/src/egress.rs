@@ -27,7 +27,7 @@ pub(crate) const TRANSIENT_RECV_BACKOFF: Duration = Duration::from_millis(50);
 pub fn is_transient_socket_error(error: &io::Error) -> bool {
     use std::io::ErrorKind;
 
-    matches!(
+    if matches!(
         error.kind(),
         ErrorKind::ConnectionRefused
             | ErrorKind::ConnectionReset
@@ -37,7 +37,21 @@ pub fn is_transient_socket_error(error: &io::Error) -> bool {
             | ErrorKind::Interrupted
             | ErrorKind::WouldBlock
             | ErrorKind::TimedOut
-    )
+    ) {
+        return true;
+    }
+
+    // Transient OS socket buffer exhaustion under high-throughput UDP bursts must never tear down a tunnel.
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10055 | 10035)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::ENOBUFS | libc::ENOMEM)) {
+        return true;
+    }
+
+    false
 }
 
 pub fn init() -> Result<()> {
@@ -97,13 +111,100 @@ pub fn apply(socket: SockRef<'_>) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_NOTSENT_LOWAT_BYTES: u32 = 64 * 1024;
+
+pub(crate) fn enable_tcp_keepalive(socket: SockRef<'_>) -> io::Result<()> {
+    let idle = crate::netstack::tcp_keepalive();
+    let probes = socket2::TcpKeepalive::new().with_time(idle);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "windows"
+    ))]
+    let probes =
+        probes.with_interval((idle / 4).clamp(Duration::from_secs(5), Duration::from_secs(30)));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    ))]
+    let probes = probes.with_retries(4);
+    socket.set_tcp_keepalive(&probes)
+}
+
+fn tune_tcp_socket(socket: &TcpSocket) {
+    let sock_ref = SockRef::from(socket);
+    let _ = sock_ref.set_tcp_nodelay(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = sock_ref.set_tcp_notsent_lowat(TCP_NOTSENT_LOWAT_BYTES);
+    let _ = enable_tcp_keepalive(sock_ref);
+}
+
+/// Suppresses WSAECONNRESET on Windows UDP sockets when a prior send elicits ICMP port unreachable.
+#[cfg(windows)]
+pub(crate) fn disable_udp_connreset(socket: &impl std::os::windows::io::AsRawSocket) -> io::Result<()> {
+    use std::ffi::c_void;
+
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+            lp_completion_routine: *mut c_void,
+        ) -> i32;
+    }
+
+    let enable: u32 = 0;
+    let mut returned: u32 = 0;
+    let rc = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&enable as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn disable_udp_connreset<S>(_: &S) -> io::Result<()> {
+    Ok(())
+}
+
 pub async fn tcp_connect(address: SocketAddr) -> io::Result<TcpStream> {
     let socket = if address.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
-    apply(SockRef::from(&socket))?;
+    if !address.ip().is_loopback() {
+        apply(SockRef::from(&socket))?;
+    }
+    tune_tcp_socket(&socket);
     socket.connect(address).await
 }
 
@@ -157,7 +258,7 @@ where
     F: Fn(SocketAddr) -> A,
     A: Future<Output = io::Result<T>>,
 {
-    let mut waiting = addresses.into_iter();
+    let mut waiting = addresses.into_iter().peekable();
     let mut attempts = FuturesUnordered::new();
     let mut last_error = None;
     loop {
@@ -171,6 +272,7 @@ where
                 }
             }
         }
+        let has_waiting = waiting.peek().is_some();
         tokio::select! {
             Some(outcome) = attempts.next() => match outcome {
                 Ok(stream) => return Ok(stream),
@@ -180,7 +282,9 @@ where
                     attempts.extend(waiting.next().map(&connect));
                 }
             },
-            _ = tokio::time::sleep(delay) => attempts.extend(waiting.next().map(&connect)),
+            _ = tokio::time::sleep(delay), if has_waiting => {
+                attempts.extend(waiting.next().map(&connect));
+            }
         }
     }
 }
@@ -191,7 +295,12 @@ pub fn udp_bind(address: SocketAddr) -> io::Result<UdpSocket> {
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
-    apply(SockRef::from(&socket))?;
+    if !address.ip().is_loopback() {
+        apply(SockRef::from(&socket))?;
+    }
+    let buf_size = crate::sysprofile::udp_socket_buf_bytes();
+    let _ = socket.set_recv_buffer_size(buf_size);
+    let _ = socket.set_send_buffer_size(buf_size);
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     UdpSocket::from_std(socket.into())
@@ -225,6 +334,16 @@ mod tests {
                 "{kind:?} should be transient"
             );
         }
+        #[cfg(windows)]
+        assert!(
+            is_transient_socket_error(&Error::from_raw_os_error(10055)),
+            "WSAENOBUFS (10055) should be transient"
+        );
+        #[cfg(unix)]
+        assert!(
+            is_transient_socket_error(&Error::from_raw_os_error(libc::ENOBUFS)),
+            "ENOBUFS should be transient"
+        );
     }
 
     #[test]
@@ -334,5 +453,41 @@ mod tests {
             none.expect_err("nothing to try").kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[tokio::test]
+    async fn race_with_no_waiting_addresses_completes_after_delay_without_rearming() {
+        let delay = Duration::from_millis(20);
+        let won = race(vec![at("10.0.0.1:443")], delay, |addr| async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Ok(addr.port())
+        })
+        .await;
+        assert_eq!(won.ok(), Some(443));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_disable_udp_connreset_suppresses_connreset_on_closed_loopback_peer() {
+        let dead = udp_bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let sender = udp_bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        disable_udp_connreset(&sender).expect("WSAIoctl SIO_UDP_CONNRESET should succeed");
+        sender.send_to(b"probe", dead_addr).await.unwrap();
+
+        let peer = udp_bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        peer.send_to(b"ok", sender.local_addr().unwrap())
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), sender.recv_from(&mut buf))
+            .await
+            .expect("recv must not hang")
+            .expect("SIO_UDP_CONNRESET must suppress WSAECONNRESET");
+        assert_eq!(&buf[..n], b"ok");
+        assert_eq!(from, peer.local_addr().unwrap());
     }
 }
