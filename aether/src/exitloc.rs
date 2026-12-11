@@ -178,7 +178,7 @@ pub async fn report(stack: &StackHandle, what: &str) -> Option<Exit> {
 }
 
 pub async fn report_through_socks(proxy: SocketAddr, what: &str) -> Option<Exit> {
-    let client = reqwest::Client::builder()
+    let client = crate::reqwest_client_builder()
         .timeout(LOOKUP_TIMEOUT)
         .proxy(reqwest::Proxy::all(format!("socks5h://{proxy}")).ok()?)
         .build()
