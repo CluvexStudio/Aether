@@ -129,9 +129,6 @@ fn search_dirs() -> Vec<PathBuf> {
         }
     }
 
-    dirs.push(PathBuf::from("."));
-    dirs.push(PathBuf::from("pt"));
-
     if let Ok(path) = crate::settings::var("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
@@ -258,7 +255,7 @@ pub fn install_hint() -> String {
 
     let looked = search_dirs()
         .iter()
-        .take(4)
+        .take(2)
         .map(|dir| dir.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
@@ -266,9 +263,9 @@ pub fn install_hint() -> String {
     format!(
         "psiphon needs the psiphon-tunnel-core console client, and it was not in {looked} or on \
          PATH. every release archive ships it in the pt folder beside the binary, so keep that \
-         folder next to aether instead of moving the binary out on its own. from source run \
-         'bash psiphon-build.sh {goos} {goarch} pt'. point AETHER_PSIPHON_BIN at one you already \
-         have"
+         folder next to aether instead of moving the binary out on its own. from source build it \
+         into that folder with 'bash psiphon-build.sh {goos} {goarch} <folder>'. point \
+         AETHER_PSIPHON_BIN at one you already have"
     )
 }
 
@@ -1713,6 +1710,28 @@ mod tests {
             err.to_string()
                 .starts_with("psiphon stopped before it was ready: "),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn a_go_panic_keeps_its_first_line_and_the_last() {
+        let mut output = EarlyOutput::default();
+        for line in [
+            "panic: psiphon-tls: ConnectionState layout mismatch",
+            "",
+            "goroutine 1 [running]:",
+            "github.com/Psiphon-Labs/psiphon-tls.init.0()",
+            "\t/src/unsafe.go:44 +0x1d",
+        ] {
+            output.note(line);
+        }
+        assert_eq!(
+            output.lines(),
+            vec![
+                "panic: psiphon-tls: ConnectionState layout mismatch",
+                "goroutine 1 [running]:",
+                "/src/unsafe.go:44 +0x1d",
+            ]
         );
     }
 
