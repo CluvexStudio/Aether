@@ -179,10 +179,17 @@ mkdir -p "$out"
 
 (
     cd "$src"
-    # psiphon-tls asserts exact stdlib crypto/tls.ConnectionState layout; honor go.mod's pinned toolchain so newer Go releases (e.g. 1.27+) do not panic at init.
     pinned_tc="$(awk '/^toolchain / {print $2; exit}' go.mod 2>/dev/null || true)"
-    if [ -n "$pinned_tc" ] && [ -z "${GOTOOLCHAIN:-}" ]; then
-        export GOTOOLCHAIN="$pinned_tc"
+    if [ -n "$pinned_tc" ]; then
+        local_tc="$(cd / && GOTOOLCHAIN=local go env GOVERSION)"
+        pinned_minor="${pinned_tc#go}"
+        local_minor="${local_tc#go}"
+        if [ "${local_minor%.*}" = "${pinned_minor%.*}" ]; then
+            export GOTOOLCHAIN=local
+        else
+            export GOTOOLCHAIN="$pinned_tc"
+        fi
+        echo "psiphon-build: go.mod pins $pinned_tc, local Go is $local_tc; building with GOTOOLCHAIN=$GOTOOLCHAIN"
     fi
     if [ "$goos" = "android" ]; then
         if [ -z "${CC:-}" ]; then
