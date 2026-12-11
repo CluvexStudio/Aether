@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use super::{
     count_tunnel_end, edge_network, exit_policy_guard, masque_tunnel_mtu, noize_config,
-    verified_scan_selected, Listeners, TunnelError, TUNNEL_MTU,
+    verified_scan_selected, Listeners, TunnelError,
 };
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::mim_endpoints_from_env;
@@ -16,7 +16,7 @@ use crate::prompt::{select_ip_version, select_scan_mode_str, MIM_MANUAL_TIP};
 use crate::relay::{join_outcome, spawn_tcp_forwarder, spawn_udp_forwarder, TaskGuard};
 use crate::{account, exitloc, masque_h2, prober, quic, tls};
 
-const MASQUE_DATAGRAM_OVERHEAD: usize = quic::MAX_DATAGRAM_SIZE - TUNNEL_MTU;
+const MASQUE_DATAGRAM_OVERHEAD: usize = 70;
 
 fn mim_inner_budget(outer_mtu: usize, inner_peer: SocketAddr, h2: bool) -> (usize, usize) {
     if h2 {
@@ -372,7 +372,7 @@ pub(crate) async fn run_mim(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modes::H2_TUNNEL_MTU;
+    use crate::modes::{H2_TUNNEL_MTU, TUNNEL_MTU};
 
     #[test]
     fn an_inner_quic_datagram_fits_inside_the_outer_link() {

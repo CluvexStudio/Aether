@@ -56,13 +56,15 @@ pub(crate) fn parse_local_v4(s: &str) -> Ipv4Addr {
         .unwrap_or(Ipv4Addr::UNSPECIFIED)
 }
 
+// RFC 8200 §5 IPv6 minimum MTU (1280): fits inside 1452-byte QUIC payload (1280 + 52 = 1332)
+// and leaves >= 1200 bytes for an inner IPv6 QUIC hop in MASQUE-in-MASQUE (1200 + 48 <= 1280).
 const TUNNEL_MTU: usize = 1280;
 
 const INNER_MTU: usize = 1200;
 
 const H2_TUNNEL_MTU: usize = 1500;
 
-const H3_MAX_TUNNEL_MTU: usize = crate::quic::MAX_DATAGRAM_SIZE - 50;
+const H3_MAX_TUNNEL_MTU: usize = crate::quic::MAX_DATAGRAM_SIZE - 52;
 
 fn masque_tunnel_mtu() -> usize {
     let asked = crate::settings::var("AETHER_MASQUE_MTU")
@@ -266,7 +268,8 @@ mod tests {
 
     #[test]
     fn an_http3_tunnel_never_asks_for_more_than_one_datagram_carries() {
-        assert_eq!(tunnel_mtu(Some(1400), false), H3_MAX_TUNNEL_MTU);
+        assert_eq!(tunnel_mtu(Some(1450), false), H3_MAX_TUNNEL_MTU);
+        assert_eq!(tunnel_mtu(Some(1400), false), 1400);
         assert_eq!(tunnel_mtu(Some(1400), true), 1400);
         assert_eq!(tunnel_mtu(Some(1200), false), 1200);
         assert_eq!(tunnel_mtu(None, false), TUNNEL_MTU);
