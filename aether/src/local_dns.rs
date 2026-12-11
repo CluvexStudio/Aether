@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,6 +23,8 @@ const RCODE_NXDOMAIN: u8 = 3;
 
 const DEFAULT_FAKEIP_BASE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
 const DEFAULT_FAKEIP_PREFIX: u8 = 15;
+const DEFAULT_FAKEIP_V6_BASE: u128 = 0xfc00_0000_0000_0000_0000_0000_0000_0000;
+const DEFAULT_FAKEIP_V6_MASK: u128 = !0u128 << (128 - 18);
 const FAKEIP_TTL_SECS: u32 = 60;
 const REAL_REPLY_TTL_SECS: u32 = 120;
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(4);
@@ -188,15 +190,39 @@ impl FakeIpPool {
         }
     }
 
+    fn v4_to_fake_v6(&self, v4: Ipv4Addr) -> Ipv6Addr {
+        let offset = u32::from(v4).saturating_sub(self.network) as u128;
+        Ipv6Addr::from(DEFAULT_FAKEIP_V6_BASE | offset)
+    }
+
+    fn fake_v6_to_v4(&self, v6: Ipv6Addr) -> Option<Ipv4Addr> {
+        let raw = u128::from(v6);
+        if (raw & DEFAULT_FAKEIP_V6_MASK) != DEFAULT_FAKEIP_V6_BASE {
+            return None;
+        }
+        let offset = raw & !DEFAULT_FAKEIP_V6_MASK;
+        if offset == 0 || offset > self.usable as u128 {
+            return None;
+        }
+        Some(Ipv4Addr::from(self.network.wrapping_add(offset as u32)))
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
-        let v4 = match ip {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => v4,
-                None => return false,
-            },
-        };
-        (u32::from(v4) & self.mask) == self.network
+        match ip {
+            IpAddr::V4(v4) => (u32::from(v4) & self.mask) == self.network,
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    (u32::from(v4) & self.mask) == self.network
+                } else {
+                    self.fake_v6_to_v4(v6).is_some()
+                }
+            }
+        }
+    }
+
+    pub fn assign_v6(&self, domain: &str) -> Ipv6Addr {
+        let v4 = self.assign(domain);
+        self.v4_to_fake_v6(v4)
     }
 
     pub fn assign(&self, domain: &str) -> Ipv4Addr {
@@ -239,7 +265,7 @@ impl FakeIpPool {
     pub fn lookup_domain(&self, ip: IpAddr) -> Option<String> {
         let v4 = match ip {
             IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped()?,
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().or_else(|| self.fake_v6_to_v4(v6))?,
         };
         if (u32::from(v4) & self.mask) != self.network {
             return None;
@@ -471,7 +497,16 @@ async fn answer_query(
                 &[(QTYPE_A, FAKEIP_TTL_SECS, fake.octets().to_vec())],
             );
         }
-        if matches!(q.qtype, QTYPE_AAAA | QTYPE_HTTPS) {
+        if q.qtype == QTYPE_AAAA {
+            let fake_v6 = pool.assign_v6(&q.qname);
+            return build_response(
+                req,
+                &q,
+                RCODE_NOERROR,
+                &[(QTYPE_AAAA, FAKEIP_TTL_SECS, fake_v6.octets().to_vec())],
+            );
+        }
+        if q.qtype == QTYPE_HTTPS {
             return build_response(req, &q, RCODE_NOERROR, &[]);
         }
     }
@@ -827,6 +862,25 @@ mod tests {
         assert!(fakeip_pool().contains(IpAddr::V4(assigned)));
         assert_eq!(
             fakeip_lookup(IpAddr::V4(assigned)).as_deref(),
+            Some("service.example.com")
+        );
+
+        // AAAA under Fake-IP returns a synthetic fc00::/18 FakeIPv6 that reverse-maps cleanly.
+        let (q_aaaa, id_aaaa) = crate::dns::build_query("service.example.com", QTYPE_AAAA);
+        client.send_to(&q_aaaa, addr).await.unwrap();
+        let (n_6, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), id_aaaa);
+        assert_eq!(buf[3] & 0x0f, RCODE_NOERROR);
+        assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 1);
+        let mut v6_octets = [0u8; 16];
+        v6_octets.copy_from_slice(&buf[n_6 - 16..n_6]);
+        let assigned_v6 = Ipv6Addr::from(v6_octets);
+        assert!(fakeip_pool().contains(IpAddr::V6(assigned_v6)));
+        assert_eq!(
+            fakeip_lookup(IpAddr::V6(assigned_v6)).as_deref(),
             Some("service.example.com")
         );
 
