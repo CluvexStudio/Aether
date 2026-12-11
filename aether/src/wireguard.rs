@@ -163,7 +163,7 @@ impl WgTunnel {
         let last_valid_rx_r = last_valid_rx.clone();
         let last_valid_rx_h = last_valid_rx.clone();
 
-        let recv_task = tokio::spawn(async move {
+        let recv_task = crate::context::spawn(async move {
             let mut buf = vec![0u8; MAX_PACKET];
             let mut tmp = vec![0u8; MAX_PACKET];
             let mut transient_errors = 0u32;
@@ -219,7 +219,7 @@ impl WgTunnel {
             }
         });
 
-        let send_task = tokio::spawn(async move {
+        let send_task = crate::context::spawn(async move {
             let mut out_buf = vec![0u8; MAX_PACKET];
             let mut post_hs_junk_sent = false;
             while let Some(ip_packet) = outbound_rx.recv().await {
@@ -258,7 +258,7 @@ impl WgTunnel {
             }
         });
 
-        let timer_task = tokio::spawn(async move {
+        let timer_task = crate::context::spawn(async move {
             let mut interval = tokio::time::interval(TIMER_TICK);
             let mut tmp = vec![0u8; MAX_PACKET];
             loop {
@@ -278,10 +278,31 @@ impl WgTunnel {
         });
 
         let stale_timeout = wg_stale_timeout();
-        let health_task = tokio::spawn(async move {
+        let health_task = crate::context::spawn(async move {
             let mut out_buf = vec![0u8; MAX_PACKET];
+            let mut power_rx = crate::context::subscribe_power();
+            let mut net_rx = crate::context::subscribe_network_change();
             loop {
-                tokio::time::sleep(health_check_pause()).await;
+                if crate::context::is_power_idle() {
+                    if let Some(ref mut prx) = power_rx {
+                        let _ = prx.changed().await;
+                    } else {
+                        tokio::time::sleep(health_check_pause()).await;
+                    }
+                    *last_valid_rx_h.lock() = Instant::now();
+                    continue;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(health_check_pause()) => {}
+                    _ = async {
+                        match net_rx.as_mut() {
+                            Some(rx) => {
+                                let _ = rx.changed().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                }
 
                 let idle = last_valid_rx_h.lock().elapsed();
                 if idle >= stale_timeout {

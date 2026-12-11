@@ -271,7 +271,7 @@ fn spawn_reader(
     local: SocketAddr,
     tx: mpsc::Sender<NetPacket>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::context::spawn(async move {
         let mut buf = vec![0u8; 65535];
         let mut transient_errors = 0u32;
         loop {
@@ -498,6 +498,14 @@ pub async fn run(
                 );
             } else if !ready_fired {
                 ready_fired = true;
+                if let Some(ps) = conn.path_stats().next() {
+                    crate::context::set_active_endpoint(
+                        "masque-h3",
+                        Some(peer.to_string()),
+                        Some(ps.rtt.as_millis().min(u32::MAX as u128) as u32),
+                    );
+                }
+                crate::context::set_ready(true);
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(());
                 }
@@ -520,6 +528,14 @@ pub async fn run(
             if validate_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
                 ready_fired = true;
                 validate_deadline = None;
+                if let Some(ps) = conn.path_stats().next() {
+                    crate::context::set_active_endpoint(
+                        "masque-h3",
+                        Some(peer.to_string()),
+                        Some(ps.rtt.as_millis().min(u32::MAX as u128) as u32),
+                    );
+                }
+                crate::context::set_ready(true);
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(());
                 }

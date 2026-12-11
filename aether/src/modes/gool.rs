@@ -250,7 +250,7 @@ async fn gool_inner_identity(
     let listener = socks::bind_listener("socks5", "127.0.0.1:0".parse().unwrap(), "--bind").await?;
     let through = listener.local_addr()?;
     let stack = outer.clone();
-    let socks_task = tokio::spawn(async move { socks::serve(listener, stack).await });
+    let socks_task = crate::context::spawn(async move { socks::serve(listener, stack).await });
     let _socks_guard = TaskGuard(vec![socks_task.abort_handle()]);
 
     log::info!("[*] registering the gool wireguard identity through the masque tunnel");

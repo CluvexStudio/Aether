@@ -251,7 +251,7 @@ where
         .handshake(tls)
         .await
         .map_err(|e| failed("handshake", e))?;
-    let driver = tokio::spawn(async move {
+    let driver = crate::context::spawn(async move {
         let _ = connection.await;
     });
 

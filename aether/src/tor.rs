@@ -487,7 +487,7 @@ mod with_tor {
         seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
         started: std::time::Instant,
     ) -> AbortOnDrop {
-        let task = tokio::spawn(async move {
+        let task = crate::context::spawn(async move {
             use futures::StreamExt;
             use std::sync::atomic::Ordering;
 
@@ -828,7 +828,7 @@ mod with_tor {
 
     fn announce_exit(proxy: SocketAddr, what: &'static str) {
         let proxy = crate::socks::dialable(proxy);
-        tokio::spawn(async move {
+        crate::context::spawn(async move {
             crate::exitloc::report_through_socks(proxy, what).await;
         });
     }
@@ -979,7 +979,7 @@ mod with_tor {
         announce_exit(dialled, "tor");
 
         let serving =
-            tokio::spawn(async move { serve(listener, http, client, "tor socks5").await });
+            crate::context::spawn(async move { serve(listener, http, client, "tor socks5").await });
 
         Ok((dialled, serving))
     }

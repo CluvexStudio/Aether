@@ -21,7 +21,7 @@ pub(crate) async fn spawn_tcp_forwarder(
     let local = listener.local_addr()?;
     let stack = outer.clone();
 
-    let task = tokio::spawn(async move {
+    let task = crate::context::spawn(async move {
         let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -89,7 +89,7 @@ pub(crate) async fn spawn_udp_forwarder(
 
     let up_sock = sock.clone();
     let up_peer = inner_peer.clone();
-    let up_task = tokio::spawn(async move {
+    let up_task = crate::context::spawn(async move {
         let mut buf = vec![0u8; 65536];
         while let Ok((n, from)) = up_sock.recv_from(&mut buf).await {
             {
@@ -109,7 +109,7 @@ pub(crate) async fn spawn_udp_forwarder(
 
     let down_sock = sock.clone();
     let down_peer = inner_peer.clone();
-    let down_task = tokio::spawn(async move {
+    let down_task = crate::context::spawn(async move {
         while let Some((_src, data)) = udp_rx.recv().await {
             let dst = *down_peer.lock().await;
             if let Some(dst) = dst {

@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use ipnet::IpNet;
 use regex::Regex;
@@ -247,6 +248,34 @@ impl RuleSet {
         }
         Action::Proxy
     }
+}
+
+static GLOBAL_RULES: OnceLock<RwLock<Arc<RuleSet>>> = OnceLock::new();
+
+pub fn global() -> Arc<RuleSet> {
+    if let Some(ctx) = crate::context::current() {
+        let guard = ctx.routes.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(rules) = guard.as_ref() {
+            return Arc::clone(rules);
+        }
+        drop(guard);
+        let built = Arc::new(RuleSet::from_env());
+        let mut write = ctx.routes.write().unwrap_or_else(PoisonError::into_inner);
+        return Arc::clone(write.get_or_insert_with(|| Arc::clone(&built)));
+    }
+    let lock = GLOBAL_RULES.get_or_init(|| RwLock::new(Arc::new(RuleSet::from_env())));
+    Arc::clone(&lock.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+pub fn reload() -> Arc<RuleSet> {
+    let built = Arc::new(RuleSet::from_env());
+    if let Some(ctx) = crate::context::current() {
+        *ctx.routes.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&built));
+        return built;
+    }
+    let lock = GLOBAL_RULES.get_or_init(|| RwLock::new(Arc::clone(&built)));
+    *lock.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&built);
+    built
 }
 
 fn parse_list(raw: &str) -> Vec<Matcher> {

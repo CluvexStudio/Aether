@@ -869,7 +869,7 @@ pub async fn start(
     let notices = child.stderr.take().ok_or(PsiphonError::NoNotices)?;
 
     if let Some(out) = child.stdout.take() {
-        tokio::spawn(async move {
+        crate::context::spawn(async move {
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 log::debug!("[psiphon] {line}");
@@ -949,7 +949,7 @@ pub async fn start(
     let socks = SocketAddr::new(bound, socks_port.unwrap_or(socks.port()));
     let http = http.map(|address| SocketAddr::new(bound, http_port.unwrap_or(address.port())));
 
-    tokio::spawn(async move {
+    crate::context::spawn(async move {
         while let Ok(Some(line)) = lines.next_line().await {
             match serde_json::from_str::<Notice>(&line) {
                 Ok(notice) => note(&notice.kind, &notice.data),
@@ -1007,7 +1007,7 @@ fn format_early_exit_detail(status: Option<std::process::ExitStatus>, lines: &[&
 
 fn announce(proxy: SocketAddr, what: &'static str) {
     let proxy = crate::socks::dialable(proxy);
-    tokio::spawn(async move {
+    crate::context::spawn(async move {
         crate::exitloc::report_through_socks(proxy, what).await;
     });
 }
@@ -1156,7 +1156,7 @@ pub async fn start_reverse(state: PathBuf) -> Result<(SocketAddr, crate::carrier
     announce(socks, "psiphon");
 
     // Ended, it drops `running`, which stops the program.
-    let waiting = tokio::spawn(async move { running.wait().await });
+    let waiting = crate::context::spawn(async move { running.wait().await });
 
     Ok((socks, waiting))
 }

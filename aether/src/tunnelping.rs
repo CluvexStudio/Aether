@@ -150,7 +150,7 @@ pub async fn masque_http_ping(p: &MasquePingParams, timeout: Duration) -> Result
                 expected_pins: crate::consts::MASQUE_PINS,
                 ech_config_list: p.ech_config_list.clone(),
             };
-            AbortGuard(tokio::spawn(masque_h2::run(
+            AbortGuard(crate::context::spawn(masque_h2::run(
                 h2cfg,
                 internals,
                 None,
@@ -171,7 +171,7 @@ pub async fn masque_http_ping(p: &MasquePingParams, timeout: Duration) -> Result
                 max_datagram: quic::MAX_DATAGRAM_SIZE,
                 version_bait: true,
             };
-            AbortGuard(tokio::spawn(quic::run(
+            AbortGuard(crate::context::spawn(quic::run(
                 cfg,
                 internals,
                 None,
@@ -232,7 +232,7 @@ pub async fn wg_http_ping_established(
             outbound_tx,
         )?;
 
-        let tunnel_task = AbortGuard(tokio::spawn(tunnel.run(outbound_rx)));
+        let tunnel_task = AbortGuard(crate::context::spawn(tunnel.run(outbound_rx)));
 
         let start = Instant::now();
         let result = http_probe(&stack).await.map(|()| start.elapsed());

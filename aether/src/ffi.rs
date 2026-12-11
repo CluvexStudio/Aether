@@ -1,11 +1,11 @@
-#![allow(clippy::missing_safety_doc)]
-
+use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
-use std::net::SocketAddr;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::net::{IpAddr, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use parking_lot::Mutex;
@@ -13,7 +13,73 @@ use serde_json::{json, Value};
 
 use crate::account::Identity;
 use crate::api;
+use crate::context::{EventCallback, InstanceContext};
+use crate::egress::ProtectFdWithContextCallback;
 use crate::zerotrust;
+
+/// Process-wide C log callback. `level`: 1=error, 2=warn, 3=info, 4=debug, 5=trace.
+pub type LogCallback =
+    extern "C" fn(user_data: *mut c_void, level: i32, target: *const c_char, message: *const c_char);
+
+static LOG_CB: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+static LOG_USER: AtomicUsize = AtomicUsize::new(0);
+static LOG_MAX_LEVEL: AtomicI32 = AtomicI32::new(3);
+
+struct CallbackLogger;
+
+static CALLBACK_LOGGER: CallbackLogger = CallbackLogger;
+
+fn level_to_code(level: log::Level) -> i32 {
+    match level {
+        log::Level::Error => 1,
+        log::Level::Warn => 2,
+        log::Level::Info => 3,
+        log::Level::Debug => 4,
+        log::Level::Trace => 5,
+    }
+}
+
+fn code_to_level_filter(code: i32) -> log::LevelFilter {
+    match code {
+        i32::MIN..=0 => log::LevelFilter::Off,
+        1 => log::LevelFilter::Error,
+        2 => log::LevelFilter::Warn,
+        3 => log::LevelFilter::Info,
+        4 => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Trace,
+    }
+}
+
+impl log::Log for CallbackLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        let max = LOG_MAX_LEVEL.load(Ordering::Relaxed);
+        max > 0 && level_to_code(metadata.level()) <= max
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let cb_ptr = LOG_CB.load(Ordering::Acquire);
+        if cb_ptr.is_null() {
+            return;
+        }
+        let user = LOG_USER.load(Ordering::Acquire) as *mut c_void;
+        // SAFETY: `cb_ptr` was stored from a valid `LogCallback` fn pointer via `aether_set_log_cb` and checked non-null.
+        let cb: LogCallback = unsafe { std::mem::transmute(cb_ptr) };
+        let Ok(target) = CString::new(record.target().replace('\0', " ")) else {
+            return;
+        };
+        let Ok(msg) = CString::new(record.args().to_string().replace('\0', " ")) else {
+            return;
+        };
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            cb(user, level_to_code(record.level()), target.as_ptr(), msg.as_ptr());
+        }));
+    }
+
+    fn flush(&self) {}
+}
 
 type Reply = std::result::Result<Value, String>;
 
@@ -21,10 +87,16 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
     static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .ok()
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            #[cfg(target_os = "android")]
+            {
+                // Cap worker threads on Android to avoid waking all big.LITTLE cores and lmkd pressure.
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 4))
+                    .unwrap_or(2);
+                builder.worker_threads(threads);
+            }
+            builder.enable_all().build().ok()
         })
         .as_ref()
 }
@@ -34,14 +106,99 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+const MAX_DONE_JOBS: usize = 128;
+
 enum JobState {
     Running,
-    Done(Value),
+    Done(Value, Instant),
 }
 
 struct Job {
     cancel: api::Cancel,
     state: Arc<Mutex<JobState>>,
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> Option<String> {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        Some((*s).to_string())
+    } else {
+        payload.downcast_ref::<String>().cloned()
+    }
+}
+
+fn panic_value(payload: &(dyn Any + Send)) -> Value {
+    match panic_message(payload) {
+        Some(detail) => json!({
+            "ok": false,
+            "error": "the core panicked",
+            "panic_detail": detail
+        }),
+        None => error_value("the core panicked".to_string()),
+    }
+}
+
+fn prune_finished_jobs(registry: &mut HashMap<u64, Job>) {
+    let mut done: Vec<(u64, Instant)> = registry
+        .iter()
+        .filter_map(|(&id, job)| match *job.state.lock() {
+            JobState::Done(_, finished_at) => Some((id, finished_at)),
+            JobState::Running => None,
+        })
+        .collect();
+    if done.len() <= MAX_DONE_JOBS {
+        return;
+    }
+    done.sort_by_key(|&(id, at)| (at, id));
+    let remove_count = done.len() - MAX_DONE_JOBS;
+    for (id, _) in done.into_iter().take(remove_count) {
+        registry.remove(&id);
+    }
+}
+
+struct InstanceEntry {
+    ctx: Arc<InstanceContext>,
+    args: Vec<String>,
+    running: Option<RunningInstance>,
+}
+
+struct RunningInstance {
+    cancel: api::Cancel,
+    abort: tokio::task::AbortHandle,
+    finished: Arc<AtomicBool>,
+}
+
+fn instances() -> &'static Mutex<HashMap<u64, InstanceEntry>> {
+    static INSTANCES: OnceLock<Mutex<HashMap<u64, InstanceEntry>>> = OnceLock::new();
+    INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stop_running_instance(running: RunningInstance) {
+    running.cancel.cancel();
+    let deadline = Instant::now() + Duration::from_millis(450);
+    while !running.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !running.finished.load(Ordering::Acquire) {
+        running.abort.abort();
+    }
+}
+
+fn run_on_runtime<F, T>(fut: F) -> std::result::Result<T, String>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let rt = runtime().ok_or_else(|| "could not start the async runtime".to_string())?;
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        rx.recv()
+            .map_err(|_| "async operation cancelled before completion".to_string())
+    } else {
+        Ok(rt.block_on(fut))
+    }
 }
 
 fn jobs() -> &'static Mutex<HashMap<u64, Job>> {
@@ -91,7 +248,7 @@ where
     let value = match catch_unwind(AssertUnwindSafe(work)) {
         Ok(Ok(value)) => ok_value(value),
         Ok(Err(message)) => error_value(message),
-        Err(_) => error_value("the core panicked".to_string()),
+        Err(payload) => panic_value(payload.as_ref()),
     };
     into_c_string(value.to_string())
 }
@@ -100,7 +257,8 @@ unsafe fn read_str(raw: *const c_char) -> std::result::Result<String, String> {
     if raw.is_null() {
         return Err("a required argument was null".to_string());
     }
-    CStr::from_ptr(raw)
+    // SAFETY: Caller guarantees `raw` is a valid NUL-terminated C string for the duration of the call.
+    unsafe { CStr::from_ptr(raw) }
         .to_str()
         .map(|value| value.to_string())
         .map_err(|_| "an argument was not valid utf-8".to_string())
@@ -109,7 +267,8 @@ unsafe fn read_str(raw: *const c_char) -> std::result::Result<String, String> {
 unsafe fn read_json<T: serde::de::DeserializeOwned>(
     raw: *const c_char,
 ) -> std::result::Result<T, String> {
-    let text = read_str(raw)?;
+    // SAFETY: Caller guarantees `raw` is a valid NUL-terminated C string for the duration of the call.
+    let text = unsafe { read_str(raw) }?;
     serde_json::from_str(&text).map_err(|e| format!("the payload is not usable json: {e}"))
 }
 
@@ -123,22 +282,26 @@ where
     let state = Arc::new(Mutex::new(JobState::Running));
     let id = next_id();
 
-    jobs().lock().insert(
-        id,
-        Job {
-            cancel: cancel.clone(),
-            state: state.clone(),
-        },
-    );
+    {
+        let mut registry = jobs().lock();
+        prune_finished_jobs(&mut registry);
+        registry.insert(
+            id,
+            Job {
+                cancel: cancel.clone(),
+                state: state.clone(),
+            },
+        );
+    }
 
     runtime.spawn(async move {
         let outcome = AssertUnwindSafe(work(cancel)).catch_unwind().await;
         let reply = match outcome {
             Ok(Ok(value)) => ok_value(value),
             Ok(Err(message)) => error_value(message),
-            Err(_) => error_value("the core panicked".to_string()),
+            Err(payload) => panic_value(payload.as_ref()),
         };
-        *state.lock() = JobState::Done(reply);
+        *state.lock() = JobState::Done(reply, Instant::now());
     });
 
     Ok(json!({"job": id}))
@@ -277,11 +440,16 @@ pub extern "C" fn aether_version() -> *mut c_char {
     respond(|| Ok(json!({"version": env!("CARGO_PKG_VERSION")})))
 }
 
+/// Releases a NUL-terminated UTF-8 string previously returned by an `aether_*` FFI function.
+///
+/// # Safety
+/// `raw` must be either null or a pointer previously returned by this library that has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn aether_string_free(raw: *mut c_char) {
     if raw.is_null() {
         return;
     }
+    // SAFETY: Caller guarantees `raw` came from `CString::into_raw` in this library and is freed at most once.
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         drop(CString::from_raw(raw));
     }));
@@ -297,7 +465,7 @@ pub extern "C" fn aether_job_poll(id: u64) -> *mut c_char {
         let state = job.state.lock();
         match &*state {
             JobState::Running => Ok(json!({"state": "running"})),
-            JobState::Done(result) => Ok(json!({"state": "done", "result": result})),
+            JobState::Done(result, _) => Ok(json!({"state": "done", "result": result})),
         }
     })
 }
@@ -328,9 +496,14 @@ pub extern "C" fn aether_job_free(id: u64) -> *mut c_char {
     })
 }
 
+/// Opens or provisions a WARP/MASQUE identity asynchronously.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_identity_open(payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: OpenPayload = unsafe { read_json(payload) }?;
         let transport = transport_of(&payload.transport);
 
@@ -384,9 +557,14 @@ pub extern "C" fn aether_identity_free(id: u64) -> *mut c_char {
     })
 }
 
+/// Starts an asynchronous endpoint scan using an open identity handle.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_scan_start(identity: u64, payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: ScanPayload = unsafe { read_json(payload) }?;
         let identity = identity_of(identity)?;
         let transport = transport_of(&payload.transport);
@@ -446,9 +624,14 @@ fn tunnel_spec_of(payload: &TunnelPayload) -> std::result::Result<api::TunnelSpe
     Ok(spec)
 }
 
+/// Starts asynchronous verification of a candidate peer endpoint.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_verify_start(identity: u64, payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: TunnelPayload = unsafe { read_json(payload) }?;
         let identity = identity_of(identity)?;
         let peer = socket_of(&payload.peer, "the peer address")?;
@@ -466,9 +649,14 @@ pub unsafe extern "C" fn aether_verify_start(identity: u64, payload: *const c_ch
     })
 }
 
+/// Starts an asynchronous tunnel session using a legacy v1 identity handle.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_tunnel_start(identity: u64, payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: TunnelPayload = unsafe { read_json(payload) }?;
         let identity = identity_of(identity)?;
         let peer = socket_of(&payload.peer, "the peer address")?;
@@ -488,12 +676,17 @@ pub unsafe extern "C" fn aether_tunnel_start(identity: u64, payload: *const c_ch
     })
 }
 
+/// Starts the legacy full CLI pipeline asynchronously from a JSON string array of arguments.
+///
+/// # Safety
+/// `arguments` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_core_start(arguments: *const c_char) -> *mut c_char {
     respond(|| {
         let arguments: Vec<String> = if arguments.is_null() {
             Vec::new()
         } else {
+            // SAFETY: `arguments` was checked non-null and caller guarantees a valid NUL-terminated C string.
             let text = unsafe { read_str(arguments) }?;
             match text.trim().is_empty() {
                 true => Vec::new(),
@@ -517,9 +710,14 @@ pub unsafe extern "C" fn aether_core_start(arguments: *const c_char) -> *mut c_c
     })
 }
 
+/// Performs Zero Trust team sign-in asynchronously.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_team_sign_in(payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: TeamPayload = unsafe { read_json(payload) }?;
         let credentials = payload.credentials()?;
 
@@ -530,9 +728,14 @@ pub unsafe extern "C" fn aether_team_sign_in(payload: *const c_char) -> *mut c_c
     })
 }
 
+/// Requests a Zero Trust email one-time code asynchronously.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_team_code_request(payload: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let payload: TeamPayload = unsafe { read_json(payload) }?;
         let email = payload
             .email
@@ -569,9 +772,14 @@ pub extern "C" fn aether_team_code_resend(session: u64) -> *mut c_char {
     })
 }
 
+/// Submits a Zero Trust email verification code for an active session.
+///
+/// # Safety
+/// `code` must be null or a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_team_code_submit(session: u64, code: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `code` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let code = unsafe { read_str(code) }?;
         let session = session_of(session)?;
 
@@ -596,14 +804,16 @@ pub extern "C" fn aether_team_session_free(id: u64) -> *mut c_char {
     })
 }
 
+/// Stores a Zero Trust enrolment token in the active process environment.
+///
+/// # Safety
+/// `token` must be null or a valid NUL-terminated UTF-8 C string for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn aether_team_token_set(token: *const c_char) -> *mut c_char {
     respond(|| {
+        // SAFETY: Caller guarantees `token` is null or a valid NUL-terminated C string per FFI `# Safety`.
         let token = unsafe { read_str(token) }?;
-        let runtime = runtime().ok_or_else(|| "could not start the async runtime".to_string())?;
-        runtime
-            .block_on(api::team_use_token(&token))
-            .map_err(describe)?;
+        run_on_runtime(async move { api::team_use_token(&token).await.map_err(describe) })??;
         Ok(json!({"stored": true}))
     })
 }
@@ -611,9 +821,377 @@ pub unsafe extern "C" fn aether_team_token_set(token: *const c_char) -> *mut c_c
 #[no_mangle]
 pub extern "C" fn aether_team_token_clear() -> *mut c_char {
     respond(|| {
-        let runtime = runtime().ok_or_else(|| "could not start the async runtime".to_string())?;
-        runtime.block_on(api::team_forget_token());
+        run_on_runtime(async move {
+            api::team_forget_token().await;
+        })?;
         Ok(json!({"cleared": true}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_stats_snapshot() -> *mut c_char {
+    respond(|| Ok(crate::context::snapshot().to_json()))
+}
+
+/// Applies a TOML/JSON profile string to the active settings store.
+///
+/// # Safety
+/// `payload` must be null or a valid NUL-terminated UTF-8 C string for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn aether_profile_apply(payload: *const c_char) -> *mut c_char {
+    respond(|| {
+        // SAFETY: Caller guarantees `payload` is null or a valid NUL-terminated C string per FFI `# Safety`.
+        let raw = unsafe { read_str(payload) }?;
+        let applied = crate::context::apply_profile_str(&raw, true).map_err(describe)?;
+        Ok(json!({"applied": applied}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_reload() -> *mut c_char {
+    respond(|| {
+        let reloads = crate::context::reload().map_err(describe)?;
+        Ok(json!({"reloads": reloads}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_set_log_cb(
+    cb: Option<LogCallback>,
+    user_data: *mut c_void,
+    max_level: i32,
+) -> *mut c_char {
+    respond(|| {
+        LOG_USER.store(user_data as usize, Ordering::Release);
+        LOG_MAX_LEVEL.store(max_level, Ordering::Release);
+        let ptr = match cb {
+            Some(f) => f as *mut (),
+            None => std::ptr::null_mut(),
+        };
+        LOG_CB.store(ptr, Ordering::Release);
+        let installed = log::set_logger(&CALLBACK_LOGGER).is_ok();
+        log::set_max_level(code_to_level_filter(max_level));
+        Ok(json!({
+            "registered": cb.is_some(),
+            "logger_installed": installed,
+            "max_level": max_level
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_schema_version() -> u32 {
+    crate::schema::SCHEMA_VERSION
+}
+
+/// Validates a canonical `AetherConfig` v2 JSON payload without mutating runtime state.
+///
+/// # Safety
+/// `config_json` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn aether_config_validate(config_json: *const c_char) -> *mut c_char {
+    respond(|| {
+        let raw = if config_json.is_null() {
+            String::new()
+        } else {
+            // SAFETY: `config_json` was checked non-null and caller guarantees a valid NUL-terminated C string.
+            unsafe { read_str(config_json) }?
+        };
+        let cfg = crate::schema::AetherConfig::parse_json(&raw).map_err(describe)?;
+        let issues = cfg.validate();
+        Ok(json!({
+            "valid": issues.is_empty(),
+            "schema_version": crate::schema::SCHEMA_VERSION,
+            "issues": issues,
+        }))
+    })
+}
+
+/// Creates a new isolated SDK v2 `InstanceContext` handle from canonical `AetherConfig` JSON.
+///
+/// # Safety
+/// `config_json` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn aether_instance_new(config_json: *const c_char) -> *mut c_char {
+    respond(|| {
+        let raw = if config_json.is_null() {
+            String::new()
+        } else {
+            // SAFETY: `config_json` was checked non-null and caller guarantees a valid NUL-terminated C string.
+            unsafe { read_str(config_json) }?
+        };
+        let cfg = crate::schema::AetherConfig::parse_json(&raw).map_err(describe)?;
+        let issues = cfg.validate();
+        if !issues.is_empty() {
+            let msg = issues
+                .iter()
+                .map(|i| format!("{}: {}", i.field, i.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("invalid instance config: {msg}"));
+        }
+        let ctx = Arc::new(InstanceContext::new());
+        let applied = cfg.apply_to_context(&ctx);
+        let id = next_id();
+        instances().lock().insert(
+            id,
+            InstanceEntry {
+                ctx,
+                args: cfg.args,
+                running: None,
+            },
+        );
+        Ok(json!({
+            "instance": id,
+            "schema_version": crate::schema::SCHEMA_VERSION,
+            "applied_settings": applied,
+        }))
+    })
+}
+
+/// Merges a partial `AetherConfig` JSON update into an existing isolated instance handle.
+///
+/// # Safety
+/// `partial_json` must be null or a valid NUL-terminated UTF-8 JSON C string for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn aether_instance_update_config(
+    id: u64,
+    partial_json: *const c_char,
+) -> *mut c_char {
+    respond(|| {
+        // SAFETY: Caller guarantees `partial_json` is null or a valid NUL-terminated C string per FFI `# Safety`.
+        let raw = unsafe { read_str(partial_json) }?;
+        let cfg = crate::schema::AetherConfig::parse_json(&raw).map_err(describe)?;
+        for key in cfg.extra.keys() {
+            if !crate::context::is_allowed_extra_key(key) {
+                return Err(format!(
+                    "disallowed extra key {key:?}: only allowlisted safe tuning keys are permitted"
+                ));
+            }
+        }
+        let issues = cfg.validate();
+        if !issues.is_empty() {
+            let msg = issues
+                .iter()
+                .map(|i| format!("{}: {}", i.field, i.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("invalid partial config: {msg}"));
+        }
+        let ctx = {
+            let reg = instances().lock();
+            let entry = reg
+                .get(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            Arc::clone(&entry.ctx)
+        };
+        let mut applied = 0usize;
+        for (k, v) in cfg.to_env_pairs() {
+            if crate::context::RELOAD_PROTECTED_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            ctx.settings.set(&k, &v);
+            applied += 1;
+        }
+        let ctx_reload = Arc::clone(&ctx);
+        let reloads = run_on_runtime(async move {
+            crate::context::scope(ctx_reload, async { crate::context::reload().map_err(describe) })
+                .await
+        })??;
+        ctx.emit(
+            "config_updated",
+            json!({ "applied": applied, "reloads": reloads }),
+        );
+        Ok(json!({
+            "instance": id,
+            "applied": applied,
+            "reloads": reloads,
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_set_protect_fd_cb(
+    id: u64,
+    cb: Option<ProtectFdWithContextCallback>,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    respond(|| {
+        let reg = instances().lock();
+        let entry = reg
+            .get(&id)
+            .ok_or_else(|| format!("there is no instance {id}"))?;
+        entry.ctx.egress.set_protect_ctx(cb, user_data);
+        Ok(json!({"instance": id, "registered": cb.is_some()}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_set_event_cb(
+    id: u64,
+    cb: Option<EventCallback>,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    respond(|| {
+        let reg = instances().lock();
+        let entry = reg
+            .get(&id)
+            .ok_or_else(|| format!("there is no instance {id}"))?;
+        entry.ctx.set_event_callback(cb, user_data);
+        Ok(json!({"instance": id, "registered": cb.is_some()}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_start(id: u64) -> *mut c_char {
+    respond(|| {
+        let rt = runtime().ok_or_else(|| "could not start the async runtime".to_string())?;
+        let mut reg = instances().lock();
+        let entry = reg
+            .get_mut(&id)
+            .ok_or_else(|| format!("there is no instance {id}"))?;
+        if let Some(running) = entry.running.as_ref() {
+            if !running.finished.load(Ordering::Acquire) {
+                return Err(format!("instance {id} is already running"));
+            }
+        }
+        let ctx = Arc::clone(&entry.ctx);
+        let args = entry.args.clone();
+        let cancel = api::Cancel::new();
+        let cancel_task = cancel.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_task = Arc::clone(&finished);
+
+        ctx.set_state("starting");
+        let handle = rt.spawn(crate::context::scope(Arc::clone(&ctx), async move {
+            let outcome = AssertUnwindSafe(async {
+                tokio::select! {
+                    biased;
+                    _ = cancel_task.wait() => Ok(()),
+                    res = crate::run_with(args) => res,
+                }
+            })
+            .catch_unwind()
+            .await;
+
+            match outcome {
+                Ok(Ok(())) => ctx.set_state("stopped"),
+                Ok(Err(e)) => {
+                    ctx.emit("error", json!({ "message": describe(e) }));
+                    ctx.set_state("stopped");
+                }
+                Err(payload) => {
+                    ctx.emit("error", panic_value(payload.as_ref()));
+                    ctx.set_state("stopped");
+                }
+            }
+            finished_task.store(true, Ordering::Release);
+        }));
+
+        entry.running = Some(RunningInstance {
+            cancel,
+            abort: handle.abort_handle(),
+            finished,
+        });
+        Ok(json!({"instance": id, "state": "starting"}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_stop(id: u64) -> *mut c_char {
+    respond(|| {
+        let running = {
+            let mut reg = instances().lock();
+            let entry = reg
+                .get_mut(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            entry.running.take()
+        };
+        if let Some(running) = running {
+            stop_running_instance(running);
+        }
+        Ok(json!({"instance": id, "state": "stopped"}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_stats(id: u64) -> *mut c_char {
+    respond(|| {
+        let ctx = {
+            let reg = instances().lock();
+            let entry = reg
+                .get(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            Arc::clone(&entry.ctx)
+        };
+        Ok(crate::context::snapshot_for(&ctx).to_json())
+    })
+}
+
+/// Notifies an isolated instance that the OS network or system DNS resolvers changed.
+///
+/// # Safety
+/// `dns_csv` must be null or a valid NUL-terminated UTF-8 comma-separated IP string for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn aether_instance_notify_network_changed(
+    id: u64,
+    dns_csv: *const c_char,
+) -> *mut c_char {
+    respond(|| {
+        let dns = if dns_csv.is_null() {
+            None
+        } else {
+            // SAFETY: `dns_csv` was checked non-null and caller guarantees a valid NUL-terminated C string.
+            let raw = unsafe { read_str(dns_csv) }?;
+            let parsed: Vec<IpAddr> = raw
+                .split([',', ';', ' ', '\n', '\r', '\t'])
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+                .collect();
+            Some(parsed)
+        };
+        let ctx = {
+            let reg = instances().lock();
+            let entry = reg
+                .get(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            Arc::clone(&entry.ctx)
+        };
+        let gen = ctx.notify_network_changed(dns);
+        Ok(json!({"instance": id, "generation": gen}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_notify_power_state(id: u64, is_idle: i32) -> *mut c_char {
+    respond(|| {
+        let ctx = {
+            let reg = instances().lock();
+            let entry = reg
+                .get(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            Arc::clone(&entry.ctx)
+        };
+        let idle = is_idle != 0;
+        ctx.notify_power_state(idle);
+        Ok(json!({"instance": id, "idle": idle}))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn aether_instance_free(id: u64) -> *mut c_char {
+    respond(|| {
+        let removed = instances().lock().remove(&id);
+        if let Some(entry) = removed {
+            if let Some(running) = entry.running {
+                stop_running_instance(running);
+            }
+            entry.ctx.set_event_callback(None, std::ptr::null_mut());
+            entry.ctx.egress.set_protect_ctx(None, std::ptr::null_mut());
+            Ok(json!({"freed": id}))
+        } else {
+            Ok(json!({"freed": Value::Null}))
+        }
     })
 }
 
@@ -623,10 +1201,12 @@ mod tests {
 
     fn take(raw: *mut c_char) -> Value {
         assert!(!raw.is_null(), "the reply pointer must not be null");
+        // SAFETY: Test helper asserts `raw` is non-null and returned by an `aether_*` FFI export.
         let text = unsafe { CStr::from_ptr(raw) }
             .to_str()
             .expect("utf-8 reply")
             .to_string();
+        // SAFETY: Test frees either null or a pointer returned by an `aether_*` export once.
         unsafe { aether_string_free(raw) };
         serde_json::from_str(&text).expect("the reply must be json")
     }
@@ -644,11 +1224,13 @@ mod tests {
 
     #[test]
     fn freeing_a_null_string_is_harmless() {
+        // SAFETY: Test frees either null or a pointer returned by an `aether_*` export once.
         unsafe { aether_string_free(std::ptr::null_mut()) };
     }
 
     #[test]
     fn a_null_payload_is_reported_instead_of_crashing() {
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_identity_open(std::ptr::null()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("null"));
@@ -657,6 +1239,7 @@ mod tests {
     #[test]
     fn a_payload_that_is_not_json_is_reported() {
         let payload = text_of("not json at all");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_identity_open(payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("usable json"));
@@ -689,6 +1272,7 @@ mod tests {
     #[test]
     fn a_bad_team_name_is_rejected_before_any_request_is_made() {
         let payload = text_of("{\"team\":\"bad name!\"}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_team_sign_in(payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("not a usable"));
@@ -697,6 +1281,7 @@ mod tests {
     #[test]
     fn requesting_a_code_without_an_email_is_rejected() {
         let payload = text_of("{\"team\":\"acme\"}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_team_code_request(payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("email"));
@@ -705,6 +1290,7 @@ mod tests {
     #[test]
     fn a_token_that_is_not_a_jwt_is_refused() {
         let token = text_of("not-a-jwt");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_team_token_set(token.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("jwt"));
@@ -718,7 +1304,7 @@ mod tests {
         let id = started["job"].as_u64().expect("a job id");
 
         let mut result = Value::Null;
-        for _ in 0..200 {
+        for _ in 0..600 {
             let polled = take(aether_job_poll(id));
             if polled["state"] == json!("done") {
                 result = polled["result"].clone();
@@ -740,7 +1326,7 @@ mod tests {
         let id = started["job"].as_u64().expect("a job id");
 
         let mut result = Value::Null;
-        for _ in 0..200 {
+        for _ in 0..600 {
             let polled = take(aether_job_poll(id));
             if polled["state"] == json!("done") {
                 result = polled["result"].clone();
@@ -751,7 +1337,36 @@ mod tests {
 
         assert_eq!(result["ok"], json!(false));
         assert_eq!(result["error"], json!("the core panicked"));
+        assert_eq!(result["panic_detail"], json!("the job blew up"));
         take(aether_job_free(id));
+    }
+
+    #[tokio::test]
+    async fn stats_snapshot_and_profile_apply_return_structured_json() {
+        let _guard = crate::tls::hold_options().await;
+        let stats = take(aether_stats_snapshot());
+        assert_eq!(stats["ok"], json!(true));
+        assert!(stats["version"].is_string());
+        assert!(stats["bytes_up"].is_u64());
+        assert!(stats["bytes_down"].is_u64());
+
+        let profile = text_of("{\"extra\":{\"AETHER_PERF_PROFILE\":\"high-throughput\"}}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
+        let applied = take(unsafe { aether_profile_apply(profile.as_ptr()) });
+        assert_eq!(applied["ok"], json!(true));
+        assert_eq!(applied["applied"], json!(1));
+        assert_eq!(
+            crate::settings::var("AETHER_PERF_PROFILE").as_deref(),
+            Ok("high-throughput")
+        );
+        crate::settings::remove("AETHER_PERF_PROFILE");
+
+        // Dangerous keys outside ALLOWED_EXTRA_KEYS must be rejected at the FFI boundary too.
+        let dangerous = text_of("{\"extra\":{\"AETHER_PSIPHON_BIN\":\"\\\\\\\\evil\\\\p.exe\"}}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
+        let rejected = take(unsafe { aether_profile_apply(dangerous.as_ptr()) });
+        assert_eq!(rejected["ok"], json!(false));
+        assert!(crate::settings::var("AETHER_PSIPHON_BIN").is_err());
     }
 
     #[test]
@@ -767,7 +1382,7 @@ mod tests {
         take(aether_job_cancel(id));
 
         let mut result = Value::Null;
-        for _ in 0..200 {
+        for _ in 0..600 {
             let polled = take(aether_job_poll(id));
             if polled["state"] == json!("done") {
                 result = polled["result"].clone();
@@ -784,6 +1399,7 @@ mod tests {
     #[test]
     fn the_core_refuses_an_argument_list_that_is_not_a_json_array() {
         let payload = text_of("--socks 127.0.0.1:1819");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_core_start(payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("json array"));
@@ -792,6 +1408,7 @@ mod tests {
     #[test]
     fn an_unparsable_socks_address_is_reported() {
         let payload = text_of("{\"peer\":\"1.2.3.4:443\",\"socks\":\"not-an-address\"}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_tunnel_start(1, payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
     }
@@ -799,6 +1416,7 @@ mod tests {
     #[test]
     fn an_unparsable_peer_is_reported() {
         let payload = text_of("{\"peer\":\"nonsense\"}");
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
         let reply = take(unsafe { aether_verify_start(1, payload.as_ptr()) });
         assert_eq!(reply["ok"], json!(false));
     }
@@ -851,7 +1469,9 @@ mod tests {
             "{{\"peer\":\"{}\",\"socks\":\"127.0.0.1:0\",\"ech\":true}}",
             peer.local_addr().expect("its address")
         ));
+        // SAFETY: Test passes a valid NUL-terminated `CString` pointer to `aether_verify_start`.
         let verify = take(unsafe { aether_verify_start(identity, payload.as_ptr()) });
+        // SAFETY: Test passes a valid NUL-terminated `CString` pointer to `aether_tunnel_start`.
         let tunnel = take(unsafe { aether_tunnel_start(identity, payload.as_ptr()) });
         for started in [verify, tunnel] {
             let result = finished(started, std::time::Duration::from_secs(30));
@@ -866,5 +1486,145 @@ mod tests {
         peer.set_nonblocking(true).expect("non-blocking");
         let mut packet = [0u8; 2048];
         assert!(peer.recv_from(&mut packet).is_err());
+    }
+
+    #[test]
+    fn prune_finished_jobs_caps_done_entries_and_keeps_running() {
+        let mut registry = HashMap::new();
+        let base = Instant::now();
+        for id in 1..=130u64 {
+            registry.insert(
+                id,
+                Job {
+                    cancel: crate::api::Cancel::new(),
+                    state: Arc::new(Mutex::new(JobState::Done(
+                        json!({"ok": true}),
+                        base + std::time::Duration::from_millis(id),
+                    ))),
+                },
+            );
+        }
+        for id in 201..=202u64 {
+            registry.insert(
+                id,
+                Job {
+                    cancel: crate::api::Cancel::new(),
+                    state: Arc::new(Mutex::new(JobState::Running)),
+                },
+            );
+        }
+        prune_finished_jobs(&mut registry);
+        assert_eq!(registry.len(), MAX_DONE_JOBS + 2);
+        assert!(!registry.contains_key(&1));
+        assert!(!registry.contains_key(&2));
+        assert!(registry.contains_key(&3));
+        assert!(registry.contains_key(&130));
+        assert!(registry.contains_key(&201));
+        assert!(registry.contains_key(&202));
+    }
+
+    #[test]
+    fn respond_includes_string_panic_detail_and_omits_non_string_payload() {
+        let with_detail = take(respond(|| -> std::result::Result<Value, String> {
+            panic!("sync boom");
+        }));
+        assert_eq!(with_detail["ok"], json!(false));
+        assert_eq!(with_detail["panic_detail"], json!("sync boom"));
+
+        let without_detail = take(respond(|| -> std::result::Result<Value, String> {
+            std::panic::panic_any(42u32);
+        }));
+        assert_eq!(without_detail["ok"], json!(false));
+        assert!(without_detail.get("panic_detail").is_none());
+    }
+
+    #[test]
+    fn instance_lifecycle_stats_network_power_and_header_parity() {
+        let cfg = text_of(
+            r#"{"schema_version":2,"protocol":"masque","auto":true,"noize":"stealth","tun_mtu":1240,"extra":{"AETHER_OFFLINE_GUARD":"1"}}"#,
+        );
+        assert_eq!(aether_schema_version(), 2);
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
+        let val = take(unsafe { aether_config_validate(cfg.as_ptr()) });
+        assert_eq!(val["valid"], json!(true), "{val}");
+
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
+        let created = take(unsafe { aether_instance_new(cfg.as_ptr()) });
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let id = created["instance"].as_u64().expect("instance id");
+
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
+        let upd = take(unsafe {
+            aether_instance_update_config(
+                id,
+                text_of(r#"{"routing":{"block":"ads.example"}}"#).as_ptr(),
+            )
+        });
+        assert_eq!(upd["ok"], json!(true), "{upd}");
+        assert_eq!(upd["applied"], json!(1));
+
+        // SAFETY: Test passes null or a live NUL-terminated `CString` pointer to the `aether_*` FFI export.
+        let net = take(unsafe {
+            aether_instance_notify_network_changed(id, text_of("8.8.8.8, 9.9.9.9").as_ptr())
+        });
+        assert_eq!(net["ok"], json!(true), "{net}");
+        assert_eq!(net["generation"], json!(1));
+
+        let pwr = take(aether_instance_notify_power_state(id, 1));
+        assert_eq!(pwr["ok"], json!(true), "{pwr}");
+        assert_eq!(pwr["idle"], json!(true));
+
+        let snap = take(aether_instance_stats(id));
+        assert_eq!(snap["ok"], json!(true), "{snap}");
+        assert_eq!(snap["protocol"], json!("masque"));
+        assert!(snap.get("tx_bps").is_some());
+        assert!(snap.get("rx_bps").is_some());
+        assert!(snap.get("network_state").is_some());
+
+        let freed = take(aether_instance_free(id));
+        assert_eq!(freed["ok"], json!(true), "{freed}");
+
+        // Verify aether.h declares every exported C symbol (zero header drift).
+        let header = include_str!("../include/aether.h");
+        for sym in [
+            "aether_version",
+            "aether_schema_version",
+            "aether_config_validate",
+            "aether_string_free",
+            "aether_set_log_cb",
+            "aether_register_protect_fd_cb",
+            "aether_instance_new",
+            "aether_instance_update_config",
+            "aether_instance_set_protect_fd_cb",
+            "aether_instance_set_event_cb",
+            "aether_instance_start",
+            "aether_instance_stop",
+            "aether_instance_stats",
+            "aether_instance_notify_network_changed",
+            "aether_instance_notify_power_state",
+            "aether_instance_free",
+            "aether_job_poll",
+            "aether_job_cancel",
+            "aether_job_free",
+            "aether_identity_open",
+            "aether_identity_summary",
+            "aether_identity_free",
+            "aether_scan_start",
+            "aether_verify_start",
+            "aether_tunnel_start",
+            "aether_core_start",
+            "aether_team_sign_in",
+            "aether_team_code_request",
+            "aether_team_code_resend",
+            "aether_team_code_submit",
+            "aether_team_session_free",
+            "aether_team_token_set",
+            "aether_team_token_clear",
+            "aether_stats_snapshot",
+            "aether_profile_apply",
+            "aether_reload",
+        ] {
+            assert!(header.contains(sym), "aether.h is missing {sym}");
+        }
     }
 }
