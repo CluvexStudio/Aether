@@ -1,10 +1,10 @@
 # The latest stable Rust, on Debian 12 (bookworm) like the image the binary runs in.
 FROM rust:bookworm AS builder
 
-ARG GO_VERSION=1.22.12
+ARG GO_VERSION=1.27.5
 
 RUN apt-get update && \
-    apt-get install -y \
+    apt-get install -y --no-install-recommends \
     clang \
     cmake \
     git \
@@ -29,7 +29,7 @@ WORKDIR /usr/src/app/aether
 RUN bash ../pt-build.sh linux "$(dpkg --print-architecture)" /usr/src/app/aether/pt
 RUN bash ../psiphon-build.sh linux "$(dpkg --print-architecture)" /usr/src/app/aether/pt
 
-RUN cargo build --release --locked --features tor
+RUN cargo build --release --locked --features tor --bin aether
 
 FROM gcr.io/distroless/cc-debian12
 
