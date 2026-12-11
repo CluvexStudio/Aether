@@ -432,6 +432,7 @@ pub async fn scan(identity: &Identity, request: &ScanRequest, cancel: &Cancel) -
                 peer_public_key: Arc::new(identity.peer_public_key_bytes()?),
                 client_id: identity.client_id,
                 local_ipv4: identity.local_ipv4()?,
+                local_ipv6: identity.ipv6.split('/').next().and_then(|s| s.parse().ok()),
                 aethernoize: request.aethernoize.clone(),
                 ports: request.ports.clone(),
                 ip: request.ip,

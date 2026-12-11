@@ -684,13 +684,13 @@ pub async fn hunt_best_gateway_avoiding(
                         });
                         found += 1;
 
-                        if st.target_successes > 0 && found >= st.target_successes && quiet_until.is_none() {
+                        if !st.quiet_after_first.is_zero() {
+                            quiet_until = Some(Instant::now() + st.quiet_after_first);
+                        }
+
+                        if st.target_successes > 0 && found >= st.target_successes {
                             log::info!("[+] reached target of {} gateways, selecting best", st.target_successes);
-                            if !st.quiet_after_first.is_zero() {
-                                quiet_until = Some(Instant::now() + st.quiet_after_first);
-                            } else {
-                                break;
-                            }
+                            break;
                         }
                     }
                 }
@@ -991,6 +991,8 @@ fn sample_cidr_v6(cidr: &str, n: usize, v4_cidrs: &[&str]) -> Vec<Ipv6Addr> {
             let host_bits = 32u32.saturating_sub(p as u32);
             let host = if host_bits == 0 {
                 0
+            } else if host_bits >= 32 {
+                rng.random::<u32>()
             } else {
                 rng.random::<u32>() & ((1u32 << host_bits) - 1)
             };
