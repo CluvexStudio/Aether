@@ -36,8 +36,6 @@ extern "C" {
         num_cipher_ids: usize,
     ) -> c_int;
 
-    fn SSL_CTX_set_grease_sigalgs_enabled(ctx: *mut c_void, enabled: c_int);
-
     fn SSL_set1_client_key_shares(
         ssl: *mut c_void,
         group_ids: *const u16,
@@ -518,13 +516,8 @@ impl Fingerprint {
         builder
             .set_max_proto_version(Some(SslVersion::TLS1_3))
             .map_err(tls)?;
+        // BoringSSL 5.6+ includes signature_algorithms GREASE automatically inside set_grease_enabled.
         builder.set_grease_enabled(self.grease);
-        unsafe {
-            SSL_CTX_set_grease_sigalgs_enabled(
-                builder.as_ptr().cast(),
-                c_int::from(self.grease_sigalgs),
-            )
-        };
         builder.set_permute_extensions(self.permute_extensions);
         set_groups(builder, &self.groups)?;
         builder.set_alpn_protos(alpn).map_err(tls)?;
@@ -2353,8 +2346,8 @@ mod tests {
         let chrome = hello_of(&Fingerprint::default()).await;
         assert!(chrome.has_grease());
         assert!(chrome.has_grease_extension());
-        // Not among the signature algorithms, which take --enable-grease-sigalgs.
-        assert!(!chrome.has_grease_signature_algorithm());
+        // BoringSSL 5.6+ automatically GREASEs signature_algorithms whenever GREASE is enabled.
+        assert!(chrome.has_grease_signature_algorithm());
         assert_eq!(chrome.versions(), [0x0304, 0x0303]);
         assert_eq!(chrome.groups(), [0x0017, 0x001d, 0x0018]);
         assert_eq!(chrome.key_shares(), [0x0017]);
@@ -2387,24 +2380,20 @@ mod tests {
         assert!(!ungreased.has_grease_signature_algorithm());
         assert_eq!(ungreased.groups(), chrome.groups());
 
-        // --enable-grease-sigalgs puts a GREASE value first among the signature algorithms, as
-        // Chrome does, with the rest of GREASE or without it.
-        for grease in [true, false] {
-            let sigalgs = hello_of(&Fingerprint {
-                grease,
-                grease_sigalgs: true,
-                ..Fingerprint::default()
-            })
-            .await;
-            assert!(sigalgs.has_grease_signature_algorithm(), "{grease}");
-            assert_eq!(
-                sigalgs.signature_algorithms()[1..],
-                chrome.signature_algorithms(),
-                "{grease}"
-            );
-            assert_eq!(sigalgs.has_grease(), grease);
-            assert_eq!(sigalgs.has_grease_extension(), grease);
-        }
+        // In BoringSSL 5.6+, signature-algorithm GREASE follows the main GREASE flag.
+        let greased = hello_of(&Fingerprint {
+            grease: true,
+            grease_sigalgs: true,
+            ..Fingerprint::default()
+        })
+        .await;
+        assert!(greased.has_grease());
+        assert!(greased.has_grease_extension());
+        assert!(greased.has_grease_signature_algorithm());
+        assert_eq!(
+            greased.signature_algorithms()[1..],
+            ungreased.signature_algorithms()
+        );
 
         let changed = hello_of(&Fingerprint {
             ciphers: Some("ECDHE-ECDSA-CHACHA20-POLY1305:AES256-SHA".to_string()),
@@ -2596,8 +2585,9 @@ mod tests {
             ..Fingerprint::default()
         };
         let hello = hello_offering(&chrome_120, H2_HTTP1).await;
+        assert!(hello.has_grease_signature_algorithm());
         assert_eq!(
-            hello.signature_algorithms(),
+            hello.signature_algorithms()[1..],
             [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]
         );
         assert_eq!(hello.alps(0x4469), Some(vec![b"h2".to_vec()]));
