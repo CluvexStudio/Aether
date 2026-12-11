@@ -1255,6 +1255,29 @@ fn announce_once(message: String) {
     }
 }
 
+pub fn configured_cc() -> quiche::CongestionControlAlgorithm {
+    match crate::settings::var("AETHER_QUIC_CC")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "cubic" => quiche::CongestionControlAlgorithm::CUBIC,
+        "reno" => quiche::CongestionControlAlgorithm::Reno,
+        _ => quiche::CongestionControlAlgorithm::Bbr2Gcongestion,
+    }
+}
+
+pub(crate) fn quic_limits_for_tier(tier: crate::sysprofile::Tier) -> (u64, u64, u64, usize) {
+    // High tier matches Chrome's initial transport parameters (15 MiB conn / 6 MiB streams)
+    // with a deeper local datagram queue to absorb high-BDP bursts.
+    match tier {
+        crate::sysprofile::Tier::Low => (6_291_456, 2_097_152, 1_048_576, 512),
+        crate::sysprofile::Tier::Medium => (10_485_760, 4_194_304, 2_097_152, 1_024),
+        crate::sysprofile::Tier::High => (15_728_640, 6_291_456, 6_291_456, 4_096),
+    }
+}
+
 pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     let mut builder =
         SslContextBuilder::new(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
@@ -1262,7 +1285,14 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     let mut alpn = Vec::with_capacity(consts::ALPN_H3.len() + 1);
     alpn.push(consts::ALPN_H3.len() as u8);
     alpn.extend_from_slice(consts::ALPN_H3);
-    Fingerprint::configured().apply(&mut builder, &alpn)?;
+    let mut fingerprint = Fingerprint::configured();
+    if crate::quic::quic_ooo_init_enabled()
+        && listed("AETHER_TLS_GROUPS").is_none()
+        && fingerprint.key_shares.is_none()
+    {
+        fingerprint.groups = crate::quic::PQ_QUIC_GROUPS.to_string();
+    }
+    fingerprint.apply(&mut builder, &alpn)?;
     // QUIC carries TLS 1.3 alone, so the TLS 1.2 suites of --tls-ciphers never show here.
     builder
         .set_min_proto_version(Some(SslVersion::TLS1_3))
@@ -1291,17 +1321,35 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
         .set_application_protos(&[consts::ALPN_H3])
         .map_err(AetherError::Quic)?;
 
-    config.set_max_idle_timeout(120_000);
-    config.set_max_recv_udp_payload_size(1350);
-    config.set_max_send_udp_payload_size(1350);
-    config.set_initial_max_data(10_000_000);
-    config.set_initial_max_stream_data_bidi_local(2_000_000);
-    config.set_initial_max_stream_data_bidi_remote(2_000_000);
-    config.set_initial_max_stream_data_uni(2_000_000);
+    let tier = crate::sysprofile::tuning().tier;
+    let (max_data, max_bidi, max_uni, dgram_queue) = quic_limits_for_tier(tier);
+    config.set_max_idle_timeout(60_000);
+    config.set_active_connection_id_limit(8);
+    // Match Chrome 154 wire recv payload (1472) & uni streams (103) while capping send payload safely.
+    config.set_max_recv_udp_payload_size(1472);
+    config.set_max_send_udp_payload_size(crate::quic::MAX_DATAGRAM_SIZE);
+    config.set_initial_max_data(max_data);
+    config.set_initial_max_stream_data_bidi_local(max_bidi);
+    config.set_initial_max_stream_data_bidi_remote(max_bidi);
+    config.set_initial_max_stream_data_uni(max_uni);
     config.set_initial_max_streams_bidi(100);
-    config.set_initial_max_streams_uni(100);
-    config.set_disable_active_migration(true);
-    config.enable_dgram(true, 65536, 65536);
+    config.set_initial_max_streams_uni(103);
+    if tier == crate::sysprofile::Tier::High {
+        config.set_max_connection_window(32 * 1024 * 1024);
+        config.set_max_stream_window(16 * 1024 * 1024);
+    }
+    config.set_cc_algorithm(configured_cc());
+    // Chromium / Cloudflare production QUIC standard (kInitialCongestionWindow = 32 packets).
+    config.set_initial_congestion_window_packets(32);
+    config.set_enable_relaxed_loss_threshold(true);
+    config.set_enable_cubic_idle_restart_fix(true);
+    config.enable_hystart(false);
+    config.enable_pacing(true);
+    config.grease(true);
+    config.discover_pmtu(true);
+    config.set_pmtud_max_probes(3);
+    config.set_disable_active_migration(false);
+    config.enable_dgram(true, dgram_queue, dgram_queue);
 
     Ok(config)
 }
@@ -3504,5 +3552,48 @@ pub(crate) mod client_hello {
             parse(&record)
         });
         (address, caught)
+    }
+}
+
+#[cfg(test)]
+mod cc_config_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quic_cc_defaults_to_bbr2_and_honors_explicit_overrides() {
+        let _options = hold_options().await;
+        crate::settings::remove("AETHER_QUIC_CC");
+        assert_eq!(
+            configured_cc(),
+            quiche::CongestionControlAlgorithm::Bbr2Gcongestion
+        );
+        crate::settings::set("AETHER_QUIC_CC", "cubic");
+        assert_eq!(configured_cc(), quiche::CongestionControlAlgorithm::CUBIC);
+        crate::settings::set("AETHER_QUIC_CC", "reno");
+        assert_eq!(configured_cc(), quiche::CongestionControlAlgorithm::Reno);
+        crate::settings::set("AETHER_QUIC_CC", "bbr2");
+        assert_eq!(
+            configured_cc(),
+            quiche::CongestionControlAlgorithm::Bbr2Gcongestion
+        );
+        crate::settings::set("AETHER_QUIC_CC", "invalid-cc");
+        assert_eq!(
+            configured_cc(),
+            quiche::CongestionControlAlgorithm::Bbr2Gcongestion
+        );
+        crate::settings::remove("AETHER_QUIC_CC");
+    }
+
+    #[test]
+    fn quic_limits_scale_across_low_medium_high_ram_tiers() {
+        let low = quic_limits_for_tier(crate::sysprofile::Tier::Low);
+        let med = quic_limits_for_tier(crate::sysprofile::Tier::Medium);
+        let high = quic_limits_for_tier(crate::sysprofile::Tier::High);
+        assert!(low.0 < med.0 && med.0 < high.0);
+        assert!(low.1 < med.1 && med.1 < high.1);
+        assert!(low.2 < med.2 && med.2 < high.2);
+        assert!(low.3 < med.3 && med.3 < high.3);
+        assert!(low.3 <= 512);
+        assert_eq!(high, (15_728_640, 6_291_456, 6_291_456, 4_096));
     }
 }
