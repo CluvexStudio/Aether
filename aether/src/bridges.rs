@@ -341,7 +341,7 @@ fn ask(path: &Path) -> Option<Vec<String>> {
         std::process::id(),
         rand::random::<u64>()
     ));
-    std::fs::create_dir_all(&state).ok()?;
+    std::fs::create_dir(&state).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -598,19 +598,7 @@ fn write_cache(state: &Path, cached: &Cached) {
         return;
     };
 
-    let path = state.join(CACHE_FILE);
-    let temporary = state.join(format!("{CACHE_FILE}.new"));
-    if std::fs::create_dir_all(state).is_err() || std::fs::write(&temporary, body).is_err() {
-        return;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
-    }
-
-    let _ = std::fs::rename(&temporary, &path);
+    let _ = crate::config::write_private_file(&state.join(CACHE_FILE), &body);
 }
 
 fn dedup(lines: Vec<String>) -> Vec<String> {
