@@ -49,7 +49,8 @@ pub async fn detect_ipv6_reachable(timeout: Duration) -> bool {
     if !prober::host_has_ipv6().await {
         return false;
     }
-    let targets: [SocketAddr; 2] = [
+    let targets: [SocketAddr; 3] = [
+        "[2606:4700:103::1]:443".parse().unwrap(),
         "[2606:4700:103::1]:4443".parse().unwrap(),
         "[2606:4700:103::2]:4443".parse().unwrap(),
     ];

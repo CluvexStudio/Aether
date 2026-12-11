@@ -922,7 +922,7 @@ async fn run_with_bootstrap(
     })?;
     let datagram = cfg.datagram_budget();
     config.set_max_send_udp_payload_size(datagram);
-    config.set_max_recv_udp_payload_size(datagram);
+    config.set_max_recv_udp_payload_size(crate::quic::MAX_DATAGRAM_SIZE);
     config.set_disable_active_migration(false);
 
     let mut current_ech = cfg.ech_config_list.clone();
