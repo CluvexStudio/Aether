@@ -387,7 +387,7 @@ async fn establish_inner(
     outer: &netstack::StackHandle,
     identity: &account::Identity,
     policy: &Option<exitloc::Policy>,
-    tun: Option<&crate::tun::TunDevice>,
+    tun: Option<&crate::tun::TunRuntime>,
 ) -> Result<InnerHop> {
     let mut last_error = AetherError::from(TunnelError::NoWireGuardEndpoint);
     let mut through_nat64 = false;
