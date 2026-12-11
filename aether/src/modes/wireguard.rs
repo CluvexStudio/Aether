@@ -505,6 +505,13 @@ pub(crate) async fn run_wireguard_tunnel(
         ipv4,
     );
 
+    let (outbound_tx, inbound_rx, _tun_guard) = listeners.attach_tun(
+        outbound_tx,
+        inbound_rx,
+        Some(ipv4),
+        identity.ipv6.split('/').next().and_then(|s| s.parse().ok()),
+    );
+
     let stack = netstack::spawn(
         &identity.ipv4,
         &identity.ipv6,
@@ -516,9 +523,33 @@ pub(crate) async fn run_wireguard_tunnel(
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&stack, &policy, "wireguard").await?;
 
+    if let Some(ref tun_guard) = _tun_guard {
+        tun_guard.activate_routes(peer.ip())?;
+    }
+
+    let mut _netmon_guard = crate::relay::TaskGuard::new();
+    let (mut net_rx, net_abort) = crate::tun::spawn_net_monitor_for(
+        std::time::Duration::from_secs(3),
+        Some(peer.ip()),
+    );
+    _netmon_guard.push(net_abort);
+    let peer_ip = peer.ip();
+    let offline_watch = async move {
+        while net_rx.changed().await.is_ok() {
+            if net_rx.borrow().is_offline() {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if crate::tun::local_egress_snapshot_for(Some(peer_ip)).is_offline() {
+                    return AetherError::Other("local network offline (no default route)".into());
+                }
+            }
+        }
+        std::future::pending().await
+    };
+
     let tunnel_result = tokio::select! {
         result = tunnel.run(outbound_rx) => result,
         reason = exit_policy_guard(&stack, &policy) => return Err(reason),
+        reason = offline_watch => return Err(reason),
         never = listeners.serve(&stack) => match never {},
     };
 
@@ -539,7 +570,12 @@ pub(crate) async fn establish_wg(
     obfuscate: bool,
     keepalive: u16,
     label: &'static str,
-) -> Result<(netstack::StackHandle, TunnelExit)> {
+    tun: Option<&crate::tun::TunRuntime>,
+) -> Result<(
+    netstack::StackHandle,
+    TunnelExit,
+    Option<crate::tun::TunAttachGuard>,
+)> {
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
 
@@ -582,6 +618,14 @@ pub(crate) async fn establish_wg(
         inbound_tx,
         ipv4,
     );
+    let (outbound_tx, inbound_rx, tun_guard) = match tun {
+        Some(rt) => {
+            let v6 = identity.ipv6.split('/').next().and_then(|s| s.parse().ok());
+            let (ns_out, ns_in, guard) = rt.attach(outbound_tx, inbound_rx, Some(ipv4), v6);
+            (ns_out, ns_in, Some(guard))
+        }
+        None => (outbound_tx, inbound_rx, None),
+    };
     let stack = netstack::spawn(&identity.ipv4, &identity.ipv6, mtu, inbound_rx, outbound_tx)?;
 
     let exit = tokio::spawn(async move {
@@ -600,5 +644,5 @@ pub(crate) async fn establish_wg(
         }
     });
 
-    Ok((stack, exit))
+    Ok((stack, exit, tun_guard))
 }

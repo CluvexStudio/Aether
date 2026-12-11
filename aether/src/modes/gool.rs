@@ -165,20 +165,32 @@ async fn run_warp_in_warp(
     let mut tasks = TaskGuard::new();
 
     log::info!("[*] establishing outer WARP tunnel to {peer}...");
-    let (outer_stack, mut outer_exit) =
-        establish_wg(&primary, peer, TUNNEL_MTU, true, 5, "outer").await?;
+    let (outer_stack, mut outer_exit, _) =
+        establish_wg(&primary, peer, TUNNEL_MTU, true, 5, "outer", None).await?;
     tasks.push(outer_exit.abort_handle());
 
     let (forwarder, _forwarder_guard) = spawn_udp_forwarder(&outer_stack, inner_peer).await?;
     log::info!("[+] inner endpoint {inner_peer} tunneled through outer warp via {forwarder}");
 
     log::info!("[*] establishing inner WARP tunnel (warp-in-warp)...");
-    let (inner_stack, mut inner_exit) =
-        establish_wg(&secondary, forwarder, INNER_MTU, false, 20, "inner").await?;
+    let (inner_stack, mut inner_exit, _tun_guard) = establish_wg(
+        &secondary,
+        forwarder,
+        INNER_MTU,
+        false,
+        20,
+        "inner",
+        listeners.tun(),
+    )
+    .await?;
     tasks.push(inner_exit.abort_handle());
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&inner_stack, &policy, "warp-in-warp").await?;
+
+    if let Some(ref tun_guard) = _tun_guard {
+        tun_guard.activate_routes(peer.ip())?;
+    }
 
     #[derive(PartialEq)]
     enum Winner {
@@ -367,6 +379,7 @@ struct InnerHop {
     route: InnerRoute,
     stack: netstack::StackHandle,
     exit: TunnelExit,
+    tun_guard: Option<crate::tun::TunAttachGuard>,
     _forwarder: TaskGuard,
 }
 
@@ -374,6 +387,7 @@ async fn establish_inner(
     outer: &netstack::StackHandle,
     identity: &account::Identity,
     policy: &Option<exitloc::Policy>,
+    tun: Option<&crate::tun::TunDevice>,
 ) -> Result<InnerHop> {
     let mut last_error = AetherError::from(TunnelError::NoWireGuardEndpoint);
     let mut through_nat64 = false;
@@ -390,8 +404,8 @@ async fn establish_inner(
             GOOL_INNER_ATTEMPTS
         };
         for attempt in 1..=attempts {
-            let (stack, exit) =
-                match establish_wg(identity, forwarder, INNER_MTU, false, 25, "inner").await {
+            let (stack, exit, tun_guard) =
+                match establish_wg(identity, forwarder, INNER_MTU, false, 25, "inner", tun).await {
                     Ok(hop) => hop,
                     Err(e) => {
                         log::warn!("[-] inner wireguard {route} attempt {attempt} failed: {e}");
@@ -405,6 +419,7 @@ async fn establish_inner(
                         route,
                         stack,
                         exit,
+                        tun_guard,
                         _forwarder: guard,
                     })
                 }
@@ -445,6 +460,7 @@ pub(crate) async fn run_gool_tunnel(
             outer: true,
             startup: masque_startup_timeout(),
             label: "outer",
+            tun: None,
         },
     )
     .await?;
@@ -455,8 +471,9 @@ pub(crate) async fn run_gool_tunnel(
         route,
         stack: inner_stack,
         exit: mut inner_exit,
+        tun_guard: _tun_guard,
         _forwarder: _forwarder_guard,
-    } = establish_inner(&outer.stack, &inner_identity, &policy).await?;
+    } = establish_inner(&outer.stack, &inner_identity, &policy, listeners.tun()).await?;
     if let Some(prefix) = &route.nat64 {
         nat64::remember(prefix);
     }
@@ -473,6 +490,10 @@ pub(crate) async fn run_gool_tunnel(
                 route.edge.ip()
             );
         }
+    }
+
+    if let Some(ref tun_guard) = _tun_guard {
+        tun_guard.activate_routes(dial.ip())?;
     }
 
     log::info!("[+] gool ready: masque {peer} carries wireguard {route}");

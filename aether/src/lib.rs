@@ -37,6 +37,7 @@ pub mod stats;
 pub mod sysprofile;
 pub mod tls;
 pub mod tor;
+pub mod tun;
 pub mod tunnelping;
 pub mod upstream;
 pub mod wg_prober;
@@ -109,6 +110,11 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     upstream::check_setting()?;
     handoff::check_setting()?;
     nat64::check_setting()?;
+    tun::validate_startup(
+        tor::mode() == tor::Mode::Only,
+        psiphon::mode() == psiphon::Mode::Only,
+        tor::mode() == tor::Mode::Reverse || psiphon::mode() == psiphon::Mode::Reverse,
+    )?;
     account::forget_api_ech();
     account::forget_answered_api_host();
 
@@ -153,6 +159,12 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             Some(protocol) => protocol,
             None => select_protocol(&base_config).await,
         };
+
+    tun::validate_startup(
+        tor::mode() == tor::Mode::Only,
+        psiphon::mode() == psiphon::Mode::Only,
+        tor::mode() == tor::Mode::Reverse || psiphon::mode() == psiphon::Mode::Reverse,
+    )?;
 
     if tor::mode() == tor::Mode::Only {
         let state = tor::state_dir(&base_config);
@@ -263,6 +275,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     }
     drop(core_end);
 
+    let tun_active = listeners.tun_enabled();
     let session = async {
         match protocol {
             Protocol::Masque => {
@@ -337,5 +350,17 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             }
         }
     };
-    until_core_end(session, core_ended).await
+    // Tear down cleanly on SIGINT/SIGTERM/CTRL_CLOSE_EVENT so TUN routes, recovery journals,
+    // and child processes (psiphon/tor) are always cleaned up before exit.
+    tokio::select! {
+        res = until_core_end(session, core_ended) => res,
+        () = tun::shutdown_signal() => {
+            if tun_active {
+                log::info!("[*] shutdown signal received; tearing down TUN and restoring routes");
+            } else {
+                log::info!("[*] shutdown signal received; closing tunnel cleanly");
+            }
+            Ok(())
+        }
+    }
 }
