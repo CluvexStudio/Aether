@@ -417,6 +417,7 @@ Advanced:
   --perf <low|medium|high> force a resource profile instead of auto-detecting from cpu/ram
                            (low: routers/small boards, medium: typical desktop, high: servers)
   --log-level <level>      error | warn | info | debug | trace (default info)
+  --log-format <fmt>       text (default) | json (NDJSON structured logs)
                            info: connection stages, validation, reconnects, retries
                            debug: adds per-tunnel internals useful for troubleshooting
                            trace: everything, including per-packet noise
@@ -543,6 +544,7 @@ Environment variables:
   AETHER_API_HOST                  --api-host
   AETHER_PERF_PROFILE              --perf
   AETHER_LOG_LEVEL                 --log-level
+  AETHER_LOG_FORMAT                --log-format (text | json)
 
   AETHER_ROUTE_SNIFF               0 to stop reading the server name from the
                                    first bytes of a connection (on by default,
@@ -773,6 +775,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--insecure" => set("AETHER_INSECURE", "1"),
             "--perf" => set("AETHER_PERF_PROFILE", next_value!()),
             "--log-level" => set("AETHER_LOG_LEVEL", next_value!()),
+            "--log-format" => set("AETHER_LOG_FORMAT", next_value!()),
             "--verbose" => set("AETHER_LOG_LEVEL", "debug"),
 
             other => {

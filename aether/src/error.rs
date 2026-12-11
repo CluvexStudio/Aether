@@ -105,6 +105,57 @@ impl AetherError {
             other => other.to_string(),
         }
     }
+
+    /// Standardized CLI exit code:
+    /// - 2: CLI flag, config, or endpoint validation error
+    /// - 3: network, endpoint discovery, or tunnel transport error
+    /// - 4: identity/auth refusal, TLS pin, or ECH verification error
+    /// - 5: local OS, permission, egress, or socket I/O error
+    /// - 130: user/signal cancellation
+    /// - 1: generic fallback error
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            AetherError::Cli(_) | AetherError::Config(_) | AetherError::Endpoint(_) => 2,
+            AetherError::NoCleanEndpoint
+            | AetherError::Quic(_)
+            | AetherError::H3(_)
+            | AetherError::QuicSession(_)
+            | AetherError::MasqueH2(_)
+            | AetherError::Masque(_)
+            | AetherError::Capsule(_)
+            | AetherError::WireGuard(_)
+            | AetherError::Upstream(_)
+            | AetherError::TunnelPing(_)
+            | AetherError::ExitLocation(_)
+            | AetherError::Tunnel(_)
+            | AetherError::Carrier(_)
+            | AetherError::Bridge(_)
+            | AetherError::Psiphon(_)
+            | AetherError::Tor(_)
+            | AetherError::Api(_) => 3,
+            AetherError::IdentityRefused(_)
+            | AetherError::Identity(_)
+            | AetherError::Tls(_)
+            | AetherError::Ech(_) => 4,
+            AetherError::Io(_)
+            | AetherError::Egress(_)
+            | AetherError::Socks(_)
+            | AetherError::Netstack(_) => 5,
+            AetherError::Cancelled => 130,
+            AetherError::Other(msg) => {
+                let low = msg.to_ascii_lowercase();
+                if low.contains("invalid config")
+                    || low.contains("config validation")
+                    || low.contains("invalid --")
+                {
+                    2
+                } else {
+                    1
+                }
+            }
+            AetherError::Task(_) => 1,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, AetherError>;
@@ -121,5 +172,30 @@ mod tests {
             "tls: bad cipher"
         );
         assert_eq!(AetherError::Cancelled.detail(), "cancelled");
+    }
+
+    #[test]
+    fn exit_codes_classify_config_network_auth_io_and_cancel() {
+        assert_eq!(
+            AetherError::Cli(crate::cli::CliError::MissingValue("--bind".into())).exit_code(),
+            2
+        );
+        assert_eq!(
+            AetherError::Other("config validation failed with 1 issue(s)".into()).exit_code(),
+            2
+        );
+        assert_eq!(AetherError::NoCleanEndpoint.exit_code(), 3);
+        assert_eq!(AetherError::Tls("pin mismatch".into()).exit_code(), 4);
+        assert_eq!(AetherError::IdentityRefused("revoked".into()).exit_code(), 4);
+        assert_eq!(
+            AetherError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "tun"
+            ))
+            .exit_code(),
+            5
+        );
+        assert_eq!(AetherError::Cancelled.exit_code(), 130);
+        assert_eq!(AetherError::Other("unexpected".into()).exit_code(), 1);
     }
 }
