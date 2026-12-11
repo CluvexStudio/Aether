@@ -73,7 +73,7 @@ pub(crate) async fn hunt_masque_peer(
         key_pem: std::sync::Arc::from(identity.key_pem.clone()),
         ech_config_list: tls::session_ech().map(std::sync::Arc::from),
         noize: noize_config(),
-        ports: prober::MASQUE_PORTS.to_vec(),
+        ports: prober::configured_masque_ports(),
         ip,
         local_ipv4: parse_local_v4(&identity.ipv4),
     };
@@ -155,42 +155,60 @@ pub(crate) async fn run_masque(
     gool_inner: Option<String>,
 ) -> Result<()> {
     let forced = pinned_peer();
-
+    let sni_pool = crate::sni::SniPool::from_env()?;
+    let mut sni_strikes = crate::sni::SniStrikes::default();
+    let mut active_sni = sni_strikes.pick_next(&sni_pool, Instant::now());
     let mut quick_peer: Option<SocketAddr> = None;
 
-    if forced.is_none() {
-        if let Some(assigned) = team_endpoint() {
-            log::info!("[*] verifying the endpoint the organization assigned: {assigned}");
-            if quick_verify_masque_peer(&identity, assigned, tls::session_ech(), noize_config())
-                .await
-            {
-                log::info!("[+] the assigned endpoint {assigned} works; skipping the scan");
-                quick_peer = Some(assigned);
-            } else {
-                log::warn!(
-                    "[-] the assigned endpoint {assigned} did not answer; falling back to scanning"
-                );
+    {
+        let _startup_sni = crate::sni::SessionSniGuard::set(active_sni.render());
+        if forced.is_none() {
+            if let Some(assigned) = team_endpoint() {
+                log::info!("[*] verifying the endpoint the organization assigned: {assigned}");
+                if quick_verify_masque_peer(&identity, assigned, tls::session_ech(), noize_config())
+                    .await
+                {
+                    log::info!("[+] the assigned endpoint {assigned} works; skipping the scan");
+                    quick_peer = Some(assigned);
+                } else {
+                    log::warn!(
+                        "[-] the assigned endpoint {assigned} did not answer; falling back to scanning"
+                    );
+                }
             }
         }
-    }
 
-    if forced.is_none() && quick_peer.is_none() {
-        if let Some(cached) = lastconn::load(&lastconn_path) {
-            let ring = lastconn::usable_peers(&cached, masque_carrier());
-            if !ring.is_empty() && want_quick_reconnect(&cached).await {
-                for peer in ring {
-                    log::info!("[*] verifying cached gateway {peer} before reuse");
-                    if quick_verify_masque_peer(&identity, peer, tls::session_ech(), noize_config())
+        if forced.is_none() && quick_peer.is_none() {
+            if let Some(cached) = lastconn::load(&lastconn_path) {
+                let ip_filter = crate::settings::var("AETHER_IP")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| prober::IpScan::parse(&v))
+                    .unwrap_or(prober::IpScan::V4);
+                let carrier = masque_carrier();
+                let ring = lastconn::usable_peers_for_family(&cached, carrier, ip_filter);
+                if !ring.is_empty() && want_quick_reconnect(&cached, carrier).await {
+                    for peer in ring {
+                        log::info!("[*] verifying cached gateway {peer} before reuse");
+                        if quick_verify_masque_peer(
+                            &identity,
+                            peer,
+                            tls::session_ech(),
+                            noize_config(),
+                        )
                         .await
-                    {
-                        log::info!("[+] cached gateway {peer} still works; skipping scan");
-                        quick_peer = Some(peer);
-                        break;
+                        {
+                            log::info!("[+] cached gateway {peer} still works; skipping scan");
+                            quick_peer = Some(peer);
+                            break;
+                        }
+                        log::warn!(
+                            "[-] cached gateway {peer} no longer answers; trying the next one"
+                        );
                     }
-                    log::warn!("[-] cached gateway {peer} no longer answers; trying the next one");
-                }
-                if quick_peer.is_none() {
-                    log::warn!("[-] no remembered gateway answers; scanning fresh");
+                    if quick_peer.is_none() {
+                        log::warn!("[-] no remembered gateway answers; scanning fresh");
+                    }
                 }
             }
         }
@@ -206,10 +224,33 @@ pub(crate) async fn run_masque(
 
     let mut last_good_peer: Option<SocketAddr> = None;
     let mut strikes = GatewayStrikes::default();
+    let mut port_override: Option<SocketAddr> = None;
 
     loop {
+        let wire_sni = active_sni.render();
+        let _sni_guard = crate::sni::SessionSniGuard::set(wire_sni.clone());
+        if sni_pool.is_multi()
+            || matches!(
+                active_sni,
+                crate::sni::SniSpec::None | crate::sni::SniSpec::Wildcard(_)
+            )
+        {
+            let shown = if wire_sni.is_empty() {
+                "<none>"
+            } else {
+                wire_sni.as_str()
+            };
+            log::info!("[*] masque SNI: {shown}");
+        }
+
         if forced.is_none() {
             if let Some(peer) = strikes.give_up(Instant::now(), MASQUE_GATEWAY_REST) {
+                lastconn::record_failure(
+                    &lastconn_path,
+                    &peer.to_string(),
+                    masque_carrier(),
+                    MASQUE_GATEWAY_REST.as_secs(),
+                );
                 log::warn!(
                     "[-] gateway {peer} failed {MASQUE_GATEWAY_STRIKES} times in a row; leaving it out of the scans for {:?}",
                     MASQUE_GATEWAY_REST
@@ -218,7 +259,10 @@ pub(crate) async fn run_masque(
             }
         }
 
-        let peer = if let Some(p) = quick_peer.take() {
+        let used_port_override = port_override.is_some();
+        let peer = if let Some(p) = port_override.take() {
+            p
+        } else if let Some(p) = quick_peer.take() {
             p
         } else {
             let retried = match last_good_peer {
@@ -263,6 +307,23 @@ pub(crate) async fn run_masque(
                             log::warn!(
                                 "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
                             );
+                            if sni_pool.is_multi() {
+                                sni_strikes.using(&active_sni);
+                                let now = Instant::now();
+                                if sni_strikes.ended(
+                                    std::time::Duration::ZERO,
+                                    crate::sni::FailureKind::DpiBlackhole,
+                                    now,
+                                ) {
+                                    let next = sni_strikes.pick_next(&sni_pool, now);
+                                    log::info!(
+                                        "[*] rotating MASQUE SNI {} -> {} after scan miss",
+                                        active_sni.display_label(),
+                                        next.display_label()
+                                    );
+                                    active_sni = next;
+                                }
+                            }
                             tokio::time::sleep(masque_reconnect_delay()).await;
                             continue;
                         }
@@ -273,7 +334,7 @@ pub(crate) async fn run_masque(
 
         log::info!("[+] using cloudflare edge {peer}");
 
-        if forced.is_none() {
+        if forced.is_none() && !used_port_override {
             let profile = noize_profile();
             lastconn::save(
                 &lastconn_path,
@@ -302,10 +363,42 @@ pub(crate) async fn run_masque(
                 .await
             }
         };
-        strikes.ended(started.elapsed());
+        let lasted = started.elapsed();
+        strikes.ended(lasted);
+        sni_strikes.using(&active_sni);
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
-            Err(e) => log::warn!("[-] MASQUE tunnel ended: {e}; reconnecting"),
+            Err(e) => {
+                let err_text = e.to_string();
+                let kind = crate::sni::classify_error(&err_text, peer.port());
+                log::warn!("[-] MASQUE tunnel ended: {err_text}; reconnecting");
+                let can_switch_port = kind == crate::sni::FailureKind::CdnEcmpMiss
+                    && masque_h2::enabled()
+                    && forced.is_none()
+                    && crate::settings::var("AETHER_MASQUE_H2_PEER").is_err();
+                if can_switch_port {
+                    let alt = crate::sni::alternate_h2_port(peer);
+                    log::info!(
+                        "[*] switching HTTP/2 MASQUE peer from {peer} to dedicated port {alt}"
+                    );
+                    port_override = Some(alt);
+                } else if sni_pool.is_multi() {
+                    let rot_kind = if kind == crate::sni::FailureKind::CdnEcmpMiss {
+                        crate::sni::FailureKind::DpiReset
+                    } else {
+                        kind
+                    };
+                    if sni_strikes.ended(lasted, rot_kind, Instant::now()) {
+                        let next = sni_strikes.pick_next(&sni_pool, Instant::now());
+                        log::info!(
+                            "[*] rotating MASQUE SNI {} -> {} ({kind:?})",
+                            active_sni.display_label(),
+                            next.display_label()
+                        );
+                        active_sni = next;
+                    }
+                }
+            }
         }
 
         tokio::time::sleep(masque_reconnect_delay()).await;
@@ -325,10 +418,10 @@ struct GatewayStrikes {
 
 impl GatewayStrikes {
     fn using(&mut self, peer: SocketAddr) {
-        if self.current != Some(peer) {
-            self.current = Some(peer);
+        if self.current.map(|p| p.ip()) != Some(peer.ip()) {
             self.in_a_row = 0;
         }
+        self.current = Some(peer);
     }
 
     fn ended(&mut self, lasted: std::time::Duration) {
