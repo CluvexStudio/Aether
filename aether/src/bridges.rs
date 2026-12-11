@@ -368,7 +368,22 @@ fn ask(path: &Path) -> Option<Vec<String>> {
             });
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = cmd.spawn().ok()?;
+    #[cfg(windows)]
+    let _job_guard = {
+        use std::os::windows::io::AsRawHandle;
+        let guard = crate::psiphon::job_object::JobGuard::create();
+        if let Some(ref g) = guard {
+            let _ = g.assign(child.as_raw_handle());
+        }
+        guard
+    };
 
     let stdout = child.stdout.take()?;
     let (sender, receiver) = std::sync::mpsc::channel();

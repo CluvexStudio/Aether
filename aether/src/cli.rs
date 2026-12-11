@@ -379,6 +379,8 @@ Config files:
   --config <path>          base identity config path (default aether.toml)
   --wg-config <path>       identity config path for WireGuard
   --masque-config <path>   identity config path for MASQUE
+  --ephemeral              RAM-only zero-disk mode: never read or write config,
+                           identity, or lastconn files to disk
                            warp-in-warp adds a second identity of its own beside
                            the wireguard one, named <config>-secondary.toml
   --register <which>       register identities and exit, with no scan and no
@@ -537,6 +539,8 @@ Environment variables:
   AETHER_CONFIG                    --config
   AETHER_WG_CONFIG                 --wg-config
   AETHER_MASQUE_CONFIG             --masque-config
+  AETHER_EPHEMERAL                 1 for --ephemeral (zero-disk RAM-only mode)
+  AETHER_EXTRA_MASQUE_PINS         comma-separated backup SPKI SHA-256 hex pins
   AETHER_REGISTER                  --register
   AETHER_API_ADDRESS               --api-address
   AETHER_API_SNI                   --api-sni
@@ -737,6 +741,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--config" => set("AETHER_CONFIG", next_value!()),
             "--wg-config" => set("AETHER_WG_CONFIG", next_value!()),
             "--masque-config" => set("AETHER_MASQUE_CONFIG", next_value!()),
+            "--ephemeral" => set("AETHER_EPHEMERAL", "1"),
             "--register" => set("AETHER_REGISTER", next_value!()),
             "--api-address" => set("AETHER_API_ADDRESS", next_value!()),
             "--api-sni" => set("AETHER_API_SNI", next_value!()),

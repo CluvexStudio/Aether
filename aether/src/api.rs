@@ -306,19 +306,17 @@ pub async fn refresh_identity(identity: Identity) -> Identity {
     account::refresh_profile(identity).await
 }
 
-pub async fn attach_masque_cert(identity: Identity) -> Result<Identity> {
+pub async fn attach_masque_cert(mut identity: Identity) -> Result<Identity> {
     if identity.has_masque_credentials() && !account::masque_cert_expiring(identity.cert_issued_at)
     {
         return Ok(identity);
     }
 
     let enrollment = account::ensure_masque_enrolled(&identity).await?;
-    Ok(Identity {
-        cert_pem: enrollment.cert_pem,
-        key_pem: enrollment.key_pem,
-        cert_issued_at: enrollment.issued_at,
-        ..identity
-    })
+    identity.cert_pem = enrollment.cert_pem;
+    identity.key_pem = enrollment.key_pem;
+    identity.cert_issued_at = enrollment.issued_at;
+    Ok(identity)
 }
 
 pub async fn open_identity(path: &str, request: &ProvisionRequest) -> Result<Identity> {

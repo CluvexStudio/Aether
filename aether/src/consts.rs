@@ -18,7 +18,7 @@ pub const CONNECT_URI: &str = "https://cloudflareaccess.com";
 
 pub const ECH_PUBLIC_NAME: &str = "cloudflare-ech.com";
 
-pub const DEFAULT_MODEL: &str = "PC";
+pub const DEFAULT_MODEL: &str = "Android";
 pub const DEFAULT_LOCALE: &str = "en_US";
 
 pub const KEY_TYPE_MASQUE: &str = "secp256r1";

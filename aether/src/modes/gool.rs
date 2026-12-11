@@ -319,10 +319,8 @@ pub(crate) async fn run_gool_tunnel(
     if inner_identity.assigned_endpoint != inner_peer.ip().to_string()
         && env_value("AETHER_GOOL_INNER").is_none()
     {
-        let remembered = account::Identity {
-            assigned_endpoint: inner_peer.ip().to_string(),
-            ..inner_identity.clone()
-        };
+        let mut remembered = inner_identity.clone();
+        remembered.assigned_endpoint = inner_peer.ip().to_string();
         if config::save(inner_path, &remembered).is_ok() {
             log::info!(
                 "[+] gool remembers {} as its wireguard endpoint",

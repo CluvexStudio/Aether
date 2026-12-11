@@ -744,10 +744,134 @@ struct Notice {
     data: serde_json::Value,
 }
 
+#[cfg(windows)]
+pub(crate) mod job_object {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFO: u32 = 9;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<JobObjectBasicLimitInformation>() == 64);
+        assert!(size_of::<IoCounters>() == 48);
+        assert!(size_of::<JobObjectExtendedLimitInformation>() == 144);
+    };
+    #[cfg(target_pointer_width = "32")]
+    const _: () = {
+        assert!(size_of::<JobObjectBasicLimitInformation>() == 48);
+        assert!(size_of::<IoCounters>() == 48);
+        assert!(size_of::<JobObjectExtendedLimitInformation>() == 112);
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub(crate) struct JobGuard(*mut c_void);
+
+    // SAFETY: Win32 Job Object handles are process-global kernel objects safe to transfer across threads.
+    unsafe impl Send for JobGuard {}
+    // SAFETY: `JobGuard` only assigns processes via kernel-synchronized Win32 API and closes on `&mut self` drop.
+    unsafe impl Sync for JobGuard {}
+
+    impl JobGuard {
+        pub(crate) fn create() -> Option<Self> {
+            // SAFETY: Win32 `CreateJobObjectW` + `SetInformationJobObject` operate on a local zero-initialized
+            // `JobObjectExtendedLimitInformation` struct and close the handle on error.
+            unsafe {
+                let job = CreateJobObjectW(null(), null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+
+        pub(crate) fn assign(&self, process_handle: *mut c_void) -> bool {
+            if process_handle.is_null() || self.0.is_null() {
+                return false;
+            }
+            // SAFETY: `self.0` is a live Job Object handle owned by `JobGuard` and `process_handle` is non-null.
+            unsafe { AssignProcessToJobObject(self.0, process_handle) != 0 }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is uniquely owned by `JobGuard` and nulled immediately after closing.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+}
+
 pub struct Running {
     child: Child,
     pub socks: SocketAddr,
     pub http: Option<SocketAddr>,
+    #[cfg(windows)]
+    _job: Option<job_object::JobGuard>,
 }
 
 impl Running {
@@ -860,11 +984,24 @@ pub async fn start(
             Ok(())
         });
     }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     if let Some((key, value)) = ca_store_env() {
         log::info!("[*] psiphon trusts the ca store at {value}");
         command.env(key, value);
     }
     let mut child = command.spawn().map_err(PsiphonError::NotStarted)?;
+    #[cfg(windows)]
+    let _job = {
+        let guard = job_object::JobGuard::create();
+        if let (Some(ref g), Some(handle)) = (&guard, child.raw_handle()) {
+            let _ = g.assign(handle);
+        }
+        guard
+    };
 
     let notices = child.stderr.take().ok_or(PsiphonError::NoNotices)?;
 
@@ -958,7 +1095,13 @@ pub async fn start(
         }
     });
 
-    Ok(Running { child, socks, http })
+    Ok(Running {
+        child,
+        socks,
+        http,
+        #[cfg(windows)]
+        _job,
+    })
 }
 
 #[derive(Default)]
@@ -1744,5 +1887,13 @@ mod tests {
         assert!(http_listen_address().is_none());
 
         clear();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_creates_cleanly() {
+        let guard = job_object::JobGuard::create();
+        assert!(guard.is_some(), "Win32 Job Object creation should succeed");
+        drop(guard);
     }
 }

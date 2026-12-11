@@ -21,11 +21,23 @@ pub struct LastConnection {
 }
 
 pub fn load(path: &str) -> Option<LastConnection> {
+    if crate::config::ephemeral_enabled() {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     toml::from_str(&text).ok()
 }
 
 pub fn save(path: &str, peer: &str, profile: &str, carrier: &str) {
+    if crate::config::ephemeral_enabled() {
+        return;
+    }
+    let _ = crate::config::with_file_lock(std::path::Path::new(path), || {
+        save_unlocked(path, peer, profile, carrier);
+    });
+}
+
+fn save_unlocked(path: &str, peer: &str, profile: &str, carrier: &str) {
     let previous = load(path);
     let carried_over = previous
         .as_ref()
