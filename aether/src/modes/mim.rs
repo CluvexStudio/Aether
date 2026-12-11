@@ -173,6 +173,7 @@ async fn run_masque_in_masque(
             version_bait: true,
             startup: masque_startup_timeout(),
             label: "outer",
+            tun: None,
         },
     )
     .await?;
@@ -214,6 +215,7 @@ async fn run_masque_in_masque(
                 version_bait: false,
                 startup: mim_inner_startup(),
                 label: "inner",
+                tun: listeners.tun(),
             },
         )
         .await
@@ -235,6 +237,10 @@ async fn run_masque_in_masque(
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&inner.stack, &policy, "masque-in-masque").await?;
+
+    if let Some(ref tun_guard) = inner.tun_guard {
+        tun_guard.activate_routes(peer.ip())?;
+    }
 
     log::info!("[+] masque-in-masque ready: {peer} (outer) and {inner_peer} (inner)");
 
