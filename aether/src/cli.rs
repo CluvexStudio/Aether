@@ -258,6 +258,13 @@ WireGuard:
   --keepalive <n>          persistent keepalive interval in seconds (default 5)
   --no-profile-retry       don't retry other obfuscation profiles during scan
 
+DNS:
+  --dns accepts udp://ip[:port], tcp://ip[:port], tls://ip[:port][@sni=name] (DoT),
+  or https://host/dns-query[@address=ip][@sni=name] (DoH), in addition to plain IPs
+  --dns-strategy <mode>    prefer-v4 (default) | prefer-v6 | dual | v4-only | v6-only
+  --dns-no-cache           disable the in-memory TTL and negative DNS cache
+  --dns-no-stale           disable RFC 8767 serve-stale background refresh
+
 Tor:
   Three ways to use tor, all needing a build made with the tor feature:
   cargo build --release --features tor
@@ -374,6 +381,13 @@ Routing (which traffic goes where):
                              private              lan, loopback and cgnat space
                            block is checked first, then direct, otherwise the
                            tunnel is used
+
+Local DNS & Fake-IP:
+  --dns-listen <ip:port>   serve local UDP+TCP DNS queries through the tunnel with
+                           routing policy enforcement (off by default)
+  --dns-fakeip             reply to proxied A queries on --dns-listen with synthetic
+                           Fake-IPs (0ms lookup) and reverse-map back to domains
+  --dns-fakeip-cidr <cidr> IPv4 CIDR pool for --dns-fakeip (default 198.18.0.0/15)
 
 Config files:
   --config <path>          base identity config path (default aether.toml)
@@ -543,6 +557,9 @@ Environment variables:
   AETHER_API_HOST                  --api-host
   AETHER_PERF_PROFILE              --perf
   AETHER_LOG_LEVEL                 --log-level
+  AETHER_DNS_STRATEGY              --dns-strategy
+  AETHER_DNS_NO_CACHE              1 for --dns-no-cache
+  AETHER_DNS_NO_STALE              1 for --dns-no-stale
 
   AETHER_ROUTE_SNIFF               0 to stop reading the server name from the
                                    first bytes of a connection (on by default,
@@ -572,6 +589,9 @@ Environment variables:
                                    take to open (default 30)
   AETHER_REPROVISION               0 to stop replacing an identity Cloudflare has
                                    refused with a freshly registered one
+  AETHER_DNS_LISTEN                --dns-listen
+  AETHER_DNS_FAKEIP                1 for --dns-fakeip
+  AETHER_DNS_FAKEIP_CIDR           --dns-fakeip-cidr
   RUST_LOG                         standard rust log filter; overrides --log-level
 
 After startup the proxy is at the address --bind names, 127.0.0.1:1819 by
@@ -752,6 +772,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--route-block" => set("AETHER_ROUTE_BLOCK", next_value!()),
             "--route-direct" => set("AETHER_ROUTE_DIRECT", next_value!()),
             "--routes" => set("AETHER_ROUTES_FILE", next_value!()),
+            "--dns-strategy" => set("AETHER_DNS_STRATEGY", next_value!()),
+            "--dns-no-cache" => set("AETHER_DNS_NO_CACHE", "1"),
+            "--dns-no-stale" => set("AETHER_DNS_NO_STALE", "1"),
 
             "--tls-groups" => set("AETHER_TLS_GROUPS", next_value!()),
             "--tls-key-shares" => set("AETHER_TLS_KEY_SHARES", next_value!()),
@@ -774,6 +797,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--perf" => set("AETHER_PERF_PROFILE", next_value!()),
             "--log-level" => set("AETHER_LOG_LEVEL", next_value!()),
             "--verbose" => set("AETHER_LOG_LEVEL", "debug"),
+            "--dns-listen" => set("AETHER_DNS_LISTEN", next_value!()),
+            "--dns-fakeip" => set("AETHER_DNS_FAKEIP", "1"),
+            "--dns-fakeip-cidr" => set("AETHER_DNS_FAKEIP_CIDR", next_value!()),
 
             other => {
                 return Err(CliError::UnknownOption(other.to_string()).into());
