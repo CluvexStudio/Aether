@@ -254,6 +254,211 @@ impl Default for Fingerprint {
     }
 }
 
+pub fn load_os_roots(builder: &mut SslContextBuilder) -> usize {
+    #[cfg(windows)]
+    {
+        load_windows_root_store(builder)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::path::Path;
+
+        if let Ok(path) = std::env::var("SSL_CERT_FILE") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty()
+                && Path::new(trimmed).is_file()
+                && builder.set_ca_file(trimmed).is_ok()
+            {
+                return 1;
+            }
+        }
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-bundle.crt",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        ] {
+            if Path::new(path).is_file() && builder.set_ca_file(path).is_ok() {
+                return 1;
+            }
+        }
+        let mut loaded = 0usize;
+        if let Ok(dir) = std::env::var("SSL_CERT_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty()
+                && Path::new(trimmed).is_dir()
+                && builder
+                    .load_verify_locations(None, Some(Path::new(trimmed)))
+                    .is_ok()
+            {
+                loaded += 1;
+            }
+        }
+        for dir in [
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+        ] {
+            if Path::new(dir).is_dir()
+                && builder
+                    .load_verify_locations(None, Some(Path::new(dir)))
+                    .is_ok()
+            {
+                loaded += 1;
+            }
+        }
+        if loaded > 0 {
+            return loaded;
+        }
+        if Path::new("/etc/ssl/certs").is_dir() && builder.set_default_verify_paths().is_ok() {
+            return 1;
+        }
+        0
+    }
+}
+
+#[cfg(windows)]
+fn cached_windows_root_ders() -> &'static [Vec<u8>] {
+    use std::sync::OnceLock;
+
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10 as *const c_void;
+    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 0x0001_0000;
+    const CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000;
+    const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
+    const SERVER_AUTH_OID: &str = "1.3.6.1.5.5.7.3.1";
+    const ANY_EKU_OID: &str = "2.5.29.37.0";
+
+    #[repr(C)]
+    struct CertContext {
+        encoding_type: u32,
+        cert_encoded: *const u8,
+        cert_encoded_len: u32,
+        cert_info: *mut c_void,
+        cert_store: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CertEnhKeyUsage {
+        c_usage_identifier: u32,
+        rgpsz_usage_identifier: *const *const c_char,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenStore(
+            store_provider: *const c_void,
+            encoding_type: u32,
+            crypt_prov: usize,
+            flags: u32,
+            para: *const c_void,
+        ) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            store: *mut c_void,
+            prev: *const CertContext,
+        ) -> *const CertContext;
+        fn CertGetEnhancedKeyUsage(
+            cert_context: *const CertContext,
+            flags: u32,
+            usage: *mut c_void,
+            usage_len: *mut u32,
+        ) -> i32;
+        fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+        fn SetLastError(err: u32);
+    }
+
+    unsafe fn allows_server_auth(ctx: *const CertContext) -> bool {
+        let mut needed: u32 = 0;
+        SetLastError(0);
+        if CertGetEnhancedKeyUsage(ctx, 0, ptr::null_mut(), &mut needed) == 0 {
+            return GetLastError() == CRYPT_E_NOT_FOUND;
+        }
+        if (needed as usize) < std::mem::size_of::<CertEnhKeyUsage>() {
+            return false;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        SetLastError(0);
+        if CertGetEnhancedKeyUsage(ctx, 0, buf.as_mut_ptr().cast(), &mut needed) == 0 {
+            return false;
+        }
+        let usage = &*(buf.as_ptr().cast::<CertEnhKeyUsage>());
+        if usage.c_usage_identifier == 0 {
+            return GetLastError() == CRYPT_E_NOT_FOUND;
+        }
+        if usage.rgpsz_usage_identifier.is_null() {
+            return false;
+        }
+        let oids = std::slice::from_raw_parts(
+            usage.rgpsz_usage_identifier,
+            usage.c_usage_identifier as usize,
+        );
+        oids.iter().any(|&oid_ptr| {
+            !oid_ptr.is_null()
+                && CStr::from_ptr(oid_ptr)
+                    .to_str()
+                    .is_ok_and(|oid| oid == SERVER_AUTH_OID || oid == ANY_EKU_OID)
+        })
+    }
+
+    static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+        let mut ders = Vec::new();
+        unsafe {
+            let store = CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG,
+                store_name.as_ptr().cast(),
+            );
+            if store.is_null() {
+                return ders;
+            }
+            let mut prev: *const CertContext = ptr::null();
+            loop {
+                let ctx = CertEnumCertificatesInStore(store, prev);
+                if ctx.is_null() {
+                    break;
+                }
+                let len = (*ctx).cert_encoded_len as usize;
+                if ((*ctx).encoding_type & X509_ASN_ENCODING) != 0
+                    && !(*ctx).cert_encoded.is_null()
+                    && len > 0
+                    && len < 65536
+                    && allows_server_auth(ctx)
+                {
+                    let der = std::slice::from_raw_parts((*ctx).cert_encoded, len);
+                    ders.push(der.to_vec());
+                }
+                prev = ctx;
+            }
+            let _ = CertCloseStore(store, 0);
+        }
+        ders
+    })
+}
+
+#[cfg(windows)]
+fn load_windows_root_store(builder: &mut SslContextBuilder) -> usize {
+    let mut loaded = 0usize;
+    let store = builder.cert_store_mut();
+    for der in cached_windows_root_ders() {
+        if let Ok(x509) = X509::from_der(der) {
+            if store.add_cert(x509).is_ok() {
+                loaded += 1;
+            }
+        }
+    }
+    loaded
+}
+
 /// The value of the environment variable `variable`, trimmed, unless it is not set or blank.
 fn listed(variable: &str) -> Option<String> {
     crate::settings::var(variable)
@@ -938,11 +1143,19 @@ pub struct TlsParams<'a> {
     pub expected_pins: &'a [consts::Pin],
 }
 
-fn verify_enabled() -> bool {
+pub(crate) fn verify_enabled() -> bool {
     verification_wanted(
         crate::settings::var("AETHER_TLS_VERIFY").ok().as_deref(),
         crate::settings::var("AETHER_TEAM").ok().as_deref(),
     )
+}
+
+pub(crate) fn insecure() -> bool {
+    crate::settings::flag("AETHER_INSECURE")
+}
+
+pub(crate) fn verify_web() -> bool {
+    verify_enabled() && !insecure()
 }
 
 fn verification_wanted(tls_verify: Option<&str>, team: Option<&str>) -> bool {
