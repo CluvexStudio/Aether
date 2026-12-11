@@ -67,7 +67,75 @@ pub async fn run() -> Result<()> {
     run_with(std::env::args().skip(1).collect()).await
 }
 
+pub(crate) fn init_rustls_ring() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+#[cfg(target_os = "android")]
+fn android_ca_certificates() -> &'static [reqwest::Certificate] {
+    use std::sync::OnceLock;
+    static CERTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+    CERTS.get_or_init(|| {
+        let mut out = Vec::new();
+        if let Ok(file) = std::env::var("SSL_CERT_FILE") {
+            if let Ok(bytes) = std::fs::read(file.trim()) {
+                if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes) {
+                    out.extend(certs);
+                }
+            }
+        }
+        let mut dirs: Vec<String> = Vec::new();
+        if let Ok(dir) = std::env::var("SSL_CERT_DIR") {
+            for part in dir.split(':') {
+                let t = part.trim();
+                if !t.is_empty() {
+                    dirs.push(t.to_string());
+                }
+            }
+        }
+        dirs.push("/apex/com.android.conscrypt/cacerts".to_string());
+        dirs.push("/system/etc/security/cacerts".to_string());
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let before = out.len();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes) {
+                        out.extend(certs);
+                    }
+                }
+            }
+            if out.len() > before {
+                break;
+            }
+        }
+        out
+    })
+}
+
+/// Returns a `reqwest::ClientBuilder` pre-configured with ring + Android OS CA certs so CLI/FFI
+/// callers on Android never panic inside `rustls-platform-verifier` when JNI is absent.
+pub(crate) fn reqwest_client_builder() -> reqwest::ClientBuilder {
+    init_rustls_ring();
+    let builder = reqwest::Client::builder();
+    #[cfg(target_os = "android")]
+    {
+        let certs = android_ca_certificates();
+        if !certs.is_empty() {
+            return builder.tls_certs_only(certs.iter().cloned());
+        }
+    }
+    builder
+}
+
 pub async fn run_with(args: Vec<String>) -> Result<()> {
+    init_rustls_ring();
     let _settings = crate::settings::fresh();
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
