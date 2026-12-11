@@ -1,7 +1,7 @@
 # The latest stable Rust, on Debian 12 (bookworm) like the image the binary runs in.
 FROM rust:bookworm AS builder
 
-ARG GO_VERSION=1.27.5
+ARG GO_VERSION=1.26.12
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
