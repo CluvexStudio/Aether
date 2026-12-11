@@ -28,6 +28,72 @@ pub enum QuicError {
 
 pub const MAX_DATAGRAM_SIZE: usize = 1350;
 pub const MIN_DATAGRAM_SIZE: usize = 1200;
+/// Cloudflare WARP 2026.9.x degraded uplink path MTU floor (1147..1199B).
+pub const MIN_DEGRADED_DATAGRAM_SIZE: usize = 1147;
+
+fn enable_ipv6_dontfrag(sock: &socket2::Socket) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let val: libc::c_int = libc::IP_PMTUDISC_DO;
+        // SAFETY: `sock` is a live IPv6 UDP socket and `val` is a valid `c_int` option value.
+        let _ = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+                (&val as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let val: libc::c_int = 1;
+        // SAFETY: `sock` is a live IPv6 UDP socket and `val` is a valid `c_int` option value.
+        let _ = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_DONTFRAG,
+                (&val as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_DONTFRAG: i32 = 14;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        }
+        let val: u32 = 1;
+        // SAFETY: `sock` is a live IPv6 Winsock UDP handle and `val` is a valid 4-byte DWORD option.
+        let _ = unsafe {
+            setsockopt(
+                sock.as_raw_socket() as usize,
+                IPPROTO_IPV6,
+                IPV6_DONTFRAG,
+                (&val as *const u32).cast::<u8>(),
+                std::mem::size_of::<u32>() as i32,
+            )
+        };
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        windows
+    )))]
+    {
+        let _ = sock;
+    }
+}
 
 fn net_queue() -> usize {
     crate::sysprofile::channel_capacity()
@@ -42,6 +108,9 @@ async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
     };
     let sock = Socket::new(domain, Type::DGRAM, None).map_err(AetherError::Io)?;
     sock.set_nonblocking(true).map_err(AetherError::Io)?;
+    if bind_addr.is_ipv6() {
+        enable_ipv6_dontfrag(&sock);
+    }
 
     let buf_size = crate::sysprofile::udp_socket_buf_bytes();
     let _ = sock.set_recv_buffer_size(buf_size);
@@ -83,7 +152,11 @@ pub struct TunnelConfig {
 impl TunnelConfig {
     pub fn datagram_budget(&self) -> usize {
         self.max_datagram
-            .clamp(MIN_DATAGRAM_SIZE, MAX_DATAGRAM_SIZE)
+            .clamp(MIN_DEGRADED_DATAGRAM_SIZE, MAX_DATAGRAM_SIZE)
+    }
+
+    pub fn quic_send_mtu(&self) -> usize {
+        self.datagram_budget().max(MIN_DATAGRAM_SIZE)
     }
 }
 
@@ -341,8 +414,21 @@ pub async fn run(
     })?;
 
     let datagram = cfg.datagram_budget();
-    config.set_max_send_udp_payload_size(datagram);
-    config.set_max_recv_udp_payload_size(datagram);
+    let quic_send_mtu = cfg.quic_send_mtu();
+    config.set_max_send_udp_payload_size(quic_send_mtu);
+    // Asymmetric MTU (WARP 2026.9.x parity): keep full downlink recv payload size even when
+    // uplink send MTU is degraded, unless caller explicitly overrides AETHER_QUIC_RECV_MTU.
+    let recv_mtu = crate::settings::var("AETHER_QUIC_RECV_MTU")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(MIN_DATAGRAM_SIZE, 1472))
+        .unwrap_or(MAX_DATAGRAM_SIZE);
+    config.set_max_recv_udp_payload_size(recv_mtu);
+    if datagram < MIN_DATAGRAM_SIZE {
+        log::warn!(
+            "[!] degraded uplink MTU ({datagram}B < {MIN_DATAGRAM_SIZE}B): preserving asymmetric downlink recv MTU ({recv_mtu}B)"
+        );
+    }
 
     let mut current_ech = cfg.ech_config_list.clone();
 
@@ -362,7 +448,7 @@ pub async fn run(
         noize::pre_handshake(sock.as_ref(), peer, &cfg.noize).await;
     }
 
-    flush(&mut conn, &sockets, datagram).await?;
+    flush(&mut conn, &sockets, quic_send_mtu).await?;
 
     let mut out_buf = vec![0u8; 65535];
     let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
@@ -531,7 +617,7 @@ pub async fn run(
             }
         }
 
-        flush(&mut conn, &sockets, datagram).await?;
+        flush(&mut conn, &sockets, quic_send_mtu).await?;
 
         // A handshake turned down for its ECH key is made again at once: the alert that
         // says so is final as soon as it is sent, and the connection need not drain first.
@@ -556,7 +642,7 @@ pub async fn run(
                 h3_conn = None;
                 req_stream = None;
                 capsules = CapsuleParser::new();
-                flush(&mut conn, &sockets, datagram).await?;
+                flush(&mut conn, &sockets, quic_send_mtu).await?;
                 continue;
             }
         }

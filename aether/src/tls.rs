@@ -808,6 +808,11 @@ unsafe fn decompressed(
     input_len: usize,
     decompress: fn(&[u8], &mut [u8]) -> bool,
 ) -> c_int {
+    // Cap RFC 8879 certificate decompression allocation to prevent memory-exhaustion bombs.
+    const MAX_DECOMPRESSED_CERT_BYTES: usize = 256 * 1024;
+    if len > MAX_DECOMPRESSED_CERT_BYTES {
+        return 0;
+    }
     let mut data: *mut u8 = ptr::null_mut();
     let buffer = unsafe { CRYPTO_BUFFER_alloc(&mut data, len) };
     if buffer.is_null() || (len > 0 && data.is_null()) {
@@ -1154,8 +1159,39 @@ pub(crate) fn insecure() -> bool {
     crate::settings::flag("AETHER_INSECURE")
 }
 
+/// Returns whether HTTPS calls to the WARP API / DoH endpoints verify server certificates
+/// against OS roots. Defaults to `true` (MitM protection on device registration/key enrollment)
+/// unless disabled via `--insecure`, `AETHER_TLS_VERIFY_API=0`, or `AETHER_TLS_VERIFY=0`.
 pub(crate) fn verify_web() -> bool {
-    verify_enabled() && !insecure()
+    if insecure() {
+        return false;
+    }
+    if let Ok(raw) = crate::settings::var("AETHER_TLS_VERIFY_API") {
+        if !raw.trim().is_empty() {
+            return crate::settings::is_truthy(&raw);
+        }
+    }
+    if let Ok(raw) = crate::settings::var("AETHER_TLS_VERIFY") {
+        if !raw.trim().is_empty() {
+            return crate::settings::is_truthy(&raw);
+        }
+    }
+    true
+}
+
+/// Appends an actionable hint when TLS verification failures look like system clock skew.
+pub(crate) fn clock_skew_hint(err_msg: &str) -> &'static str {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("not_yet_valid")
+        || lower.contains("not yet valid")
+        || lower.contains("has_expired")
+        || lower.contains("has expired")
+        || lower.contains("certificate_verify_failed")
+    {
+        " (check system clock / UTC time if this persists)"
+    } else {
+        ""
+    }
 }
 
 fn verification_wanted(tls_verify: Option<&str>, team: Option<&str>) -> bool {
@@ -3504,5 +3540,31 @@ pub(crate) mod client_hello {
             parse(&record)
         });
         (address, caught)
+    }
+}
+
+#[cfg(test)]
+mod web_verify_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn web_tls_verify_defaults_on_and_clock_skew_hint_matches() {
+        let _options = hold_options().await;
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
+        crate::settings::remove("AETHER_TLS_VERIFY");
+        crate::settings::remove("AETHER_INSECURE");
+        assert!(verify_web());
+
+        crate::settings::set("AETHER_TLS_VERIFY_API", "0");
+        assert!(!verify_web());
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
+
+        crate::settings::set("AETHER_INSECURE", "1");
+        assert!(!verify_web());
+        crate::settings::remove("AETHER_INSECURE");
+
+        assert!(clock_skew_hint("certificate has expired").contains("clock"));
+        assert!(clock_skew_hint("certificate is not yet valid").contains("clock"));
+        assert_eq!(clock_skew_hint("connection reset"), "");
     }
 }

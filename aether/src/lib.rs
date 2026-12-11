@@ -67,7 +67,19 @@ pub async fn run() -> Result<()> {
     run_with(std::env::args().skip(1).collect()).await
 }
 
+fn harden_process_dumpable() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // Prevent unprivileged ptrace / core dumps from leaking WARP/MASQUE private keys in RAM.
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is a standard Linux process-attribute syscall.
+        unsafe {
+            let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
+}
+
 pub async fn run_with(args: Vec<String>) -> Result<()> {
+    harden_process_dumpable();
     let _settings = crate::settings::fresh();
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());

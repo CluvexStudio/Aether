@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use octets::{Octets, OctetsMut};
 use quiche::h3;
@@ -338,6 +338,61 @@ pub fn build_dns_probe_packet(src: Ipv4Addr) -> Vec<u8> {
     pkt
 }
 
+/// Builds an IPv6 UDP DNS probe packet targeting Cloudflare DNS (`2606:4700:4700::1111:53`)
+/// with a mandatory RFC 8200 IPv6 pseudo-header UDP checksum, for IPv6-only tunnel validation.
+pub fn build_dns_probe_packet_v6(src: Ipv6Addr) -> Vec<u8> {
+    let dns = crate::dns::probe_query();
+    let dst = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+    let udp_len = 8 + dns.len();
+    let mut pkt = Vec::with_capacity(40 + udp_len);
+
+    pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+    pkt.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt.push(17);
+    pkt.push(64);
+    pkt.extend_from_slice(&src.octets());
+    pkt.extend_from_slice(&dst.octets());
+
+    let sport: u16 = rand::rng().random_range(20000..60000);
+    pkt.extend_from_slice(&sport.to_be_bytes());
+    pkt.extend_from_slice(&53u16.to_be_bytes());
+    pkt.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt.extend_from_slice(&[0x00, 0x00]);
+    pkt.extend_from_slice(&dns);
+
+    let udp_csum = udp_ipv6_checksum(src, dst, &pkt[40..]);
+    pkt[46..48].copy_from_slice(&udp_csum.to_be_bytes());
+    pkt
+}
+
+fn udp_ipv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, udp_segment: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for seg in src.segments().into_iter().chain(dst.segments()) {
+        sum += seg as u32;
+    }
+    let len_bytes = (udp_segment.len() as u32).to_be_bytes();
+    sum += u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as u32;
+    sum += u16::from_be_bytes([len_bytes[2], len_bytes[3]]) as u32;
+    sum += 17u32;
+    let mut i = 0;
+    while i + 1 < udp_segment.len() {
+        sum += u16::from_be_bytes([udp_segment[i], udp_segment[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < udp_segment.len() {
+        sum += (udp_segment[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let res = !(sum as u16);
+    if res == 0 {
+        0xffff
+    } else {
+        res
+    }
+}
+
 fn ipv4_header_checksum(header: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut i = 0;
@@ -447,5 +502,22 @@ mod tests {
             .expect("h3 decoding")
             .expect("payload");
         assert_eq!(decoded, packet);
+    }
+
+    #[test]
+    fn dns_probe_packet_v6_targets_cloudflare_with_valid_rfc8200_udp_checksum() {
+        let src: Ipv6Addr = "2606:4700:110:8a36::1".parse().unwrap();
+        let dst: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let pkt = build_dns_probe_packet_v6(src);
+        assert!(pkt.len() > 48);
+        assert_eq!(pkt[0] >> 4, 6);
+        assert_eq!(pkt[6], 17);
+        assert_eq!(&pkt[8..24], &src.octets());
+        assert_eq!(&pkt[24..40], &dst.octets());
+        assert_eq!(u16::from_be_bytes([pkt[42], pkt[43]]), 53);
+        let udp_csum = u16::from_be_bytes([pkt[46], pkt[47]]);
+        assert_ne!(udp_csum, 0);
+        // Verifying over segment with checksum included yields 0xffff (mapped back to 0xffff by udp_ipv6_checksum).
+        assert_eq!(udp_ipv6_checksum(src, dst, &pkt[40..]), 0xffff);
     }
 }

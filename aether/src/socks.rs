@@ -199,16 +199,99 @@ pub fn dialable(bound: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Rejects browser-originated cross-origin HTTP proxy requests (DNS rebinding / CSRF) on
+/// non-CONNECT methods by checking for `Origin:` or `Sec-Fetch-Site:` headers.
+fn is_browser_cross_origin_http_proxy_request(head: &str) -> bool {
+    let mut lines = head.lines();
+    let first = lines.next().unwrap_or_default().trim_start();
+    if first
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"connect "))
+    {
+        return false;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, _)) = trimmed.split_once(':') {
+            let key = name.trim();
+            if key.eq_ignore_ascii_case("origin") || key.eq_ignore_ascii_case("sec-fetch-site") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const MAX_UDP_SESSIONS_PER_CLIENT: usize = 64;
+const MAX_UDP_TRACKED_CLIENTS: usize = 1024;
+static UDP_SESSION_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>,
+> = std::sync::OnceLock::new();
+
+struct UdpSessionPermit(IpAddr);
+
+impl Drop for UdpSessionPermit {
+    fn drop(&mut self) {
+        let map = UDP_SESSION_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn acquire_udp_session(peer: IpAddr) -> Option<UdpSessionPermit> {
+    let map = UDP_SESSION_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let current = guard.get(&peer).copied().unwrap_or(0);
+    if current >= MAX_UDP_SESSIONS_PER_CLIENT {
+        return None;
+    }
+    if current == 0 && guard.len() >= MAX_UDP_TRACKED_CLIENTS {
+        return None;
+    }
+    guard.insert(peer, current + 1);
+    Some(UdpSessionPermit(peer))
+}
+
 /// Binds the `kind` of listener on `listen`, which the option `flag` sets, as the hint of a failed
-/// bind says.
+/// bind says. When binding `[::]`, enables dual-stack (`IPV6_V6ONLY = false`) so IPv4 loopback
+/// and LAN clients connect seamlessly on Windows and BSD/macOS.
 pub async fn bind_listener(kind: &str, listen: SocketAddr, flag: &str) -> Result<TcpListener> {
-    TcpListener::bind(listen).await.map_err(|error| {
+    let map_err = |error: std::io::Error| {
         AetherError::from(SocksError::Bind {
             kind: kind.to_string(),
             listen,
             reason: format!("{error}{}", bind_hint(&error, flag)),
         })
-    })
+    };
+    if matches!(listen, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .map_err(&map_err)?;
+        let _ = sock.set_only_v6(false);
+        #[cfg(not(windows))]
+        let _ = sock.set_reuse_address(true);
+        sock.set_nonblocking(true).map_err(&map_err)?;
+        sock.bind(&listen.into()).map_err(&map_err)?;
+        sock.listen(1024).map_err(&map_err)?;
+        return TcpListener::from_std(sock.into()).map_err(map_err);
+    }
+    TcpListener::bind(listen).await.map_err(map_err)
 }
 
 fn bind_hint(error: &std::io::Error, flag: &str) -> String {
@@ -1087,6 +1170,14 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let control_peer = sock.peer_addr()?;
+    let Some(_udp_permit) = acquire_udp_session(control_peer.ip()) else {
+        log::warn!(
+            "[-] socks5 udp associate rejected for {}: reached max {MAX_UDP_SESSIONS_PER_CLIENT} concurrent sessions",
+            control_peer.ip()
+        );
+        let _ = reply(&mut sock, 0x01).await;
+        return Ok(());
+    };
     let expected_ip = expected_udp_source(control_peer, &requested);
     let bind_ip = sock.local_addr()?.ip();
 
@@ -1564,6 +1655,14 @@ async fn handle_udp_associate(
     _requested_port: u16,
 ) -> Result<()> {
     let control_peer = sock.peer_addr()?;
+    let Some(_udp_permit) = acquire_udp_session(control_peer.ip()) else {
+        log::warn!(
+            "[-] socks5 udp associate rejected for {}: reached max {MAX_UDP_SESSIONS_PER_CLIENT} concurrent sessions",
+            control_peer.ip()
+        );
+        let _ = reply(&mut sock, 0x01).await;
+        return Ok(());
+    };
     let expected_ip = expected_udp_source(control_peer, &requested);
 
     let relay = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
@@ -2678,6 +2777,14 @@ where
             AetherError::Other("the client did not send a request head in time".into())
         })??;
     let text = String::from_utf8_lossy(&head).to_string();
+    if is_browser_cross_origin_http_proxy_request(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "rejected browser cross-origin request on HTTP proxy (Origin/Sec-Fetch-Site)".into(),
+        ));
+    }
     let first_line = text.lines().next().unwrap_or_default();
 
     let request = match parse_request_line(first_line) {
@@ -2911,6 +3018,14 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
             AetherError::Other("the client did not send a request head in time".into())
         })??;
     let text = String::from_utf8_lossy(&head).to_string();
+    if is_browser_cross_origin_http_proxy_request(&text) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(AetherError::Other(
+            "rejected browser cross-origin request on HTTP proxy (Origin/Sec-Fetch-Site)".into(),
+        ));
+    }
     let first_line = text.lines().next().unwrap_or_default();
 
     let request = match parse_request_line(first_line) {
@@ -3292,5 +3407,30 @@ mod sniff_route_tests {
         crate::settings::set("AETHER_ROUTE_SNIFF", "1");
         assert!(sniff_enabled());
         crate::settings::remove("AETHER_ROUTE_SNIFF");
+    }
+
+    #[test]
+    fn dns_rebinding_origin_guard_and_udp_session_cap() {
+        assert!(is_browser_cross_origin_http_proxy_request(
+            "GET http://127.0.0.1/admin HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n"
+        ));
+        assert!(is_browser_cross_origin_http_proxy_request(
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+        ));
+        assert!(!is_browser_cross_origin_http_proxy_request(
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/8.0\r\n\r\n"
+        ));
+        assert!(!is_browser_cross_origin_http_proxy_request(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nOrigin: https://evil.example\r\n\r\n"
+        ));
+
+        let peer: IpAddr = "198.51.100.77".parse().unwrap();
+        let mut permits = Vec::new();
+        for _ in 0..MAX_UDP_SESSIONS_PER_CLIENT {
+            permits.push(acquire_udp_session(peer).expect("within per-client cap"));
+        }
+        assert!(acquire_udp_session(peer).is_none());
+        permits.pop();
+        assert!(acquire_udp_session(peer).is_some());
     }
 }

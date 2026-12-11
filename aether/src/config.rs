@@ -266,6 +266,60 @@ fn write_private(path: &str, contents: &str) -> Result<()> {
     write_private_file(Path::new(path), contents).map_err(Into::into)
 }
 
+/// Guards privileged execution of external helper binaries (Psiphon / Tor PTs) on Unix:
+/// when Aether runs as root (`euid == 0`), refuses to spawn helper binaries that are not
+/// root-owned or that are group/world-writable (or sit inside a group/world-writable directory).
+pub(crate) fn verify_elevated_exec_safe(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid()` is a read-only POSIX syscall with no pointer preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return Ok(());
+        }
+        let canon = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&canon)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("helper '{}' is not a regular file", canon.display()),
+            ));
+        }
+        if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to execute non-root or group/world-writable helper '{}' as root (uid={}, mode={:o})",
+                    canon.display(),
+                    meta.uid(),
+                    meta.mode() & 0o7777
+                ),
+            ));
+        }
+        if let Some(parent) = canon.parent() {
+            if let Ok(pmeta) = std::fs::metadata(parent) {
+                let pmode = pmeta.mode();
+                let world_writable_no_sticky = (pmode & 0o002) != 0 && (pmode & 0o1000) == 0;
+                if pmeta.uid() != 0 || (pmode & 0o020) != 0 || world_writable_no_sticky {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to execute helper '{}' from writable/non-root directory '{}' as root",
+                            canon.display(),
+                            parent.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn restrict_windows_acl_handle(handle: *mut std::ffi::c_void) -> std::io::Result<()> {
     use std::ffi::c_void;
