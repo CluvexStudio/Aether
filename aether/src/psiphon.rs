@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -861,7 +860,7 @@ pub async fn start(
     let mut socks_port: Option<u16> = None;
     let mut http_port: Option<u16> = None;
     let mut tunnelled = false;
-    let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(3);
+    let mut early_output = EarlyOutput::default();
 
     let deadline = tokio::time::Instant::now() + ready_timeout();
 
@@ -874,10 +873,7 @@ pub async fn start(
                     .await
                     .ok()
                     .and_then(|r| r.ok());
-                let detail = format_early_exit_detail(status, &stderr_tail);
-                if !detail.is_empty() {
-                    log::warn!("[-] psiphon exited before ready{detail}");
-                }
+                let detail = format_early_exit_detail(status, &early_output.lines());
                 return Err(PsiphonError::StoppedBeforeReady { detail }.into());
             }
             Ok(Ok(Some(line))) => line,
@@ -887,14 +883,7 @@ pub async fn start(
             Ok(notice) => notice,
             Err(_) => {
                 log::debug!("[psiphon] {line}");
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    if stderr_tail.len() == 3 {
-                        stderr_tail.pop_front();
-                    }
-                    let capped: String = trimmed.chars().take(240).collect();
-                    stderr_tail.push_back(capped);
-                }
+                early_output.note(&line);
                 continue;
             }
         };
@@ -951,17 +940,42 @@ pub async fn start(
     Ok(Running { child, socks, http })
 }
 
-fn format_early_exit_detail(
-    status: Option<std::process::ExitStatus>,
-    stderr_tail: &VecDeque<String>,
-) -> String {
+#[derive(Default)]
+struct EarlyOutput {
+    first: Vec<String>,
+    last: Option<String>,
+}
+
+impl EarlyOutput {
+    fn note(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let capped: String = line.chars().take(240).collect();
+        if self.first.len() < 2 {
+            self.first.push(capped);
+        } else {
+            self.last = Some(capped);
+        }
+    }
+
+    fn lines(&self) -> Vec<&str> {
+        self.first
+            .iter()
+            .map(String::as_str)
+            .chain(self.last.as_deref())
+            .collect()
+    }
+}
+
+fn format_early_exit_detail(status: Option<std::process::ExitStatus>, lines: &[&str]) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(s) = status {
         parts.push(s.to_string());
     }
-    if !stderr_tail.is_empty() {
-        let joined: Vec<&str> = stderr_tail.iter().map(String::as_str).collect();
-        parts.push(joined.join(" | "));
+    if !lines.is_empty() {
+        parts.push(lines.join(" | "));
     }
     if parts.is_empty() {
         String::new()
@@ -1662,14 +1676,13 @@ mod tests {
 
     #[test]
     fn early_exit_detail_surfaces_stderr_lines_and_handles_empty() {
-        let mut tail = VecDeque::new();
-        assert_eq!(format_early_exit_detail(None, &tail), "");
+        assert_eq!(format_early_exit_detail(None, &[]), "");
 
-        tail.push_back(
-            r#"error: "/data/data/com.termux/files/usr/bin/pt/psiphon-tunnel-core" has unexpected e_type: 2"#
-                .to_string(),
+        let mut output = EarlyOutput::default();
+        output.note(
+            r#"error: "/data/data/com.termux/files/usr/bin/pt/psiphon-tunnel-core" has unexpected e_type: 2"#,
         );
-        let detail = format_early_exit_detail(None, &tail);
+        let detail = format_early_exit_detail(None, &output.lines());
         assert!(detail.contains("unexpected e_type: 2"), "{detail}");
         let err = PsiphonError::StoppedBeforeReady { detail };
         assert!(
