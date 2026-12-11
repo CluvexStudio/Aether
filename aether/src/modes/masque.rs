@@ -354,7 +354,8 @@ impl GatewayStrikes {
 pub(crate) struct MasqueHop {
     pub(crate) stack: netstack::StackHandle,
     pub(crate) exit: TunnelExit,
-    _ctrl: tokio::sync::mpsc::Sender<quic::Control>,
+    pub(crate) ctrl: tokio::sync::mpsc::Sender<quic::Control>,
+    pub(crate) tun_guard: Option<crate::tun::TunAttachGuard>,
     _guard: TaskGuard,
 }
 
@@ -368,6 +369,7 @@ pub(crate) struct Hop<'a> {
     pub(crate) version_bait: bool,
     pub(crate) startup: std::time::Duration,
     pub(crate) label: &'a str,
+    pub(crate) tun: Option<&'a crate::tun::TunRuntime>,
 }
 
 pub(crate) async fn establish_masque(
@@ -384,6 +386,7 @@ pub(crate) async fn establish_masque(
         version_bait,
         startup,
         label,
+        tun,
     } = hop;
     let sni = quic::masque_sni()?;
     let (chans, internals) = quic::channels();
@@ -393,6 +396,17 @@ pub(crate) async fn establish_masque(
         ctrl_tx,
     } = chans;
 
+    let (outbound_tx, inbound_rx, tun_guard) = match tun {
+        Some(rt) => {
+            let v4 = identity.local_ipv4().ok();
+            let v6 = identity.ipv6.split('/').next().and_then(|s| s.parse().ok());
+            let (ns_out, ns_in, guard) = rt.attach(outbound_tx, inbound_rx, v4, v6);
+            (ns_out, ns_in, Some(guard))
+        }
+        None => (outbound_tx, inbound_rx, None),
+    };
+    let tun_addr_updater = tun_guard.as_ref().map(crate::tun::TunAttachGuard::addr_updater);
+
     let stack = netstack::spawn(&identity.ipv4, &identity.ipv6, mtu, inbound_rx, outbound_tx)?;
 
     let mut guard = TaskGuard::new();
@@ -401,6 +415,9 @@ pub(crate) async fn establish_masque(
     let bridge_stack = stack.clone();
     let bridge_task = tokio::spawn(async move {
         while let Some(a) = addr_rx.recv().await {
+            if let Some(ref updater) = tun_addr_updater {
+                updater.set(a.ip);
+            }
             let res = match a.ip {
                 IpAddr::V4(v4) => bridge_stack.set_addrs(Some((v4, a.prefix)), None).await,
                 IpAddr::V6(v6) => bridge_stack.set_addrs(None, Some((v6, a.prefix))).await,
@@ -490,7 +507,8 @@ pub(crate) async fn establish_masque(
     Ok(MasqueHop {
         stack,
         exit: tunnel_task,
-        _ctrl: ctrl_tx,
+        ctrl: ctrl_tx,
+        tun_guard,
         _guard: guard,
     })
 }
@@ -517,12 +535,47 @@ pub(crate) async fn run_masque_tunnel(
             version_bait: true,
             startup: masque_startup_timeout(),
             label: "masque",
+            tun: listeners.tun(),
         },
     )
     .await?;
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&hop.stack, &policy, "masque").await?;
+
+    if let Some(ref tun_guard) = hop.tun_guard {
+        tun_guard.activate_routes(dial.ip())?;
+    }
+
+    let mut _netmon_guard = TaskGuard::new();
+    let (mut net_rx, net_abort) = crate::tun::spawn_net_monitor_for(
+        std::time::Duration::from_secs(3),
+        Some(dial.ip()),
+    );
+    _netmon_guard.push(net_abort);
+    let ctrl = hop.ctrl.clone();
+    let dial_ip = dial.ip();
+    let migrate_task = tokio::spawn(async move {
+        while net_rx.changed().await.is_ok() {
+            if net_rx.borrow().is_offline() {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if crate::tun::local_egress_snapshot_for(Some(dial_ip)).is_offline() {
+                    log::warn!(
+                        "[-] local network offline (no default route); closing tunnel to wait for link"
+                    );
+                    let _ = ctrl.send(quic::Control::Close).await;
+                    break;
+                }
+            }
+            if !h2 {
+                if ctrl.send(quic::Control::Migrate).await.is_err() {
+                    break;
+                }
+                log::info!("[*] triggered QUIC path migration after network change");
+            }
+        }
+    });
+    _netmon_guard.push(migrate_task.abort_handle());
 
     let tunnel_result = tokio::select! {
         result = &mut hop.exit => result,
@@ -755,6 +808,7 @@ mod tests {
                                     version_bait: false,
                                     startup,
                                     label: "test",
+                                    tun: None,
                                 },
                             );
                             let _ = hop.await;
@@ -870,6 +924,7 @@ mod tests {
                     version_bait: false,
                     startup,
                     label: "test",
+                    tun: None,
                 },
             );
             let _ = hop.await;

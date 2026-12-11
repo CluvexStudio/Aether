@@ -164,20 +164,32 @@ async fn run_warp_in_warp(
     let mut tasks = TaskGuard::new();
 
     log::info!("[*] establishing outer WARP tunnel to {peer}...");
-    let (outer_stack, mut outer_exit) =
-        establish_wg(&primary, peer, TUNNEL_MTU, true, 5, "outer").await?;
+    let (outer_stack, mut outer_exit, _) =
+        establish_wg(&primary, peer, TUNNEL_MTU, true, 5, "outer", None).await?;
     tasks.push(outer_exit.abort_handle());
 
     let (forwarder, _forwarder_guard) = spawn_udp_forwarder(&outer_stack, inner_peer).await?;
     log::info!("[+] inner endpoint {inner_peer} tunneled through outer warp via {forwarder}");
 
     log::info!("[*] establishing inner WARP tunnel (warp-in-warp)...");
-    let (inner_stack, mut inner_exit) =
-        establish_wg(&secondary, forwarder, INNER_MTU, false, 20, "inner").await?;
+    let (inner_stack, mut inner_exit, _tun_guard) = establish_wg(
+        &secondary,
+        forwarder,
+        INNER_MTU,
+        false,
+        20,
+        "inner",
+        listeners.tun(),
+    )
+    .await?;
     tasks.push(inner_exit.abort_handle());
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&inner_stack, &policy, "warp-in-warp").await?;
+
+    if let Some(ref tun_guard) = _tun_guard {
+        tun_guard.activate_routes(peer.ip())?;
+    }
 
     #[derive(PartialEq)]
     enum Winner {
@@ -288,6 +300,7 @@ pub(crate) async fn run_gool_tunnel(
             version_bait: true,
             startup: masque_startup_timeout(),
             label: "outer",
+            tun: None,
         },
     )
     .await?;
@@ -301,7 +314,17 @@ pub(crate) async fn run_gool_tunnel(
         let (forwarder, forwarder_guard) = spawn_udp_forwarder(&outer.stack, inner_peer).await?;
         log::info!("[*] wireguard to {inner_peer} rides inside the masque tunnel via {forwarder}");
         for attempt in 1..=GOOL_INNER_ATTEMPTS {
-            match establish_wg(&inner_identity, forwarder, INNER_MTU, false, 25, "inner").await {
+            match establish_wg(
+                &inner_identity,
+                forwarder,
+                INNER_MTU,
+                false,
+                25,
+                "inner",
+                listeners.tun(),
+            )
+            .await
+            {
                 Ok(hop) => {
                     established = Some((inner_peer, hop, forwarder_guard));
                     break 'peers;
@@ -313,7 +336,9 @@ pub(crate) async fn run_gool_tunnel(
             }
         }
     }
-    let Some((inner_peer, (inner_stack, mut inner_exit), _forwarder_guard)) = established else {
+    let Some((inner_peer, (inner_stack, mut inner_exit, _tun_guard), _forwarder_guard)) =
+        established
+    else {
         return Err(last_error);
     };
     if inner_identity.assigned_endpoint != inner_peer.ip().to_string()
@@ -333,6 +358,10 @@ pub(crate) async fn run_gool_tunnel(
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&inner_stack, &policy, "gool").await?;
+
+    if let Some(ref tun_guard) = _tun_guard {
+        tun_guard.activate_routes(dial.ip())?;
+    }
 
     log::info!("[+] gool ready: masque {peer} carries wireguard {inner_peer}");
 
