@@ -29,6 +29,8 @@ pub enum CliError {
     UnknownRegistration(String),
     #[error("--tor-reverse and --psiphon-reverse both want to carry the registration; pick one")]
     TwoRegistrationCarriers,
+    #[error("--fragment-mode takes tcp, tls, or oob, not '{0}'")]
+    UnknownFragmentMode(String),
 }
 
 const USAGE: &str = "\
@@ -159,12 +161,14 @@ MASQUE transport:
   --startup-secs <n>       total MASQUE startup deadline (default 30)
   --reconnect-secs <n>     delay before reconnecting after a tunnel drop (default 2)
   --dns <list>             resolvers used inside the tunnel (default 1.1.1.1,1.0.0.1)
-  --fragment               fragment the TLS ClientHello on the HTTP/2 transport
-                           and on the calls to the WARP API, whatever the
-                           transport (off by default; it helps where a
-                           firewall resets a whole ClientHello whose SNI ends
-                           in cloudflareclient.com, as Iran's does)
-  --fragment-size <n|a-b>  fragment chunk size in bytes (default 8-16)
+  --fragment               fragment the TLS ClientHello on the HTTP/2 transport,
+                           WARP API calls, and DoH ECH lookups (off by default;
+                           uses single-record TCP byte-1 + SNI split)
+  --fragment-mode <m>      fragmentation mode: tcp (default), tls, or oob
+  --fragment-tcp           alias for --fragment-mode tcp
+  --fragment-sni           split at the SNI midpoint (default on with --fragment)
+  --no-fragment-sni        disable SNI midpoint splitting
+  --fragment-size <n|a-b>  fragment chunk size in bytes (default 8-16 tcp, 64-128 tls)
   --fragment-delay <n|a-b> delay between fragments in ms (default 2-10)
 
 TLS:
@@ -498,6 +502,9 @@ Environment variables:
   AETHER_WG_RECONNECT_SECS         --reconnect-secs, WireGuard side
   AETHER_DNS                       --dns
   AETHER_MASQUE_H2_FRAGMENT        --fragment (default off)
+  AETHER_MASQUE_H2_FRAGMENT_MODE   --fragment-mode (tcp, tls, or oob; default tcp)
+  AETHER_MASQUE_H2_FRAGMENT_SNI    --fragment-sni / 0 for --no-fragment-sni
+  AETHER_MASQUE_H2_FRAGMENT_HEADER 0 to skip 1-byte TCP header split (split at SNI only)
   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
   AETHER_MASQUE_SNI                --masque-sni
@@ -728,6 +735,27 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             }
             "--dns" => set("AETHER_DNS", next_value!()),
             "--fragment" => set("AETHER_MASQUE_H2_FRAGMENT", "1"),
+            "--fragment-mode" => {
+                let raw = next_value!();
+                let mode = raw.trim();
+                if !mode.eq_ignore_ascii_case("tls")
+                    && !mode.eq_ignore_ascii_case("tcp")
+                    && !mode.eq_ignore_ascii_case("oob")
+                {
+                    return Err(CliError::UnknownFragmentMode(raw.clone()).into());
+                }
+                set("AETHER_MASQUE_H2_FRAGMENT", "1");
+                set("AETHER_MASQUE_H2_FRAGMENT_MODE", mode);
+            }
+            "--fragment-tcp" => {
+                set("AETHER_MASQUE_H2_FRAGMENT", "1");
+                set("AETHER_MASQUE_H2_FRAGMENT_MODE", "tcp");
+            }
+            "--fragment-sni" => {
+                set("AETHER_MASQUE_H2_FRAGMENT", "1");
+                set("AETHER_MASQUE_H2_FRAGMENT_SNI", "1");
+            }
+            "--no-fragment-sni" => set("AETHER_MASQUE_H2_FRAGMENT_SNI", "0"),
             "--fragment-size" => set("AETHER_MASQUE_H2_FRAGMENT_SIZE", next_value!()),
             "--fragment-delay" => set("AETHER_MASQUE_H2_FRAGMENT_DELAY", next_value!()),
 

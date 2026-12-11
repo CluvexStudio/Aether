@@ -149,6 +149,7 @@ pub async fn masque_http_ping(p: &MasquePingParams, timeout: Duration) -> Result
                 pin_endpoint: true,
                 expected_pins: crate::consts::MASQUE_PINS,
                 ech_config_list: p.ech_config_list.clone(),
+                fragment: true,
             };
             AbortGuard(tokio::spawn(masque_h2::run(
                 h2cfg,

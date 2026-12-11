@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use boring::pkey::PKey;
@@ -19,7 +20,7 @@ pub enum H2Error {
     #[error("h2 verify timeout")]
     VerifyTimeout,
 }
-use crate::fragment::{FragmentConfig, FragmentingStream};
+use crate::fragment::{FragmentConfig, FragmentMode, TcpFragmentStream};
 use crate::masque::{self, Capsule, CapsuleParser};
 use crate::quic::{AssignedAddr, Control, Internals};
 use crate::tls;
@@ -42,6 +43,20 @@ const H2_SEND_BATCH_BYTES: usize = 32 * 1024;
 /// How long the tunnel waits, on a clean shutdown, for the send task to put the
 /// closing frame on the wire.
 const SENDER_CLOSE_GRACE: Duration = Duration::from_millis(250);
+
+/// Per-stage TCP dial and TLS handshake bounds so a DPI silent drop advances
+/// to the next fragmentation stage instead of waiting for OS SYN/TLS timeouts.
+const H2_STAGE_DIAL_TIMEOUT: Duration = Duration::from_secs(4);
+const H2_STAGE_TLS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Remembers the last TLS fragmentation fallback stage that bypassed on-path DPI
+/// so subsequent connections, pool slots, and reconnects skip repeated stage-0 RSTs.
+static LEARNED_FRAGMENT_STAGE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_learned_fragment_stage() {
+    LEARNED_FRAGMENT_STAGE.store(0, Ordering::Relaxed);
+}
 
 /// Whether a handshake that failed with `message` was turned down for its
 /// ECHConfigList, which BoringSSL reports as ECH_REJECTED once the handshake that
@@ -97,6 +112,7 @@ pub struct H2TunnelConfig {
     /// The ECHConfigList the handshake offers: the session's, see `tls::session_ech`, or
     /// none, as on the inner hop of masque-in-masque, which rides inside the outer one.
     pub ech_config_list: Option<Vec<u8>>,
+    pub fragment: bool,
 }
 
 fn log_or_debug(quiet: bool, msg: String) {
@@ -202,6 +218,29 @@ pub async fn dial(peer: std::net::SocketAddr) -> Result<TcpStream> {
     }
 }
 
+fn stage_fragment_config(stage: u8, ech: bool, base: FragmentConfig) -> FragmentConfig {
+    match stage {
+        0 if ech && !base.enabled => FragmentConfig::tcp_header_only(1),
+        0 => base,
+        1 if ech => FragmentConfig::tls_record_byte1(),
+        1 => FragmentConfig::tcp_header_sni(),
+        2 => FragmentConfig::tcp_header_only(2),
+        _ => FragmentConfig::tcp_oob_byte1(),
+    }
+}
+
+fn stage_plan(start: u8, max_stage: u8) -> Vec<u8> {
+    let start = start.min(max_stage);
+    let mut stages = Vec::with_capacity((max_stage + 1) as usize);
+    stages.push(start);
+    for s in 0..=max_stage {
+        if s != start {
+            stages.push(s);
+        }
+    }
+    stages
+}
+
 /// Opens the TLS connection the HTTP/2 carrier runs on: dials the peer and shakes
 /// hands, offering the ECHConfigList of `cfg` when it has one. A server that turns that
 /// config down hands back the one it holds now; the handshake is made once more with
@@ -209,10 +248,23 @@ pub async fn dial(peer: std::net::SocketAddr) -> Result<TcpStream> {
 async fn connect_tls(
     cfg: &H2TunnelConfig,
     fragment: FragmentConfig,
-) -> Result<tokio_boring::SslStream<FragmentingStream<TcpStream>>> {
+) -> Result<tokio_boring::SslStream<TcpFragmentStream>> {
     let mut ech = cfg.ech_config_list.clone();
-    let mut retried = false;
+    let mut retried_ech = false;
+    let is_local = cfg.peer.ip().is_loopback();
+    let allow_oob = crate::upstream::configured().is_none() && !is_local;
+    let use_sticky = !is_local && ech.is_none() && !fragment.enabled;
+    let max_stage: u8 = if allow_oob && ech.is_none() { 3 } else { 2 };
+    let initial_stage = if use_sticky {
+        LEARNED_FRAGMENT_STAGE.load(Ordering::Relaxed).min(max_stage)
+    } else {
+        0
+    };
+    let stages = stage_plan(initial_stage, max_stage);
+    let mut stage_idx: usize = 0;
+
     loop {
+        let fallback_stage = stages[stage_idx];
         let mut tls_config = build_tls(cfg)?;
         if let Some(list) = &ech {
             // BoringSSL takes a key it offers nothing from, and the name would go in the clear.
@@ -221,11 +273,26 @@ async fn connect_tls(
                 .set_ech_config_list(list)
                 .map_err(|e| AetherError::Tls(format!("h2 ech config: {e}")))?;
         }
-        let tcp = dial(cfg.peer).await?;
+        let tcp = match tokio::time::timeout(H2_STAGE_DIAL_TIMEOUT, dial(cfg.peer)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(AetherError::Tls(format!(
+                    "h2 tcp connect to {} timed out after {:?}",
+                    cfg.peer, H2_STAGE_DIAL_TIMEOUT
+                )));
+            }
+        };
         let _ = tcp.set_nodelay(true);
-        let stream = FragmentingStream::new(tcp, fragment);
-        match tokio_boring::connect(tls_config, &cfg.sni, stream).await {
-            Ok(tls) => {
+        let active_fragment = stage_fragment_config(fallback_stage, ech.is_some(), fragment);
+        let stream = TcpFragmentStream::new(tcp, active_fragment, allow_oob);
+        let handshake = tokio::time::timeout(
+            H2_STAGE_TLS_TIMEOUT,
+            tokio_boring::connect(tls_config, &cfg.sni, stream),
+        )
+        .await;
+        match handshake {
+            Ok(Ok(tls)) => {
                 if ech.is_some() {
                     // Nothing goes over a handshake that went without the key it was given.
                     if !tls.ssl().ech_accepted() {
@@ -233,11 +300,14 @@ async fn connect_tls(
                     }
                     log_or_debug(cfg.quiet, "[h2] ech accepted".to_string());
                 }
+                if use_sticky {
+                    LEARNED_FRAGMENT_STAGE.store(fallback_stage, Ordering::Relaxed);
+                }
                 return Ok(tls);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let message = e.to_string();
-                let retry = if !retried && ech.is_some() && rejected_ech(&message) {
+                let retry = if !retried_ech && ech.is_some() && rejected_ech(&message) {
                     e.ssl()
                         .and_then(|ssl| ssl.get_ech_retry_configs())
                         .filter(|configs| !configs.is_empty())
@@ -245,19 +315,64 @@ async fn connect_tls(
                 } else {
                     None
                 };
-                let Some(retry) = retry else {
-                    return Err(AetherError::Tls(format!("h2 tls handshake: {message}")));
-                };
-                log_or_debug(
-                    cfg.quiet,
-                    format!(
-                        "[h2] ech_required: retrying the handshake with the server's retry_configs ({} bytes)",
-                        retry.len()
-                    ),
+                if let Some(retry) = retry {
+                    log_or_debug(
+                        cfg.quiet,
+                        format!(
+                            "[h2] ech_required: retrying the handshake with the server's retry_configs ({} bytes)",
+                            retry.len()
+                        ),
+                    );
+                    tls::adopt_ech_retry(&retry);
+                    ech = Some(retry);
+                    retried_ech = true;
+                    continue;
+                }
+                let can_fallback = !is_local
+                    && stage_idx + 1 < stages.len()
+                    && crate::fragment::is_dpi_handshake_error(&message)
+                    && (stage_idx > 0
+                        || fallback_stage > 0
+                        || ech.is_some()
+                        || !fragment.enabled
+                        || fragment.mode == FragmentMode::TlsRecord);
+                if can_fallback {
+                    stage_idx += 1;
+                    let next_stage = stages[stage_idx];
+                    log_or_debug(
+                        cfg.quiet,
+                        format!(
+                            "[h2] handshake failed ({message}); retrying with TCP header split stage {next_stage}"
+                        ),
+                    );
+                    continue;
+                }
+                return Err(AetherError::Tls(format!("h2 tls handshake: {message}")));
+            }
+            Err(_) => {
+                let message = format!(
+                    "TLS handshake timed out after {:?}",
+                    H2_STAGE_TLS_TIMEOUT
                 );
-                tls::adopt_ech_retry(&retry);
-                ech = Some(retry);
-                retried = true;
+                let can_fallback = !is_local
+                    && stage_idx + 1 < stages.len()
+                    && (stage_idx > 0
+                        || fallback_stage > 0
+                        || ech.is_some()
+                        || !fragment.enabled
+                        || fragment.mode == FragmentMode::TlsRecord);
+                if can_fallback {
+                    stage_idx += 1;
+                    let next_stage = stages[stage_idx];
+                    log_or_debug(
+                        cfg.quiet,
+                        format!(
+                            "[h2] handshake failed ({message}); retrying with TCP header split stage {next_stage}"
+                        ),
+                    );
+                    continue;
+                }
+                return Err(AetherError::Tls(format!("h2 tls handshake: {message}")));
             }
         }
     }
@@ -268,7 +383,12 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
     let data_check = masque::data_check_enabled();
 
     let attempt = async {
-        let tls = connect_tls(cfg, FragmentConfig::from_env()).await?;
+        let frag_cfg = if cfg.fragment {
+            FragmentConfig::from_env()
+        } else {
+            FragmentConfig::disabled()
+        };
+        let tls = connect_tls(cfg, frag_cfg).await?;
         let (h2, connection) = h2_builder()
             .handshake(tls)
             .await
@@ -386,7 +506,11 @@ pub async fn run(
 
     log_or_debug(quiet, format!("[h2] connecting tcp to {}", cfg.peer));
 
-    let frag_cfg = FragmentConfig::from_env();
+    let frag_cfg = if cfg.fragment {
+        FragmentConfig::from_env()
+    } else {
+        FragmentConfig::disabled()
+    };
     if frag_cfg.enabled {
         log_or_debug(
             quiet,
@@ -796,5 +920,21 @@ mod tests {
         assert!(!rejected_ech("TLS handshake failed [WRONG_VERSION_NUMBER]"));
         assert!(!rejected_ech("unknown BoringSSL error"));
         assert!(!rejected_ech("the SSL session has been shut down"));
+    }
+
+    #[test]
+    fn stage_plan_starts_at_learned_stage_and_covers_all_fallbacks() {
+        reset_learned_fragment_stage();
+        assert_eq!(stage_plan(0, 3), vec![0, 1, 2, 3]);
+        assert_eq!(stage_plan(1, 3), vec![1, 0, 2, 3]);
+        assert_eq!(stage_plan(3, 3), vec![3, 0, 1, 2]);
+        assert_eq!(stage_plan(9, 2), vec![2, 0, 1]);
+
+        let oob = stage_fragment_config(3, false, FragmentConfig::disabled());
+        assert_eq!(oob.mode, FragmentMode::Oob);
+        assert!(oob.enabled);
+        let sni = stage_fragment_config(1, false, FragmentConfig::disabled());
+        assert_eq!(sni.mode, FragmentMode::Tcp);
+        assert!(sni.sni_split);
     }
 }
