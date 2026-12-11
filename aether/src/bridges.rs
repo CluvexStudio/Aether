@@ -349,6 +349,10 @@ fn ask(path: &Path) -> Option<Vec<String>> {
     }
     let _cleanup = TempDirGuard(state.clone());
 
+    if let Err(e) = crate::config::verify_elevated_exec_safe(path) {
+        log::warn!("[-] skipping unsafe pluggable transport '{}': {e}", path.display());
+        return None;
+    }
     let mut cmd = Command::new(path);
     cmd.env("TOR_PT_MANAGED_TRANSPORT_VER", "1")
         .env("TOR_PT_STATE_LOCATION", &state)
