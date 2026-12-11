@@ -64,7 +64,7 @@ use crate::relay::TaskGuard;
 const DEFAULT_CONFIG: &str = "aether.toml";
 
 pub async fn run() -> Result<()> {
-    run_with(std::env::args().skip(1).collect()).await
+    Box::pin(run_with(std::env::args().skip(1).collect())).await
 }
 
 pub async fn run_with(args: Vec<String>) -> Result<()> {
@@ -316,4 +316,19 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         }
     };
     until_core_end(session, core_ended).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_run_future_stays_small_on_stack_for_windows_1mb_limit() {
+        let fut = run();
+        let bytes = std::mem::size_of_val(&fut);
+        assert!(
+            bytes <= 4096,
+            "aether::run() future must stay boxed and <=4096 bytes on stack (got {bytes})"
+        );
+    }
 }
