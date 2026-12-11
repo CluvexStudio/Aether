@@ -386,6 +386,7 @@ pub struct NetStack {
     next_port: u16,
     data_in_tx: mpsc::Sender<DataIn>,
     tcp_limits: TcpLimits,
+    udp_drop_warned_at: Option<std::time::Instant>,
 }
 
 fn strip_cidr(s: &str) -> &str {
@@ -541,6 +542,7 @@ fn spawn_with_limits(
         next_port: 49152,
         data_in_tx: data_in_tx.clone(),
         tcp_limits,
+        udp_drop_warned_at: None,
     };
 
     tokio::spawn(run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx));
@@ -748,6 +750,27 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
     }
 }
 
+const UDP_DROP_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn warn_udp_drop(
+    last_warn: &mut Option<std::time::Instant>,
+    dst: SocketAddr,
+    payload_len: usize,
+    send_cap: usize,
+    mtu: usize,
+    reason: &str,
+) {
+    let now = std::time::Instant::now();
+    if last_warn.is_some_and(|prev| now.duration_since(prev) < UDP_DROP_WARN_INTERVAL) {
+        return;
+    }
+    *last_warn = Some(now);
+    log::warn!(
+        "[-] netstack dropped/risked UDP datagram ({payload_len}B) to {dst}: {reason} \
+         (tunnel_mtu={mtu}, socket_cap={send_cap})"
+    );
+}
+
 /// Returns `Some(d)` when the datagram must be deferred (TCP pending full).
 fn try_handle_data(s: &mut NetStack, d: DataIn) -> Option<DataIn> {
     match d {
@@ -776,7 +799,40 @@ fn try_handle_data(s: &mut NetStack, d: DataIn) -> Option<DataIn> {
         DataIn::Udp(id, dst, data) => {
             if let Some(st) = s.udp_conns.get(&id) {
                 let sock = s.sockets.get_mut::<udp::Socket>(st.handle);
-                let _ = sock.send_slice(&data, to_ip_endpoint(dst));
+                let send_cap = sock.payload_send_capacity();
+                if data.len() > send_cap {
+                    warn_udp_drop(
+                        &mut s.udp_drop_warned_at,
+                        dst,
+                        data.len(),
+                        send_cap,
+                        s.device.mtu,
+                        "exceeds socket payload capacity",
+                    );
+                    return None;
+                }
+                if dst.is_ipv6() && data.len().saturating_add(48) > s.device.mtu {
+                    warn_udp_drop(
+                        &mut s.udp_drop_warned_at,
+                        dst,
+                        data.len(),
+                        send_cap,
+                        s.device.mtu,
+                        "exceeds IPv6 tunnel MTU (no IPv6 fragmentation)",
+                    );
+                }
+                if let Err(udp::SendError::BufferFull) =
+                    sock.send_slice(&data, to_ip_endpoint(dst))
+                {
+                    warn_udp_drop(
+                        &mut s.udp_drop_warned_at,
+                        dst,
+                        data.len(),
+                        send_cap,
+                        s.device.mtu,
+                        "udp socket send buffer full",
+                    );
+                }
             }
             None
         }
@@ -1357,6 +1413,7 @@ mod tests {
             next_port: 40000,
             data_in_tx: mpsc::channel(1).0,
             tcp_limits: TcpLimits::from_env(),
+            udp_drop_warned_at: None,
         };
 
         handle_cmd(
@@ -1399,6 +1456,7 @@ mod tests {
             next_port: 40000,
             data_in_tx: mpsc::channel(1).0,
             tcp_limits: TcpLimits::from_env(),
+            udp_drop_warned_at: None,
         };
 
         for _ in 0..10 {

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Semaphore};
@@ -78,7 +79,7 @@ const REP_GENERAL: u8 = 0x01;
 const REP_NOT_ALLOWED: u8 = 0x02;
 const REP_NOT_SUPPORTED: u8 = 0x07;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     Ip(IpAddr),
     Domain(String),
@@ -573,7 +574,7 @@ async fn reply(sock: &mut TcpStream, code: u8) -> Result<()> {
 
 async fn reply_bound(sock: &mut TcpStream, bound: SocketAddr) -> Result<()> {
     let mut buf = vec![VER, REP_OK, 0x00];
-    match bound.ip() {
+    match normalize_ip(bound.ip()) {
         IpAddr::V4(v4) => {
             buf.push(ATYP_V4);
             buf.extend_from_slice(&v4.octets());
@@ -856,12 +857,29 @@ async fn read_sniff_head(sock: &mut TcpStream) -> Option<Vec<u8>> {
     }
 }
 
+const UOT_V2_MAGIC: &str = "sp.v2.udp-over-tcp.arpa";
+const UOT_V1_MAGIC: &str = "sp.udp-over-tcp.arpa";
+const UOT_ATYP_V4: u8 = 0x00;
+const UOT_ATYP_V6: u8 = 0x01;
+const UOT_ATYP_DOMAIN: u8 = 0x02;
+const MAX_UOT_RX_BUF: usize = 131_072;
+const UOT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 async fn handle_connect(
     mut sock: TcpStream,
     stack: StackHandle,
     target: Target,
     port: u16,
 ) -> Result<()> {
+    if let Target::Domain(ref name) = target {
+        if name.eq_ignore_ascii_case(UOT_V2_MAGIC) {
+            return handle_uot(sock, stack, true).await;
+        }
+        if name.eq_ignore_ascii_case(UOT_V1_MAGIC) {
+            return handle_uot(sock, stack, false).await;
+        }
+    }
+
     let mut head = Vec::new();
     let mut replied = false;
     let mut named: Option<String> = None;
@@ -1101,6 +1119,7 @@ where
     let mut refused: u64 = 0;
     let mut dropped_udp: u64 = 0;
     let mut cbuf = vec![0u8; 65535];
+    let mut reply_buf = Vec::with_capacity(2048);
     let mut ctrl = [0u8; 256];
 
     loop {
@@ -1122,7 +1141,7 @@ where
                     client = Some(from);
                 }
 
-                let Some((dst, (dst_port, payload))) = parse_udp_request(&cbuf[..n]) else {
+                let Some((dst, dst_port, payload)) = parse_udp_request(&cbuf[..n]) else {
                     continue;
                 };
 
@@ -1155,6 +1174,7 @@ where
 
                 let connect = connect.clone();
                 let answers_tx = answers_tx.clone();
+                let payload = payload.to_vec();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let exchange = async {
@@ -1174,8 +1194,8 @@ where
             maybe = answers_rx.recv() => {
                 let Some((src, answer)) = maybe else { break };
                 if let Some(c) = client {
-                    let pkt = build_udp_reply(src, &answer);
-                    let _ = relay.send_to(&pkt, c).await;
+                    build_udp_reply_into(src, &answer, &mut reply_buf);
+                    let _ = relay.send_to(&reply_buf, c).await;
                 }
             }
 
@@ -1397,10 +1417,65 @@ fn expected_udp_source(control_peer: SocketAddr, requested: &Target) -> IpAddr {
 }
 
 fn udp_source_allowed(expected_ip: IpAddr, latched: Option<SocketAddr>, from: SocketAddr) -> bool {
+    let from = SocketAddr::new(normalize_ip(from.ip()), from.port());
     match latched {
-        Some(known) => known == from,
-        None => normalize_ip(from.ip()) == normalize_ip(expected_ip),
+        Some(known) => SocketAddr::new(normalize_ip(known.ip()), known.port()) == from,
+        None => from.ip() == normalize_ip(expected_ip),
     }
+}
+
+/// Validates a SOCKS5 `UDP ASSOCIATE` datagram source:
+/// - Always requires the source IP to match `expected_ip` (unmapped for IPv4-mapped IPv6).
+/// - Honours explicit RFC 1928 §7 `pinned_port != 0` strictly.
+/// - On loopback (`127.0.0.1` / `::1`) with wildcard `pinned_port == 0`, permits same-IP port
+///   re-latching so local QUIC/VPN clients performing port migration are not dropped.
+/// - On non-loopback peers, preserves strict single-port latching against same-NAT hijacking.
+fn udp_source_allowed_with_pin(
+    expected_ip: IpAddr,
+    pinned_port: u16,
+    latched: Option<SocketAddr>,
+    from: SocketAddr,
+) -> bool {
+    let expected_ip = normalize_ip(expected_ip);
+    let from = SocketAddr::new(normalize_ip(from.ip()), from.port());
+    if from.ip() != expected_ip {
+        return false;
+    }
+    if pinned_port != 0 {
+        return from.port() == pinned_port;
+    }
+    if expected_ip.is_loopback() {
+        return true;
+    }
+    udp_source_allowed(expected_ip, latched, from)
+}
+
+fn relay_bind_ip(listen_ip: IpAddr, peer_local: IpAddr) -> IpAddr {
+    let listen_ip = normalize_ip(listen_ip);
+    if !listen_ip.is_unspecified() {
+        return listen_ip;
+    }
+    let peer_local = normalize_ip(peer_local);
+    if !peer_local.is_unspecified() {
+        return peer_local;
+    }
+    match listen_ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    }
+}
+
+fn validate_uot_domain(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.len() > 253 {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    if s.bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+    {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 async fn handle_direct(
@@ -1556,36 +1631,169 @@ async fn open_through_gateway(
     }
 }
 
+/// Dual-stack lazy UDP relay for `Action::Direct` rules so IPv6 direct UDP works alongside IPv4
+/// without binding unused sockets when all UDP traffic goes through the tunnel.
+#[derive(Default)]
+struct DirectUdpRelay {
+    v4: Option<UdpSocket>,
+    v6: Option<UdpSocket>,
+}
+
+impl DirectUdpRelay {
+    async fn send_to(&mut self, data: &[u8], dst: SocketAddr) -> std::io::Result<usize> {
+        let dst = SocketAddr::new(normalize_ip(dst.ip()), dst.port());
+        let sock = match dst.ip() {
+            IpAddr::V4(_) => match self.v4 {
+                Some(ref s) => s,
+                None => {
+                    let s = crate::egress::udp_bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
+                    self.v4.insert(s)
+                }
+            },
+            IpAddr::V6(_) => match self.v6 {
+                Some(ref s) => s,
+                None => {
+                    let s = crate::egress::udp_bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))?;
+                    self.v6.insert(s)
+                }
+            },
+        };
+        sock.send_to(data, dst).await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        loop {
+            let is_v6 = match (&self.v4, &self.v6) {
+                (Some(v4), Some(v6)) => tokio::select! {
+                    r = v4.readable() => { r?; false }
+                    r = v6.readable() => { r?; true }
+                },
+                (Some(v4), None) => {
+                    v4.readable().await?;
+                    false
+                }
+                (None, Some(v6)) => {
+                    v6.readable().await?;
+                    true
+                }
+                (None, None) => std::future::pending().await,
+            };
+            let sock = if is_v6 { &self.v6 } else { &self.v4 };
+            let Some(sock) = sock.as_ref() else {
+                continue;
+            };
+            match sock.try_recv_from(buf) {
+                Ok((n, from)) => {
+                    return Ok((n, SocketAddr::new(normalize_ip(from.ip()), from.port())));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+async fn dispatch_udp_datagram(
+    control_peer_ip: IpAddr,
+    stack: &StackHandle,
+    sender: &UdpSender,
+    direct_relay: &mut DirectUdpRelay,
+    dst: Target,
+    dst_port: u16,
+    payload: &[u8],
+) {
+    match routes().decide(host_of(&dst), dst_port) {
+        Action::Block => {
+            log::debug!("[route] block udp {dst}:{dst_port}");
+            return;
+        }
+        Action::Direct => {
+            let outside = match &dst {
+                Target::Ip(ip) => Some(SocketAddr::new(normalize_ip(*ip), dst_port)),
+                Target::Domain(name) => tokio::net::lookup_host((name.as_str(), dst_port))
+                    .await
+                    .ok()
+                    .and_then(|mut found| found.next()),
+            };
+            match outside {
+                Some(addr) if !direct_target_allowed(control_peer_ip, addr.ip()) => {
+                    log::debug!(
+                        "[route] direct udp to {addr} refused: only local clients may reach this machine's loopback"
+                    );
+                }
+                Some(addr) => {
+                    log::trace!("[route] direct udp {dst}:{dst_port}");
+                    let _ = direct_relay.send_to(payload, addr).await;
+                }
+                None => log::debug!("[route] direct udp {dst} did not resolve"),
+            }
+            return;
+        }
+        Action::Proxy => {}
+    }
+
+    let dst = match dst {
+        Target::Ip(ip) => SocketAddr::new(normalize_ip(ip), dst_port),
+        Target::Domain(name) => match dns_resolve(stack, &name).await {
+            Ok(ip) => SocketAddr::new(ip, dst_port),
+            Err(_) => return,
+        },
+    };
+    let _ = sender.send_to(dst, payload.to_vec()).await;
+}
+
 async fn handle_udp_associate(
     mut sock: TcpStream,
     stack: StackHandle,
     bind_ip: IpAddr,
     requested: Target,
-    _requested_port: u16,
+    requested_port: u16,
 ) -> Result<()> {
     let control_peer = sock.peer_addr()?;
     let expected_ip = expected_udp_source(control_peer, &requested);
 
-    let relay = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    let local_ip = relay_bind_ip(
+        bind_ip,
+        sock.local_addr().map(|a| a.ip()).unwrap_or(bind_ip),
+    );
+    let relay = UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?;
     let relay_addr = relay.local_addr()?;
     reply_bound(&mut sock, relay_addr).await?;
 
     let udp = stack.open_udp().await?;
     let (sender, mut from_stack) = udp.into_split();
 
-    let direct_relay = crate::egress::udp_bind("0.0.0.0:0".parse().expect("a wildcard address"))?;
+    let mut direct_relay = DirectUdpRelay::default();
 
-    let mut client: Option<SocketAddr> = None;
+    let mut client: Option<SocketAddr> = if requested_port != 0 {
+        Some(SocketAddr::new(expected_ip, requested_port))
+    } else {
+        None
+    };
     let mut refused: u64 = 0;
     let mut cbuf = vec![0u8; 65535];
     let mut dbuf = vec![0u8; 65535];
+    let mut reply_buf = Vec::with_capacity(2048);
     let mut ctrl = [0u8; 256];
 
     loop {
         tokio::select! {
             r = relay.recv_from(&mut cbuf) => {
-                let (n, from) = match r { Ok(v) => v, Err(_) => break };
-                if !udp_source_allowed(expected_ip, client, from) {
+                let (n, from) = match r {
+                    Ok(v) => v,
+                    Err(ref e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if !udp_source_allowed_with_pin(expected_ip, requested_port, client, from) {
                     refused += 1;
                     if refused == 1 || refused.is_multiple_of(64) {
                         log::warn!(
@@ -1595,71 +1803,37 @@ async fn handle_udp_associate(
                     }
                     continue;
                 }
-                if client.is_none() {
+                if client != Some(from) {
                     log::debug!("udp relay {relay_addr} latched to client {from}");
                     client = Some(from);
                 }
-                if let Some((dst, payload)) = parse_udp_request(&cbuf[..n]) {
-                    let dst_port = payload.0;
-
-                    match routes().decide(host_of(&dst), dst_port) {
-                        Action::Block => {
-                            log::debug!("[route] block udp {dst}:{dst_port}");
-                            continue;
-                        }
-                        Action::Direct => {
-                            let outside = match &dst {
-                                Target::Ip(ip) => Some(SocketAddr::new(*ip, dst_port)),
-                                Target::Domain(name) => {
-                                    tokio::net::lookup_host((name.as_str(), dst_port))
-                                        .await
-                                        .ok()
-                                        .and_then(|mut found| found.next())
-                                }
-                            };
-                            match outside {
-                                Some(addr) if !direct_target_allowed(control_peer.ip(), addr.ip()) => {
-                                    log::debug!(
-                                        "[route] direct udp to {addr} refused: only local clients may reach this machine's loopback"
-                                    );
-                                }
-                                Some(addr) => {
-                                    log::trace!("[route] direct udp {dst}:{dst_port}");
-                                    let _ = direct_relay.send_to(&payload.1, addr).await;
-                                }
-                                None => log::debug!("[route] direct udp {dst} did not resolve"),
-                            }
-                            continue;
-                        }
-                        Action::Proxy => {}
-                    }
-
-                    let dst = match dst {
-                        Target::Ip(ip) => SocketAddr::new(ip, dst_port),
-                        Target::Domain(name) => {
-                            match dns_resolve(&stack, &name).await {
-                                Ok(ip) => SocketAddr::new(ip, dst_port),
-                                Err(_) => continue,
-                            }
-                        }
-                    };
-                    let _ = sender.send_to(dst, payload.1).await;
+                if let Some((dst, dst_port, payload)) = parse_udp_request(&cbuf[..n]) {
+                    dispatch_udp_datagram(
+                        control_peer.ip(),
+                        &stack,
+                        &sender,
+                        &mut direct_relay,
+                        dst,
+                        dst_port,
+                        payload,
+                    )
+                    .await;
                 }
             }
 
             maybe = from_stack.recv() => {
                 let (src, data) = match maybe { Some(v) => v, None => break };
                 if let Some(c) = client {
-                    let pkt = build_udp_reply(src, &data);
-                    let _ = relay.send_to(&pkt, c).await;
+                    build_udp_reply_into(src, &data, &mut reply_buf);
+                    let _ = relay.send_to(&reply_buf, c).await;
                 }
             }
 
             r = direct_relay.recv_from(&mut dbuf) => {
                 let (n, from) = match r { Ok(v) => v, Err(_) => continue };
                 if let Some(c) = client {
-                    let pkt = build_udp_reply(from, &dbuf[..n]);
-                    let _ = relay.send_to(&pkt, c).await;
+                    build_udp_reply_into(from, &dbuf[..n], &mut reply_buf);
+                    let _ = relay.send_to(&reply_buf, c).await;
                 }
             }
 
@@ -1673,7 +1847,214 @@ async fn handle_udp_associate(
     Ok(())
 }
 
-fn parse_udp_request(buf: &[u8]) -> Option<(Target, (u16, Vec<u8>))> {
+/// Reads the initial SagerNet UoT v2 header: `[isConnect: u8][Socksaddr(0x01|0x03|0x04)]`.
+async fn read_uot_v2_request(sock: &mut TcpStream) -> Result<(bool, Target, u16)> {
+    let mut hdr = [0u8; 2];
+    sock.read_exact(&mut hdr).await?;
+    let is_connect = match hdr[0] {
+        0 => false,
+        1 => true,
+        _ => return Err(AetherError::from(SocksError::BadAddressType)),
+    };
+    let (target, port) = read_target(sock, hdr[1]).await?;
+    Ok((is_connect, target, port))
+}
+
+/// Decodes one complete UoT v1/v2 packet from `buf` without consuming partial frames.
+fn try_decode_uot_frame(
+    buf: &mut BytesMut,
+    fixed_target: Option<&(Target, u16)>,
+) -> Result<Option<(Target, u16, Vec<u8>)>> {
+    if let Some((target, port)) = fixed_target {
+        if buf.len() < 2 {
+            return Ok(None);
+        }
+        let pkt_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+        if buf.len() < 2 + pkt_len {
+            return Ok(None);
+        }
+        buf.advance(2);
+        let payload = buf.split_to(pkt_len).to_vec();
+        return Ok(Some((target.clone(), *port, payload)));
+    }
+
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let atyp = buf[0];
+    let (target, pos) = match atyp {
+        UOT_ATYP_V4 => {
+            if buf.len() < 1 + 4 + 2 + 2 {
+                return Ok(None);
+            }
+            let ip = Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
+            (Target::Ip(IpAddr::V4(ip)), 5)
+        }
+        UOT_ATYP_V6 => {
+            if buf.len() < 1 + 16 + 2 + 2 {
+                return Ok(None);
+            }
+            let mut raw = [0u8; 16];
+            raw.copy_from_slice(&buf[1..17]);
+            (Target::Ip(IpAddr::V6(raw.into())), 17)
+        }
+        UOT_ATYP_DOMAIN => {
+            if buf.len() < 2 {
+                return Ok(None);
+            }
+            let dlen = buf[1] as usize;
+            if buf.len() < 2 + dlen + 2 + 2 {
+                return Ok(None);
+            }
+            let name = validate_uot_domain(&buf[2..2 + dlen])
+                .ok_or_else(|| AetherError::from(SocksError::BadAddressType))?;
+            (Target::Domain(name), 2 + dlen)
+        }
+        _ => return Err(AetherError::from(SocksError::BadAddressType)),
+    };
+
+    let port = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+    let pkt_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+    let header_len = pos + 4;
+    if buf.len() < header_len + pkt_len {
+        return Ok(None);
+    }
+    buf.advance(header_len);
+    let payload = buf.split_to(pkt_len).to_vec();
+    Ok(Some((target, port, payload)))
+}
+
+/// Encodes one UoT v1/v2 reply frame into a reusable buffer (`false` if payload exceeds `u16::MAX`).
+fn encode_uot_frame_into(
+    is_connect: bool,
+    src: SocketAddr,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    let Ok(len) = u16::try_from(data.len()) else {
+        return false;
+    };
+    out.clear();
+    if !is_connect {
+        match normalize_ip(src.ip()) {
+            IpAddr::V4(v4) => {
+                out.push(UOT_ATYP_V4);
+                out.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                out.push(UOT_ATYP_V6);
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+        out.extend_from_slice(&src.port().to_be_bytes());
+    }
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(data);
+    true
+}
+
+/// Serves SagerNet `UDP-over-TCP` (v1 `sp.udp-over-tcp.arpa` and v2 `sp.v2.udp-over-tcp.arpa`)
+/// over a SOCKS5 `CMD_CONNECT` stream, reusing the tunnel UDP stack and routing rules.
+async fn handle_uot(mut sock: TcpStream, stack: StackHandle, v2: bool) -> Result<()> {
+    let control_peer = sock.peer_addr()?;
+    reply_bound(&mut sock, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
+
+    let fixed_target = if v2 {
+        let (is_connect, target, port) =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, read_uot_v2_request(&mut sock))
+                .await
+                .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
+        if is_connect {
+            Some((target, port))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let is_connect = fixed_target.is_some();
+
+    let udp = stack.open_udp().await?;
+    let (sender, mut from_stack) = udp.into_split();
+    let mut direct_relay = DirectUdpRelay::default();
+
+    let mut last_udp = tokio::time::Instant::now();
+    let idle_sleep = tokio::time::sleep_until(last_udp + UOT_IDLE_TIMEOUT);
+    tokio::pin!(idle_sleep);
+
+    let (mut tcp_r, mut tcp_w) = sock.into_split();
+    let mut rx_buf = BytesMut::with_capacity(8192);
+    let mut tx_buf = Vec::with_capacity(2048);
+    let mut dbuf = vec![0u8; 65535];
+
+    loop {
+        tokio::select! {
+            r = tcp_r.read_buf(&mut rx_buf), if rx_buf.len() < MAX_UOT_RX_BUF => {
+                match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        while let Some((dst, dst_port, payload)) =
+                            try_decode_uot_frame(&mut rx_buf, fixed_target.as_ref())?
+                        {
+                            last_udp = tokio::time::Instant::now();
+                            dispatch_udp_datagram(
+                                control_peer.ip(),
+                                &stack,
+                                &sender,
+                                &mut direct_relay,
+                                dst,
+                                dst_port,
+                                &payload,
+                            )
+                            .await;
+                        }
+                        if rx_buf.len() >= MAX_UOT_RX_BUF {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            maybe = from_stack.recv() => {
+                let (src, data) = match maybe { Some(v) => v, None => break };
+                last_udp = tokio::time::Instant::now();
+                if encode_uot_frame_into(is_connect, src, &data, &mut tx_buf)
+                    && !matches!(
+                        tokio::time::timeout(UOT_IDLE_TIMEOUT, tcp_w.write_all(&tx_buf)).await,
+                        Ok(Ok(()))
+                    )
+                {
+                    break;
+                }
+            }
+
+            r = direct_relay.recv_from(&mut dbuf) => {
+                let (n, from) = match r { Ok(v) => v, Err(_) => continue };
+                last_udp = tokio::time::Instant::now();
+                if encode_uot_frame_into(is_connect, from, &dbuf[..n], &mut tx_buf)
+                    && !matches!(
+                        tokio::time::timeout(UOT_IDLE_TIMEOUT, tcp_w.write_all(&tx_buf)).await,
+                        Ok(Ok(()))
+                    )
+                {
+                    break;
+                }
+            }
+
+            _ = &mut idle_sleep => {
+                if last_udp.elapsed() >= UOT_IDLE_TIMEOUT {
+                    break;
+                }
+                idle_sleep.as_mut().reset(last_udp + UOT_IDLE_TIMEOUT);
+            }
+        }
+    }
+
+    sender.close().await;
+    Ok(())
+}
+
+fn parse_udp_request(buf: &[u8]) -> Option<(Target, u16, &[u8])> {
     if buf.len() < 4 || buf[2] != 0 {
         return None;
     }
@@ -1715,24 +2096,24 @@ fn parse_udp_request(buf: &[u8]) -> Option<(Target, (u16, Vec<u8>))> {
     }
     let port = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
     pos += 2;
-    Some((target, (port, buf[pos..].to_vec())))
+    Some((target, port, &buf[pos..]))
 }
 
-fn build_udp_reply(src: SocketAddr, data: &[u8]) -> Vec<u8> {
-    let mut pkt = vec![0x00, 0x00, 0x00];
-    match src.ip() {
+fn build_udp_reply_into(src: SocketAddr, data: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(&[0x00, 0x00, 0x00]);
+    match normalize_ip(src.ip()) {
         IpAddr::V4(v4) => {
-            pkt.push(ATYP_V4);
-            pkt.extend_from_slice(&v4.octets());
+            out.push(ATYP_V4);
+            out.extend_from_slice(&v4.octets());
         }
         IpAddr::V6(v6) => {
-            pkt.push(ATYP_V6);
-            pkt.extend_from_slice(&v6.octets());
+            out.push(ATYP_V6);
+            out.extend_from_slice(&v6.octets());
         }
     }
-    pkt.extend_from_slice(&src.port().to_be_bytes());
-    pkt.extend_from_slice(data);
-    pkt
+    out.extend_from_slice(&src.port().to_be_bytes());
+    out.extend_from_slice(data);
 }
 
 #[cfg(test)]
@@ -2304,6 +2685,193 @@ mod tests {
             None,
             "127.0.0.1:9000".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn udp_source_pin_and_loopback_quic_port_migration() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let latched_lo: Option<SocketAddr> = Some("127.0.0.1:40000".parse().unwrap());
+        assert!(udp_source_allowed_with_pin(
+            lo,
+            0,
+            latched_lo,
+            "127.0.0.1:40001".parse().unwrap()
+        ));
+        assert!(!udp_source_allowed_with_pin(
+            lo,
+            0,
+            latched_lo,
+            "192.168.1.5:40001".parse().unwrap()
+        ));
+        assert!(udp_source_allowed_with_pin(
+            lo,
+            40000,
+            latched_lo,
+            "127.0.0.1:40000".parse().unwrap()
+        ));
+        assert!(!udp_source_allowed_with_pin(
+            lo,
+            40000,
+            latched_lo,
+            "127.0.0.1:40001".parse().unwrap()
+        ));
+        let lan: IpAddr = "10.0.0.5".parse().unwrap();
+        let latched_lan: Option<SocketAddr> = Some("10.0.0.5:40000".parse().unwrap());
+        assert!(!udp_source_allowed_with_pin(
+            lan,
+            0,
+            latched_lan,
+            "10.0.0.5:40001".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn relay_bind_ip_unmaps_v4_mapped_v6() {
+        let any_v6: IpAddr = "::".parse().unwrap();
+        let mapped_lo: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let mapped_lan: IpAddr = "::ffff:10.0.0.5".parse().unwrap();
+        assert_eq!(
+            relay_bind_ip(any_v6, mapped_lo),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            relay_bind_ip(any_v6, mapped_lan),
+            "10.0.0.5".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn build_udp_reply_into_reuses_buffer_and_unmaps_v4_mapped_v6() {
+        let mut buf = Vec::new();
+        let mapped: SocketAddr = "[::ffff:1.1.1.1]:443".parse().unwrap();
+        build_udp_reply_into(mapped, b"quic", &mut buf);
+        assert_eq!(buf[3], ATYP_V4);
+        assert_eq!(&buf[4..8], &[1, 1, 1, 1]);
+        assert_eq!(&buf[8..10], &443u16.to_be_bytes());
+        assert_eq!(&buf[10..], b"quic");
+
+        let parsed = parse_udp_request(&buf).expect("valid socks5 udp packet");
+        assert_eq!(parsed.0, Target::Ip("1.1.1.1".parse().unwrap()));
+        assert_eq!(parsed.1, 443);
+        assert_eq!(parsed.2, b"quic");
+
+        let v6: SocketAddr = "[2606:4700::1111]:53".parse().unwrap();
+        build_udp_reply_into(v6, b"ok", &mut buf);
+        assert_eq!(buf[3], ATYP_V6);
+        assert_eq!(&buf[20..22], &53u16.to_be_bytes());
+        assert_eq!(&buf[22..], b"ok");
+    }
+
+    #[test]
+    fn uot_multi_dest_and_connect_framing_round_trip() {
+        let mut rx = BytesMut::new();
+        let mut frame = Vec::new();
+
+        assert!(encode_uot_frame_into(
+            false,
+            "1.1.1.1:443".parse().unwrap(),
+            b"hello-quic",
+            &mut frame
+        ));
+        assert_eq!(frame[0], UOT_ATYP_V4);
+        rx.extend_from_slice(&frame);
+
+        assert!(encode_uot_frame_into(
+            false,
+            "[2606:4700:4700::1111]:8443".parse().unwrap(),
+            b"v6-pkt",
+            &mut frame
+        ));
+        assert_eq!(frame[0], UOT_ATYP_V6);
+        let split = frame.len() / 2;
+        rx.extend_from_slice(&frame[..split]);
+
+        let first = try_decode_uot_frame(&mut rx, None)
+            .unwrap()
+            .expect("first complete frame");
+        assert_eq!(first.0, Target::Ip("1.1.1.1".parse().unwrap()));
+        assert_eq!(first.1, 443);
+        assert_eq!(first.2, b"hello-quic");
+
+        assert!(try_decode_uot_frame(&mut rx, None).unwrap().is_none());
+        rx.extend_from_slice(&frame[split..]);
+        let second = try_decode_uot_frame(&mut rx, None)
+            .unwrap()
+            .expect("second frame after rest arrives");
+        assert_eq!(
+            second.0,
+            Target::Ip("2606:4700:4700::1111".parse().unwrap())
+        );
+        assert_eq!(second.1, 8443);
+        assert_eq!(second.2, b"v6-pkt");
+        assert!(rx.is_empty());
+
+        rx.extend_from_slice(&[UOT_ATYP_DOMAIN, 10]);
+        rx.extend_from_slice(b"dns.google");
+        rx.extend_from_slice(&443u16.to_be_bytes());
+        rx.extend_from_slice(&3u16.to_be_bytes());
+        rx.extend_from_slice(b"abc");
+        let fqdn = try_decode_uot_frame(&mut rx, None)
+            .unwrap()
+            .expect("fqdn frame");
+        assert_eq!(fqdn.0, Target::Domain("dns.google".to_string()));
+        assert_eq!(fqdn.1, 443);
+        assert_eq!(fqdn.2, b"abc");
+
+        rx.extend_from_slice(&[0x99, 0x00, 0x00]);
+        assert!(try_decode_uot_frame(&mut rx, None).is_err());
+
+        rx.clear();
+        let fixed = (Target::Domain("cloudflare.com".to_string()), 443u16);
+        assert!(encode_uot_frame_into(
+            true,
+            "1.1.1.1:443".parse().unwrap(),
+            b"connected-dgram",
+            &mut frame
+        ));
+        assert_eq!(frame.len(), 2 + b"connected-dgram".len());
+        rx.extend_from_slice(&frame);
+        let conn_pkt = try_decode_uot_frame(&mut rx, Some(&fixed))
+            .unwrap()
+            .expect("connected frame");
+        assert_eq!(conn_pkt.0, fixed.0);
+        assert_eq!(conn_pkt.1, 443);
+        assert_eq!(conn_pkt.2, b"connected-dgram");
+
+        let huge = vec![0u8; (u16::MAX as usize) + 1];
+        assert!(!encode_uot_frame_into(
+            true,
+            "1.1.1.1:443".parse().unwrap(),
+            &huge,
+            &mut frame
+        ));
+    }
+
+    #[tokio::test]
+    async fn direct_udp_relay_supports_ipv4_and_ipv6_loopback() {
+        let mut relay = DirectUdpRelay::default();
+        let mut buf = vec![0u8; 2048];
+
+        let v4_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v4_addr = v4_echo.local_addr().unwrap();
+        relay.send_to(b"ping-v4", v4_addr).await.unwrap();
+        let mut ebuf = [0u8; 64];
+        let (en, from) = v4_echo.recv_from(&mut ebuf).await.unwrap();
+        v4_echo.send_to(&ebuf[..en], from).await.unwrap();
+        let (rn, rfrom) = relay.recv_from(&mut buf).await.unwrap();
+        assert_eq!(rfrom, v4_addr);
+        assert_eq!(&buf[..rn], b"ping-v4");
+
+        if let Ok(v6_echo) = UdpSocket::bind("[::1]:0").await {
+            let v6_addr = v6_echo.local_addr().unwrap();
+            if relay.send_to(b"ping-v6", v6_addr).await.is_ok() {
+                let (en, from) = v6_echo.recv_from(&mut ebuf).await.unwrap();
+                v6_echo.send_to(&ebuf[..en], from).await.unwrap();
+                let (rn, rfrom) = relay.recv_from(&mut buf).await.unwrap();
+                assert_eq!(rfrom, v6_addr);
+                assert_eq!(&buf[..rn], b"ping-v6");
+            }
+        }
     }
 
     #[test]
