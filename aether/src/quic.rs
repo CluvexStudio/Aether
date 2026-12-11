@@ -805,16 +805,29 @@ pub fn default_path() -> &'static str {
     "/"
 }
 
-/// The server name the MASQUE handshakes send without --masque-sni.
+/// The server name of `--masque-sni base`: the one the handshakes sent before auto mode.
 pub fn default_sni() -> &'static str {
     consts::DEFAULT_MASQUE_SNI
 }
 
-/// The server name the MASQUE handshakes put in their ClientHello, over HTTP/3 and HTTP/2:
-/// that of --masque-sni (AETHER_MASQUE_SNI), see `masque_sni_of`. Only the TLS name changes;
-/// the HTTP host, the :authority of the CONNECT request, stays `default_authority`.
+/// The server name the MASQUE handshakes put in their ClientHello, over HTTP/3 and HTTP/2,
+/// by --masque-sni (AETHER_MASQUE_SNI), see `sni::SniMode`:
+/// - a domain name: that name;
+/// - `base`: `default_sni`;
+/// - `auto` (also none given): the name `sni::resolved` holds once the candidates were tested;
+///   before that, the highest-priority candidate (`sni::first_candidate`, `chatgpt.com` unless
+///   --masque-sni-list says otherwise). That is the "before testing happened" value: no name
+///   has been proved yet, so the one most likely to pass is sent rather than the blocked one.
+///
+/// Sync and cheap, no network. Only the TLS name changes; the HTTP host, the :authority of the
+/// CONNECT request, stays `default_authority`.
 pub fn masque_sni() -> Result<String> {
-    masque_sni_of(&crate::settings::var("AETHER_MASQUE_SNI").unwrap_or_default())
+    match crate::sni::mode()? {
+        crate::sni::SniMode::Manual(name) => Ok(name),
+        crate::sni::SniMode::Base => Ok(default_sni().to_string()),
+        crate::sni::SniMode::Auto => Ok(crate::sni::resolved()
+            .unwrap_or_else(crate::sni::first_candidate)),
+    }
 }
 
 /// The server name `value`, given to --masque-sni, makes the MASQUE handshakes send: none
@@ -1190,10 +1203,24 @@ mod masque_sni_tests {
     #[tokio::test]
     async fn the_masque_sni_is_that_of_its_variable() {
         let _options = tls::hold_options().await;
+        // None given is auto, and before any testing it is the top candidate.
+        assert_eq!(masque_sni().ok().as_deref(), Some("chatgpt.com"));
+        crate::settings::set("AETHER_MASQUE_SNI", "auto");
+        assert_eq!(masque_sni().ok().as_deref(), Some("chatgpt.com"));
+        // --masque-sni-list moves the top candidate; invalid names are skipped.
+        crate::settings::set("AETHER_MASQUE_SNI_LIST", "1.1.1.1,front.example.test,b.test");
+        assert_eq!(masque_sni().ok().as_deref(), Some("front.example.test"));
+        crate::settings::remove("AETHER_MASQUE_SNI_LIST");
+        // Once testing resolved a name, auto sends it.
+        crate::sni::set_resolved("discord.com".to_string());
+        assert_eq!(masque_sni().ok().as_deref(), Some("discord.com"));
+        // base and a domain name ignore what auto resolved.
+        crate::settings::set("AETHER_MASQUE_SNI", "base");
         assert_eq!(masque_sni().ok().as_deref(), Some("www.cloudflare.com"));
         crate::settings::set("AETHER_MASQUE_SNI", consts::CONNECT_SNI);
         assert_eq!(masque_sni().ok().as_deref(), Some(consts::CONNECT_SNI));
         crate::settings::set("AETHER_MASQUE_SNI", "1.1.1.1");
         assert!(masque_sni().is_err());
+        crate::sni::clear_resolved();
     }
 }

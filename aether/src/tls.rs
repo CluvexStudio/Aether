@@ -871,9 +871,11 @@ pub fn prepare_quic(conn: &mut quiche::Connection) -> Result<()> {
 }
 
 /// The variables of the options the handshakes are made with: those of the fingerprint, and
-/// for MASQUE --masque-sni and the carrier.
+/// for MASQUE --masque-sni, --masque-sni-list and the carrier. The name auto mode resolved,
+/// `sni::resolved`, is cleared with them. The tests that stand a gateway up on this machine
+/// switch the data check and the pinning off through the last two (self-signed certificate).
 #[cfg(test)]
-const OPTION_VARIABLES: [&str; 18] = [
+const OPTION_VARIABLES: [&str; 21] = [
     "AETHER_TLS_CIPHERS",
     "AETHER_TLS13_CIPHERS",
     "AETHER_TLS_GROUPS",
@@ -891,7 +893,10 @@ const OPTION_VARIABLES: [&str; 18] = [
     "AETHER_DISABLE_SESSION_TICKET",
     "AETHER_DISABLE_EXTENSION_PERMUTATION",
     "AETHER_MASQUE_SNI",
+    "AETHER_MASQUE_SNI_LIST",
     "AETHER_MASQUE_HTTP2",
+    "AETHER_MASQUE_NO_DATA_CHECK",
+    "AETHER_TLS_VERIFY",
 ];
 
 /// A hold on the options the handshakes are made with, which the whole process shares, for a
@@ -909,6 +914,7 @@ impl Drop for OptionsHeld {
         for variable in OPTION_VARIABLES {
             crate::settings::remove(variable);
         }
+        crate::sni::clear_resolved();
     }
 }
 
@@ -923,6 +929,7 @@ pub(crate) async fn hold_options() -> OptionsHeld {
     for variable in OPTION_VARIABLES {
         crate::settings::remove(variable);
     }
+    crate::sni::clear_resolved();
     OptionsHeld { _held: held }
 }
 

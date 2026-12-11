@@ -1202,9 +1202,10 @@ mod tests {
         rand::rng().fill(&mut scid[..]);
         let scid = quiche::ConnectionId::from_ref(&scid);
 
-        // The name the core's MASQUE handshakes send.
-        let sni = quic::default_sni();
-        let mut conn = quiche::connect(Some(sni), &scid, local, peer, &mut config).ok()?;
+        // The name the core's MASQUE handshakes send, in the active mode; the default if the
+        // variable is refused.
+        let sni = quic::masque_sni().unwrap_or_else(|_| quic::default_sni().to_string());
+        let mut conn = quiche::connect(Some(&sni), &scid, local, peer, &mut config).ok()?;
 
         let mut out = [0u8; 1350];
         let (written, _) = conn.send(&mut out).ok()?;

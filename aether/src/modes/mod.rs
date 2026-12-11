@@ -2,6 +2,7 @@ pub mod endpoints;
 pub mod gool;
 pub mod masque;
 pub mod mim;
+pub mod sni_probe;
 pub mod wireguard;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

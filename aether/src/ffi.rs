@@ -240,6 +240,9 @@ struct ScanPayload {
     excluded: Option<Vec<String>>,
     #[serde(default)]
     ech: Option<bool>,
+    /// The `lastconn_path` aether_identity_open returned; the server-name cache sits beside it.
+    #[serde(default)]
+    lastconn_path: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -257,6 +260,9 @@ struct TunnelPayload {
     keepalive: Option<u16>,
     #[serde(default)]
     ech: Option<bool>,
+    /// The `lastconn_path` aether_identity_open returned; the server-name cache sits beside it.
+    #[serde(default)]
+    lastconn_path: Option<String>,
 }
 
 fn transport_of(raw: &Option<String>) -> api::Transport {
@@ -395,6 +401,9 @@ pub unsafe extern "C" fn aether_scan_start(identity: u64, payload: *const c_char
         if let Some(profile) = &payload.profile {
             request = request.with_profile(profile);
         }
+        if let Some(path) = &payload.lastconn_path {
+            request = request.with_lastconn_path(path);
+        }
         if let Some(mode) = &payload.mode {
             request.mode = mode.clone();
         }
@@ -442,6 +451,9 @@ fn tunnel_spec_of(payload: &TunnelPayload) -> std::result::Result<api::TunnelSpe
     }
     if let Some(keepalive) = payload.keepalive {
         spec.keepalive = keepalive;
+    }
+    if let Some(path) = &payload.lastconn_path {
+        spec = spec.with_lastconn_path(path);
     }
     Ok(spec)
 }

@@ -13,13 +13,41 @@ pub(crate) fn data_check_enabled() -> bool {
     crate::settings::var("AETHER_MASQUE_NO_DATA_CHECK").is_err()
 }
 
+static PATIENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `AETHER_MASQUE_ADAPTIVE`: let the timeouts grow on a weak network. On unless the variable says
+/// `0`, `false`, `off` or `no`.
+fn adaptive_enabled() -> bool {
+    !matches!(
+        crate::settings::var("AETHER_MASQUE_ADAPTIVE")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_lowercase())
+            .as_deref(),
+        Some("0") | Some("false") | Some("off") | Some("no")
+    )
+}
+
+/// Switches between the fast timeouts (a good network: a dead gateway is dropped quickly) and the
+/// patient ones (a weak network: a slow gateway gets time to come up). The connect loop turns it
+/// on when a whole round of gateways failed or a tunnel died at once, and off after a long
+/// healthy session.
+pub(crate) fn set_patient(on: bool) {
+    let on = on && adaptive_enabled();
+    PATIENT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn patient() -> bool {
+    PATIENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn validation_timeout() -> std::time::Duration {
     let secs = crate::settings::var("AETHER_MASQUE_VALIDATE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .map(|v| v.min(86_400))
-        .unwrap_or(10);
+        .unwrap_or(if patient() { 20 } else { 10 });
     std::time::Duration::from_secs(secs)
 }
 

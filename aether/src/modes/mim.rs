@@ -8,6 +8,7 @@ use super::{
 };
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::mim_endpoints_from_env;
+use crate::modes::sni_probe::{ensure_sni_or_default, SniWatch};
 use crate::modes::masque::{
     establish_masque, hunt_masque_peer, masque_reconnect_delay, masque_startup_timeout, Hop,
     MasqueHop,
@@ -268,6 +269,7 @@ pub(crate) async fn run_mim(
     primary: account::Identity,
     secondary: account::Identity,
     listeners: Listeners,
+    lastconn_path: String,
 ) -> Result<()> {
     let pinned = mim_endpoints_from_env()?;
 
@@ -290,7 +292,32 @@ pub(crate) async fn run_mim(
     let mut scan_settings: Option<(String, prober::IpScan)> = None;
     const MAX_CONSECUTIVE_FAILS: u32 = 2;
 
+    // Auto SNI: resolve the server name ONCE, before the first hunt / hop (every hop reads it).
+    ensure_sni_or_default(
+        &primary,
+        &lastconn_path,
+        pinned.outer,
+        &mut scan_settings,
+        MIM_MANUAL_TIP,
+    )
+    .await;
+    // Server-name failures (outer and inner hop share one name); NOT `consecutive_fails`, which
+    // counts gateways.
+    let mut sni_watch = SniWatch::default();
+
     loop {
+        // Between sessions: re-test the name after repeated handshake failures, or resolve it if
+        // nothing is resolved yet (no-op in manual / base mode and while a name is resolved).
+        sni_watch
+            .before_cycle(
+                &primary,
+                &lastconn_path,
+                pinned.outer,
+                &mut scan_settings,
+                MIM_MANUAL_TIP,
+            )
+            .await;
+
         if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
             if pinned.outer.is_none() {
                 if let Some(peer) = outer_peer.take() {
@@ -349,8 +376,11 @@ pub(crate) async fn run_mim(
 
         outer_peer = Some(outer);
 
+        // An untested IPv6 name is tested once on this IPv4 outer gateway (no-op otherwise).
+        sni_watch.peer_chosen(&primary, &lastconn_path, outer).await;
+
         let started = Instant::now();
-        match run_masque_in_masque(
+        let ended = run_masque_in_masque(
             &primary,
             &secondary,
             outer,
@@ -358,8 +388,11 @@ pub(crate) async fn run_mim(
             tls::session_ech(),
             &listeners,
         )
-        .await
-        {
+        .await;
+        // Only a TLS handshake failure of the OUTER hop counts (inner hop errors are swallowed
+        // inside `run_masque_in_masque`); keyed by the outer gateway's family.
+        sni_watch.session_ended(&lastconn_path, outer, &ended, started.elapsed());
+        match ended {
             Ok(()) => log::warn!("[-] masque-in-masque tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] masque-in-masque tunnel ended: {e}; reconnecting"),
         }

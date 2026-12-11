@@ -285,15 +285,69 @@ record_size_limit, signature_algorithms_cert, encrypt_then_mac, post_handshake_a
 and more than one point format. It always sends psk_key_exchange_modes with TLS
 1.3, a key share of its own for each group, and its own order of the extensions.
 
-The MASQUE handshakes, on both carriers, put `www.cloudflare.com` in their
-ClientHello as the server name; `--masque-sni <name>` puts another one there, such
-as `consumer-masque.cloudflareclient.com`, the one the WARP client sends. Only the
-TLS name changes: the HTTP host, the `:authority` of the CONNECT request, stays
-`cloudflareaccess.com`. The name goes into every MASQUE handshake: the scans and
+The MASQUE handshakes, on both carriers, put a server name in their ClientHello.
+`--masque-sni` (`AETHER_MASQUE_SNI`) decides which, in one of three modes:
+
+- `auto`, the default (an empty value means the same): aether tests a list of names
+  against a gateway and sends the best one that passes. See below.
+- `base`: always `www.cloudflare.com`, the fixed name earlier releases sent.
+- a domain name, such as `consumer-masque.cloudflareclient.com`, the one the WARP
+  client sends: sent as it is, with no test.
+
+Only the TLS name changes: the HTTP host, the `:authority` of the CONNECT request,
+stays `cloudflareaccess.com`. The name goes into every MASQUE handshake: the scans and
 checks of gateways, the tunnel, and both hops of MASQUE-in-MASQUE. With `--ech` it is
 the name inside the encrypted ClientHello, and the one in the clear is the config's
-public name. A value that is no domain name, an IP address among them, stops the
-core as it starts.
+public name. A value that is neither `auto`, `base` nor a domain name, an IP address
+among them, stops the core as it starts.
+
+`auto` exists because some networks block MASQUE over HTTP/2 on IPv4 when the name is
+`www.cloudflare.com`, while another name, such as `chatgpt.com`, still passes. It
+tests names once, when the tunnel is being set up, and never while data flows:
+
+- The candidates are `chatgpt.com`, `discord.com`, `spotify.com`, `cloudflare.com`,
+  `www.cloudflare.com`, `cloudflareaccess.com`,
+  `consumer-masque.cloudflareclient.com` and `one.one.one.one`, best first.
+  `--masque-sni-list a,b,c` (`AETHER_MASQUE_SNI_LIST`) replaces the list; a name in it
+  that is no domain name is dropped with a warning, and a list with no valid name
+  leaves the built-in one.
+- Each test is a real MASQUE connect-ip check of one gateway, over the carrier that
+  runs (HTTP/2 or HTTP/3), with the same fragmenting and ECH settings as the tunnel,
+  so a name the network lets through the handshake but cuts afterwards does not pass.
+  Up to 4 tests run side by side, each gets 3 seconds, and the whole test ends after
+  6 seconds. Of the names that pass, the fastest wins.
+- The winner is saved per carrier (HTTP/2 or HTTP/3) and IP family (IPv4 or IPv6), in
+  a small file next to the last-connection file: the `--config` path with
+  `-lastconn-sni` before its extension, `aether-lastconn-sni.toml` for the default
+  `aether.toml`. The next start tries that name first, for up to 3 seconds, and only
+  tests the others when it fails. An entry older than 7 days is ignored.
+- Two failures in a row of the saved name (a test of it that fails, or a session of
+  the tunnel that ends in the TLS handshake) make aether forget it and test all
+  candidates again, at the next start or at the next reconnect. A startup timeout counts
+  as well, since a block that drops packets looks like one; the drop of a tunnel that
+  was established is not counted. A session that stays up for five minutes clears the count, so two failures
+  only count when no good session lies between them.
+- The test runs on the gateway given by `--peer` or `--team`'s endpoint, else on the
+  newest remembered gateway, else on one that a normal scan finds. If no name passes
+  there, one more gateway is tried; if none does either, the core logs the
+  gateways and names it tried, carries on with the first candidate, and tests again
+  at the next reconnect. `--masque-sni <domain>` or `--masque-sni base` skips the
+  test.
+- An IPv6 gateway is not tested, because the blocking is on IPv4 only: aether sends
+  the saved IPv6 name, else the first candidate, and tests it once on the first IPv4
+  gateway it uses afterwards.
+- Clients that drive the core through the API or the C interface (`aether_scan_start`,
+  `aether_verify_start`, `aether_tunnel_start`) get the same test: the scan settles the
+  name on the gateway it finds (one more gateway if no name passes), and the verify and
+  the tunnel settle it too if nothing is resolved yet. A failed verify or a tunnel that
+  ends in the TLS handshake makes the next call test again. Pass the `lastconn_path` that
+  `aether_identity_open` returned, as `lastconn_path`, in the scan, verify and tunnel
+  payloads, so the winner is cached beside it; with none it is cached in the temp dir.
+  `aether_core_start` runs the CLI flow and needs nothing extra.
+
+The log shows what happened, for example `[sni] mode: auto | selected: chatgpt.com
+(118ms)`, `[sni] mode: auto | using cached: discord.com`, `[sni] mode: manual |
+using: spotify.com` or `[sni] mode: base | using: www.cloudflare.com`.
 
 `--ech auto` fetches an Encrypted Client Hello config and hides the server name
 altogether, when the network permits it, on the MASQUE handshakes, on both
@@ -737,7 +791,8 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_QUICK_RECONNECT` | reuse the saved endpoint |
 | `AETHER_MASQUE_HTTP2`, `AETHER_MASQUE_H2_PEER` | HTTP/2 carrier; `--h3` sets it to `0` |
 | `AETHER_QUIC_V2` | `0` turns off the QUIC v2 opener (on by default) |
-| `AETHER_MASQUE_SNI` | server name of the MASQUE ClientHello (default `www.cloudflare.com`); the HTTP host stays |
+| `AETHER_MASQUE_SNI` | server name of the MASQUE ClientHello: `auto` (default), `base` (`www.cloudflare.com`) or a domain name; the HTTP host stays |
+| `AETHER_MASQUE_SNI_LIST` | comma-separated names `auto` chooses from, best first |
 | `AETHER_ECH` | `auto` or a base64 config, for MASQUE and the WARP API |
 | `AETHER_ECH_DNS` | resolver `--ech auto` asks (`udp://`, `tcp://` or `https://`) |
 | `AETHER_ECH_DOMAIN` | domain whose ECH config `--ech auto` takes |
@@ -745,6 +800,14 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_MASQUE_STARTUP_SECS` | startup deadline |
 | `AETHER_MASQUE_VALIDATE_SECS`, `AETHER_WG_VALIDATE_SECS` | data-check timeout |
 | `AETHER_MASQUE_NO_DATA_CHECK`, `AETHER_WG_NO_DATA_CHECK` | skip the data check |
+| `AETHER_MASQUE_RACE` | how many remembered gateways a connect races at once, 1 to 6 (default 3). The first tunnel that validates its data plane wins; the others are dropped |
+| `AETHER_MASQUE_HEDGE_MS` | gap between the starts of the raced gateways, 100 to 10000 ms (default 1500) |
+| `AETHER_SNI_TRUST_CACHE` | on by default; `0`, `false`, `off` or `no` tests the cached server name before connecting instead of trusting it |
+| `AETHER_SNI_SECOND_GATEWAY` | off by default; `1` tests the server names on a second gateway when the first one failed all of them |
+| `AETHER_HEALTH_CHECK` | on by default; `0`, `false`, `off` or `no` turns it off. Watches a running MASQUE tunnel with a small HTTP probe (`www.gstatic.com`). If it fails several times in a row the tunnel is closed, the gateway rests for 2 minutes and Aether reconnects through another one. It catches gateways that pass the handshake and keepalive but carry no traffic |
+| `AETHER_HEALTH_INTERVAL_SECS` | gap between health probes, 1 to 300 (default 8) |
+| `AETHER_HEALTH_FAILURES` | failed probes in a row that close the tunnel, 1 to 20 (default 3) |
+| `AETHER_MASQUE_ADAPTIVE` | on by default; `0`, `false`, `off` or `no` turns it off. Connects fast on a good network and patiently on a weak one: when every gateway fails in time or a tunnel dies at once, Aether tries again with longer timeouts (startup 30 s, data check 20 s, HTTP/2 keepalive 20 s, gateways raced 3 s apart) and goes back to the fast ones after a tunnel has stayed up for 5 minutes |
 | `AETHER_MASQUE_RECONNECT_SECS`, `AETHER_WG_RECONNECT_SECS` | reconnect delay |
 | `AETHER_WG_KEEPALIVE` | WireGuard keepalive |
 | `AETHER_WG_NO_PROFILE_RETRY` | do not retry other profiles |

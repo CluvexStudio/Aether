@@ -27,6 +27,7 @@ pub mod quic;
 mod relay;
 pub mod routing;
 pub mod settings;
+pub mod sni;
 pub mod sniff;
 pub mod socks;
 pub mod stats;
@@ -96,7 +97,10 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
 
     install_netstack_panic_guard();
     tls::check_tls_options()?;
-    quic::masque_sni()?;
+    // A name resolved by an earlier run of this process is no answer for this one.
+    sni::clear_resolved();
+    let sni_mode = sni::mode()?;
+    sni::log_fixed(&sni_mode);
     account::check_api_settings()?;
     upstream::check_setting()?;
     account::forget_api_ech();
@@ -311,7 +315,8 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
                     secondary.ipv4
                 );
                 let _ech = tls::EchSession::start(resolve_ech().await?);
-                run_mim(primary, secondary, listeners).await
+                let lastconn_path = lastconn_path(&primary_path);
+                run_mim(primary, secondary, listeners, lastconn_path).await
             }
         }
     };
