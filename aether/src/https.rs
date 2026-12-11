@@ -12,6 +12,7 @@ use tokio::net::TcpStream;
 
 use crate::error::{AetherError, Result};
 use crate::fragment::{FragmentConfig, FragmentingStream};
+use crate::tcp_desync::{TcpDesyncConfig, TcpDesyncStream};
 use crate::tls::{Fingerprint, ALPN_H2_HTTP1};
 
 /// The most of an answer that is read.
@@ -135,6 +136,8 @@ async fn exchange(
         }
         let tcp = dial(address, port).await?;
         let _ = tcp.set_nodelay(true);
+        let direct_tcp = crate::upstream::configured().is_none();
+        let tcp = TcpDesyncStream::new(tcp, TcpDesyncConfig::from_env_for_path(direct_tcp));
         let stream = FragmentingStream::new(tcp, fragment);
         match tokio_boring::connect(config, request.sni.unwrap_or(request.host), stream).await {
             Ok(tls) => break tls,
