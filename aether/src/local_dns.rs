@@ -152,6 +152,9 @@ impl FakeIpPool {
             return None;
         }
         let cap = capacity.max(16).min(usable as usize);
+        // Randomize starting offset per process epoch so restarting Aether avoids colliding
+        // with stale OS/browser DNS cache entries from a previous session.
+        let epoch_offset = 1 + (rand::random::<u32>() % usable);
         Some(Self {
             network,
             mask,
@@ -162,7 +165,7 @@ impl FakeIpPool {
                 ip_to_domain: HashMap::new(),
                 order: VecDeque::new(),
                 clock: 0,
-                next_offset: 1,
+                next_offset: epoch_offset,
             }),
         })
     }
