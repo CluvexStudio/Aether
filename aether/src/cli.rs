@@ -60,7 +60,8 @@ Connection:
                            utunN on macOS)
   --tun-mtu <n>            TUN interface MTU, 576..=9000 (default 1280)
   --tun-ipv4 <cidr>        TUN IPv4 address/prefix (default 172.16.0.2/30)
-  --tun-ipv6 <cidr>        optional TUN IPv6 address/prefix (off by default)
+  --tun-ipv6 <cidr>        TUN IPv6 address/prefix (auto ULA on IPv6 hosts; 'off' disables)
+  --tun-block-ipv6         sinkhole host IPv6 in --tun mode to prevent IPv6 leaks
   --tun-fd <fd>            use an already-opened TUN file descriptor (e.g. Android VpnService)
   --tun-no-route           configure the TUN interface without installing split
                            default routes or a peer bypass route
@@ -451,6 +452,7 @@ Environment variables:
   AETHER_TUN_MTU                   --tun-mtu
   AETHER_TUN_IPV4                  --tun-ipv4
   AETHER_TUN_IPV6                  --tun-ipv6
+  AETHER_TUN_BLOCK_IPV6            --tun-block-ipv6
   AETHER_TUN_NO_ROUTE              --tun-no-route
   AETHER_TUN_BYPASS_PRIVATE        --tun-bypass-private
   AETHER_WINTUN_DLL                --wintun-dll
@@ -649,6 +651,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--tun-mtu" => set("AETHER_TUN_MTU", next_value!()),
             "--tun-ipv4" => set("AETHER_TUN_IPV4", next_value!()),
             "--tun-ipv6" => set("AETHER_TUN_IPV6", next_value!()),
+            "--tun-block-ipv6" => set("AETHER_TUN_BLOCK_IPV6", "1"),
             "--tun-fd" => {
                 set("AETHER_TUN_FD", next_value!());
                 set("AETHER_TUN", "1");

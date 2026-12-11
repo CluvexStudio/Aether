@@ -15,6 +15,7 @@ use crate::error::{AetherError, Result};
 const DEFAULT_TUN_NAME: &str = "aether0";
 const DEFAULT_TUN_MTU: u16 = 1280;
 const DEFAULT_TUN_IPV4: &str = "172.16.0.2/30";
+const DEFAULT_TUN_IPV6_ULA: &str = "fd00:ae7::2/128";
 const MAX_IP_PACKET: usize = 65535;
 const MAX_IPV6_EXT_HEADERS: usize = 8;
 const MAX_FLOW_ENTRIES: usize = 8192;
@@ -28,6 +29,8 @@ pub struct TunConfig {
     pub mtu: u16,
     pub ipv4: String,
     pub ipv6: Option<String>,
+    pub ipv6_disabled: bool,
+    pub block_ipv6: bool,
     pub no_route: bool,
     pub bypass_private: bool,
     pub wintun_dll: Option<String>,
@@ -42,6 +45,8 @@ impl Default for TunConfig {
             mtu: DEFAULT_TUN_MTU,
             ipv4: DEFAULT_TUN_IPV4.to_string(),
             ipv6: None,
+            ipv6_disabled: false,
+            block_ipv6: false,
             no_route: false,
             bypass_private: false,
             wintun_dll: None,
@@ -93,10 +98,15 @@ impl TunConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_TUN_IPV4.to_string());
-        let ipv6 = crate::settings::var("AETHER_TUN_IPV6")
+        let raw_ipv6 = crate::settings::var("AETHER_TUN_IPV6")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+        let ipv6_disabled = raw_ipv6
+            .as_deref()
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "none" | "false" | "0"));
+        let ipv6 = if ipv6_disabled { None } else { raw_ipv6 };
+        let block_ipv6 = crate::settings::flag("AETHER_TUN_BLOCK_IPV6");
         let no_route = crate::settings::flag("AETHER_TUN_NO_ROUTE") || tun_fd.is_some();
         let bypass_private = crate::settings::flag("AETHER_TUN_BYPASS_PRIVATE");
         let wintun_dll = crate::settings::var("AETHER_WINTUN_DLL")
@@ -110,10 +120,36 @@ impl TunConfig {
             mtu,
             ipv4,
             ipv6,
+            ipv6_disabled,
+            block_ipv6,
             no_route,
             bypass_private,
             wintun_dll,
             tun_fd,
+        }
+    }
+
+    pub fn resolve_ipv6_anti_leak(&mut self, host_has_ipv6: bool) {
+        if self.no_route {
+            return;
+        }
+        if self.block_ipv6 {
+            if self.ipv6.is_none() {
+                self.ipv6 = Some(DEFAULT_TUN_IPV6_ULA.to_string());
+            }
+            return;
+        }
+        if self.ipv6.is_none() && host_has_ipv6 {
+            if self.ipv6_disabled {
+                log::warn!(
+                    "[!] SECURITY WARNING: --tun is running IPv4-only on an IPv6-capable host; IPv6 traffic may bypass the tunnel (pass --tun-block-ipv6 or omit --tun-ipv6 off)"
+                );
+            } else {
+                self.ipv6 = Some(DEFAULT_TUN_IPV6_ULA.to_string());
+                log::info!(
+                    "[+] tun: host has IPv6; auto-enabling IPv6 TUN anti-leak ({DEFAULT_TUN_IPV6_ULA}, pass --tun-block-ipv6 to sinkhole or --tun-ipv6 off to disable)"
+                );
+            }
         }
     }
 
@@ -529,6 +565,11 @@ pub fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
     o[0] == 198 && (o[1] == 18 || o[1] == 19)
 }
 
+pub fn is_fake_ip_v6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    segs[0] == 0xfc00 && (segs[1] & 0xc000) == 0
+}
+
 fn is_tunnel_virtual_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 172 && o[1] == 16 && o[2] == 0 && (o[3] & !0x03) == 0
@@ -548,6 +589,9 @@ pub fn should_bypass_tun(info: &IpPacketInfo) -> bool {
                 || v4.is_private()
         }
         IpAddr::V6(v6) => {
+            if is_fake_ip_v6(v6) {
+                return false;
+            }
             v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unspecified()
@@ -711,43 +755,178 @@ pub struct TunJournal {
 const TUN_JOURNAL_FILE: &str = "aether-tun-journal.json";
 
 pub fn tun_journal_path() -> std::path::PathBuf {
-    let base = crate::settings::var("AETHER_CONFIG_DIR")
+    if let Some(dir) = crate::settings::var("AETHER_CONFIG_DIR")
         .ok()
         .map(|s| std::path::PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(TUN_JOURNAL_FILE)
+    {
+        return dir.join(TUN_JOURNAL_FILE);
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid()` is a read-only POSIX syscall with no pointer preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return std::path::PathBuf::from("/run/aether").join(TUN_JOURNAL_FILE);
+        }
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return runtime_dir.join("aether").join(TUN_JOURNAL_FILE);
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return home.join(".config").join("aether").join(TUN_JOURNAL_FILE);
+        }
+        std::env::temp_dir()
+            .join(format!("aether-uid-{euid}"))
+            .join(TUN_JOURNAL_FILE)
+    }
+    #[cfg(windows)]
+    {
+        if let Some(prog_data) = std::env::var_os("ProgramData")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return prog_data.join("aether").join(TUN_JOURNAL_FILE);
+        }
+        std::env::temp_dir().join("aether").join(TUN_JOURNAL_FILE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::env::temp_dir().join(TUN_JOURNAL_FILE)
+    }
+}
+
+fn validate_journal_fields(journal: &TunJournal) -> io::Result<()> {
+    validate_tun_name(&journal.tun_name)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if let Some(ref peer) = journal.peer {
+        if peer.parse::<IpAddr>().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid peer IP in TUN journal: '{peer}'"),
+            ));
+        }
+    }
+    if let Some(ref gw) = journal.peer_gateway {
+        if gw.parse::<IpAddr>().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid peer_gateway IP in TUN journal: '{gw}'"),
+            ));
+        }
+    }
+    if let Some(ref dev) = journal.peer_dev_or_index {
+        let valid_idx = dev.parse::<u32>().is_ok_and(|n| n > 0);
+        let valid_name = validate_tun_name(dev).is_ok();
+        if !valid_idx && !valid_name {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid peer_dev_or_index in TUN journal: '{dev}'"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn write_tun_journal_to(path: &std::path::Path, journal: &TunJournal) -> io::Result<()> {
+    use std::io::Write;
+
+    validate_journal_fields(journal)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
     }
     let body = serde_json::to_vec_pretty(journal)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, body)?;
+    let nonce: u32 = rand::random();
+    let tmp = path.with_extension(format!("json.tmp.{}.{nonce:08x}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp)?;
+    if let Err(e) = file.write_all(&body).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
     #[cfg(windows)]
     {
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn read_tun_journal_from(path: &std::path::Path) -> io::Result<Option<TunJournal>> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let parsed = serde_json::from_slice(&bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            Ok(Some(parsed))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    use std::io::Read;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing non-regular TUN journal file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid()` is a read-only POSIX syscall with no pointer preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing TUN journal owned by uid {} (expected uid {euid})",
+                    meta.uid()
+                ),
+            ));
+        }
+        if (meta.mode() & 0o022) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing group/world-writable TUN journal file",
+            ));
+        }
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(65536) as usize);
+    file.by_ref().take(65536).read_to_end(&mut bytes)?;
+    let parsed: TunJournal = serde_json::from_slice(&bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    validate_journal_fields(&parsed)?;
+    Ok(Some(parsed))
 }
 
 fn pid_is_alive(pid: u32) -> bool {
@@ -795,6 +974,10 @@ fn pid_is_alive(pid: u32) -> bool {
 }
 
 fn apply_journal_route_cleanup(journal: &TunJournal) {
+    if let Err(e) = validate_journal_fields(journal) {
+        log::warn!("[!] refusing unsafe TUN journal cleanup: {e}");
+        return;
+    }
     let bypass = journal
         .peer
         .as_deref()
@@ -877,36 +1060,20 @@ fn rfc1624_update_u16(csum: u16, old: u16, new: u16) -> u16 {
 /// in place with an O(1) RFC 1624 incremental checksum update, eliminating PMTU blackholes when
 /// middleboxes drop ICMP Fragmentation Needed / Packet Too Big messages.
 pub(crate) fn clamp_tcp_syn_mss(pkt: &mut [u8], mtu: u16) -> bool {
-    if pkt.is_empty() {
+    let Some((version, protocol, tcp_off, total_len, non_first_fragment)) = l4_offset(pkt) else {
+        return false;
+    };
+    if protocol != 6 || non_first_fragment || total_len < tcp_off + 20 {
         return false;
     }
-    let version = pkt[0] >> 4;
-    let (tcp_off, max_mss) = match version {
-        4 => {
-            if pkt.len() < 20 {
-                return false;
-            }
-            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
-            if ihl < 20 || pkt.len() < ihl + 20 || pkt[9] != 6 {
-                return false;
-            }
-            // Skip non-initial IPv4 fragments.
-            if (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff) != 0 {
-                return false;
-            }
-            (ihl, mtu.saturating_sub(40).max(536))
-        }
-        6 => {
-            if pkt.len() < 60 || pkt[6] != 6 {
-                return false;
-            }
-            (40usize, mtu.saturating_sub(60).max(536))
-        }
+    let max_mss = match version {
+        4 => mtu.saturating_sub(40).max(536),
+        6 => mtu.saturating_sub(60).max(536),
         _ => return false,
     };
 
     let data_off = ((pkt[tcp_off + 12] >> 4) as usize) * 4;
-    if data_off < 20 || pkt.len() < tcp_off + data_off {
+    if data_off < 20 || total_len < tcp_off + data_off {
         return false;
     }
     // Only clamp SYN packets (SYN=0x02).
@@ -1247,11 +1414,18 @@ pub struct TunRuntime {
 
 impl TunRuntime {
     pub fn open_from_env() -> Result<Option<Self>> {
-        let cfg = TunConfig::from_env_checked()?;
+        let mut cfg = TunConfig::from_env_checked()?;
         if !cfg.enabled {
             return Ok(None);
         }
+        let host_has_ipv6 = local_egress_snapshot().local_v6.is_some();
+        cfg.resolve_ipv6_anti_leak(host_has_ipv6);
         let ipv4_label = cfg.ipv4.clone();
+        let ipv6_label = if cfg.block_ipv6 {
+            "blocked".to_string()
+        } else {
+            cfg.ipv6.clone().unwrap_or_else(|| "off".to_string())
+        };
         #[cfg(unix)]
         let (io, backend) = if let Some(raw_fd) = cfg.tun_fd {
             open_tun_from_fd(raw_fd, &cfg)?
@@ -1262,7 +1436,7 @@ impl TunRuntime {
         let (io, backend) = open_os_tun(&cfg)?;
         let runtime = Self::from_io(io, cfg, backend)?;
         log::info!(
-            "[+] native L3 TUN ready: {} (mtu {}, ipv4={ipv4_label})",
+            "[+] native L3 TUN ready: {} (mtu {}, ipv4={ipv4_label}, ipv6={ipv6_label})",
             runtime.name,
             runtime.mtu
         );
@@ -1280,6 +1454,7 @@ impl TunRuntime {
         let tun_v4 = cfg.local_v4();
         let tun_v6 = cfg.local_v6();
         let bypass_private = cfg.bypass_private;
+        let block_ipv6 = cfg.block_ipv6;
         let block_dot_on_fakeip = match crate::settings::var("AETHER_TUN_BLOCK_DOT_ON_FAKEIP") {
             Ok(v) if !v.trim().is_empty() => crate::settings::is_truthy(&v),
             _ => cfg.tun_fd.is_some() && crate::settings::flag("AETHER_DNS_FAKEIP"),
@@ -1305,6 +1480,10 @@ impl TunRuntime {
                     tx_stats.malformed_packets.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
+                if block_ipv6 && info.version == 6 {
+                    tx_stats.bypassed_packets.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 if bypass_private && should_bypass_tun(&info) {
                     tx_stats.bypassed_packets.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -4099,10 +4278,7 @@ mod tests {
             mtu: 1280,
             ipv4: "172.16.0.2/30".to_string(),
             ipv6: Some("fd00::2/128".to_string()),
-            no_route: false,
-            bypass_private: false,
-            wintun_dll: None,
-            tun_fd: None,
+            ..TunConfig::default()
         };
         let mut guard = RouteGuard::setup(
             &cfg,
@@ -4157,11 +4333,8 @@ mod tests {
             name: "aether0".to_string(),
             mtu: 1280,
             ipv4: "10.200.0.2/30".to_string(),
-            ipv6: None,
-            no_route: false,
             bypass_private: true,
-            wintun_dll: None,
-            tun_fd: None,
+            ..TunConfig::default()
         };
         let rt = TunRuntime::from_io(
             io,
@@ -4366,11 +4539,10 @@ mod tests {
             name: "aether-smoke0".to_string(),
             mtu: 1280,
             ipv4: "172.16.99.2/30".to_string(),
-            ipv6: None,
             no_route: true,
             bypass_private: true,
             wintun_dll: std::env::var("AETHER_WINTUN_DLL").ok(),
-            tun_fd: None,
+            ..TunConfig::default()
         };
         let (io, backend) = open_os_tun(&cfg).expect("open wintun");
         let rt = TunRuntime::from_io(io, cfg, backend).expect("start tun runtime");
@@ -4623,5 +4795,49 @@ mod tests {
         for ip in ["104.16.132.229", "162.159.199.2", "198.18.0.5", "2606:4700::1"] {
             assert!(!is_known_doh_resolver_ip(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[test]
+    fn tun_journal_rejects_injected_fields_and_ext_hdr_mss_clamp_and_ipv6_anti_leak() {
+        let bad_name = TunJournal {
+            pid: std::process::id(),
+            tun_name: "eth0;rm".to_string(),
+            has_v6: false,
+            if_index: None,
+            peer: None,
+            peer_gateway: None,
+            peer_dev_or_index: None,
+        };
+        assert!(validate_journal_fields(&bad_name).is_err());
+
+        let mut v6 = vec![0u8; 80];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&40u16.to_be_bytes());
+        v6[6] = 0; // Hop-by-Hop
+        v6[7] = 64;
+        v6[40] = 60; // DestOpts
+        v6[48] = 6; // TCP
+        v6[56 + 12] = 0x60;
+        v6[56 + 13] = 0x02;
+        v6[56 + 20] = 2;
+        v6[56 + 21] = 4;
+        v6[56 + 22..56 + 24].copy_from_slice(&1440u16.to_be_bytes());
+        assert!(clamp_tcp_syn_mss(&mut v6, 1280));
+        assert_eq!(u16::from_be_bytes([v6[78], v6[79]]), 1220);
+
+        let mut auto_cfg = TunConfig {
+            enabled: true,
+            ..TunConfig::default()
+        };
+        auto_cfg.resolve_ipv6_anti_leak(true);
+        assert_eq!(auto_cfg.ipv6.as_deref(), Some(DEFAULT_TUN_IPV6_ULA));
+
+        let mut block_cfg = TunConfig {
+            enabled: true,
+            block_ipv6: true,
+            ..TunConfig::default()
+        };
+        block_cfg.resolve_ipv6_anti_leak(false);
+        assert_eq!(block_cfg.ipv6.as_deref(), Some(DEFAULT_TUN_IPV6_ULA));
     }
 }
