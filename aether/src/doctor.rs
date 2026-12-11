@@ -33,6 +33,8 @@ pub struct SystemCheck {
 pub struct EgressCheck {
     pub ipv4_local: Option<String>,
     pub ipv6_local: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nat64_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -452,6 +454,39 @@ pub fn build_recommendations(
     recs
 }
 
+fn parse_nat64_prefix(addrs: &[std::net::Ipv6Addr]) -> Option<String> {
+    const IPV4ONLY_A: [u8; 4] = [192, 0, 0, 170];
+    const IPV4ONLY_B: [u8; 4] = [192, 0, 0, 171];
+    for addr in addrs {
+        let mut octets = addr.octets();
+        let low = &octets[12..16];
+        if low == IPV4ONLY_A || low == IPV4ONLY_B {
+            if octets[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+                || octets[..12] == [0u8; 12]
+            {
+                continue;
+            }
+            octets[12..16].copy_from_slice(&[0, 0, 0, 0]);
+            return Some(format!("{}/96", std::net::Ipv6Addr::from(octets)));
+        }
+    }
+    None
+}
+
+async fn detect_nat64_prefix_str(timeout: Duration) -> Option<String> {
+    let found = tokio::time::timeout(timeout, tokio::net::lookup_host(("ipv4only.arpa", 0)))
+        .await
+        .ok()?
+        .ok()?;
+    let v6: Vec<std::net::Ipv6Addr> = found
+        .filter_map(|sa| match sa.ip() {
+            std::net::IpAddr::V6(ip) => Some(ip),
+            std::net::IpAddr::V4(_) => None,
+        })
+        .collect();
+    parse_nat64_prefix(&v6)
+}
+
 pub async fn run_diagnostics() -> DoctorReport {
     let tuning = crate::sysprofile::tuning();
     let system = SystemCheck {
@@ -466,9 +501,16 @@ pub async fn run_diagnostics() -> DoctorReport {
     };
 
     let (local_v4, local_v6) = local_egress_ips();
+    let has_v6_local = local_v6.is_some();
+    let nat64_prefix = if has_v6_local {
+        detect_nat64_prefix_str(Duration::from_millis(1200)).await
+    } else {
+        None
+    };
     let egress = EgressCheck {
         ipv4_local: local_v4.map(|ip| ip.to_string()),
         ipv6_local: local_v6.map(|ip| ip.to_string()),
+        nat64_prefix,
     };
 
     let bind_str = crate::settings::var("AETHER_SOCKS")
@@ -479,7 +521,7 @@ pub async fn run_diagnostics() -> DoctorReport {
     let bind = check_bind(&bind_str);
     let helpers = check_helpers();
 
-    let (trace, captive_portal, tcp443, tcp8095, udp443, udp4443) = tokio::join!(
+    let (trace, captive_portal, tcp443, tcp8095, udp443, udp4443, v6_probes) = tokio::join!(
         probe_cloudflare_trace(),
         probe_captive_portal(PROBE_TIMEOUT),
         probe_tcp(
@@ -498,8 +540,25 @@ pub async fn run_diagnostics() -> DoctorReport {
             "udp/4443 (162.159.198.1:4443)",
             "162.159.198.1:4443".parse().expect("valid addr")
         ),
+        async move {
+            if !has_v6_local {
+                return Vec::new();
+            }
+            let (tcp443_v6, udp443_v6) = tokio::join!(
+                probe_tcp(
+                    "tcp/443 ([2606:4700:103::1]:443)",
+                    "[2606:4700:103::1]:443".parse().expect("valid v6 addr")
+                ),
+                probe_udp_quic(
+                    "udp/443 ([2606:4700:103::1]:443)",
+                    "[2606:4700:103::1]:443".parse().expect("valid v6 addr")
+                ),
+            );
+            vec![tcp443_v6, udp443_v6]
+        },
     );
-    let probes = vec![tcp443, tcp8095, udp443, udp4443];
+    let mut probes = vec![tcp443, tcp8095, udp443, udp4443];
+    probes.extend(v6_probes);
     let recommendations = build_recommendations(
         &egress,
         &bind,
@@ -543,9 +602,14 @@ impl DoctorReport {
                 .unwrap_or_else(|| "n/a".into()),
         ));
         out.push_str(&format!(
-            "  Egress      : ipv4={} ipv6={}\n",
+            "  Egress      : ipv4={} ipv6={}{}\n",
             self.egress.ipv4_local.as_deref().unwrap_or("none"),
             self.egress.ipv6_local.as_deref().unwrap_or("none"),
+            self.egress
+                .nat64_prefix
+                .as_deref()
+                .map(|p| format!(" nat64={p}"))
+                .unwrap_or_default(),
         ));
         out.push_str(&format!(
             "  Bind port   : {} ({})\n",
@@ -668,6 +732,7 @@ mod tests {
         let egress = EgressCheck {
             ipv4_local: Some("192.168.1.5".into()),
             ipv6_local: None,
+            nat64_prefix: None,
         };
         let bind = BindCheck {
             address: "127.0.0.1:1819".into(),
