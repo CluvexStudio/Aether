@@ -103,6 +103,8 @@ Protocol:
                            of the way gool does, on the same carrier for both
                            hops (HTTP/3 in HTTP/3, or --h2 for HTTP/2 in HTTP/2)
   --protocol <name>        masque | wg | gool | mim
+  --auto                   probe IPv6/IPv4 and MASQUE transport variants automatically,
+                           caching the working selection per identity
 
 Classic gool (WARP-in-WARP) endpoints:
   Naming any of these selects the classic gool. Both hops are found by the
@@ -141,11 +143,26 @@ Scan mode:
                            candidate, so a gateway is only trusted once it has
                            genuinely carried traffic
 
+HTTP/2 connection pool:
+  --h2-pool <n>            flow-sharded parallel MASQUE HTTP/2 tunnels (1..=8,
+                           default 1; scales throughput when UDP is blocked)
+
 Obfuscation:
   --noize <profile>        off | light | firewall | balanced | gfw | aggressive
                            firewall is the default for MASQUE, balanced for
                            WireGuard and gool; reach for gfw when the default
                            does not get through
+
+Out-of-band QUIC bootstrap:
+  --oob-h2                 bootstrap the QUIC/H3 handshake inside a temporary
+                           HTTP/2 tunnel, then migrate directly to UDP
+  --oob-h2-peer <ip:port>  override the temporary HTTP/2 bootstrap peer
+  --oob-region <CC>        bootstrap QUIC/H3 connect-ip via an ephemeral foreign
+                           region (e.g. DE) on the same PoP, then migrate to direct
+                           UDP and tear down the bootstrap carrier (full direct speed
+                           with foreign WARP IPv4+IPv6 exit)
+  --oob-proxy <url>        use an existing SOCKS5/HTTP proxy for the temporary
+                           OOB QUIC bootstrap instead of spawning Psiphon
 
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
@@ -476,6 +493,7 @@ Environment variables:
   AETHER_PEER                      --peer
   AETHER_WG_PEER                   --wg-peer
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
+  AETHER_AUTO                      1 for --auto (automatic MASQUE transport selection)
   AETHER_GOOL_INNER                --gool-peer
   AETHER_GOOL_MODE                 classic for --gool-classic
   AETHER_WIW_OUTER_PEER            --wiw-outer
@@ -525,12 +543,17 @@ Environment variables:
                                    --disable-extension-permutation
   AETHER_WG_KEEPALIVE              --keepalive
   AETHER_WG_NO_PROFILE_RETRY       --no-profile-retry
+  AETHER_H2_POOL                   --h2-pool (1..=8, default 1)
   AETHER_TEAM                      --team
   AETHER_ACCESS_CLIENT_ID          --access-id
   AETHER_ACCESS_CLIENT_SECRET      --access-secret
   AETHER_ACCESS_TOKEN              --access-token
   AETHER_ACCESS_EMAIL              --access-email
   AETHER_GATEWAY                   --gateway
+  AETHER_QUIC_OOB_H2               1 for --oob-h2 (OOB QUIC bootstrap over H2)
+  AETHER_OOB_H2_PEER               --oob-h2-peer
+  AETHER_OOB_REGION                --oob-region (2-letter region code, e.g. DE)
+  AETHER_OOB_PROXY                 --oob-proxy (temporary bootstrap proxy URL)
   AETHER_ROUTE_BLOCK               --route-block
   AETHER_ROUTE_DIRECT              --route-direct
   AETHER_ROUTES_FILE               --routes
@@ -693,6 +716,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--mim-peers" => set("AETHER_MIM_PEERS", next_value!()),
             "--mim-scan" => set("AETHER_MIM_PEERS", "auto"),
             "--protocol" => set("AETHER_PROTOCOL", next_value!()),
+            "--auto" => set("AETHER_AUTO", "1"),
 
             "--scan" => set("AETHER_SCAN", next_value!()),
             "--turbo" => set("AETHER_SCAN", "turbo"),
@@ -721,6 +745,33 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 set("AETHER_WG_VALIDATE_SECS", &value);
             }
             "--startup-secs" => set("AETHER_MASQUE_STARTUP_SECS", next_value!()),
+            "--oob-h2" => {
+                set("AETHER_QUIC_OOB_H2", "1");
+                if crate::settings::var("AETHER_MASQUE_HTTP2").is_err()
+                    && crate::h2_pool::configured_pool_size() <= 1
+                {
+                    set("AETHER_MASQUE_HTTP2", "0");
+                }
+            }
+            "--oob-h2-peer" => set("AETHER_OOB_H2_PEER", next_value!()),
+            "--oob-region" => {
+                set("AETHER_OOB_REGION", next_value!());
+                set("AETHER_QUIC_OOB_H2", "1");
+                if crate::settings::var("AETHER_MASQUE_HTTP2").is_err()
+                    && crate::h2_pool::configured_pool_size() <= 1
+                {
+                    set("AETHER_MASQUE_HTTP2", "0");
+                }
+            }
+            "--oob-proxy" => {
+                set("AETHER_OOB_PROXY", next_value!());
+                set("AETHER_QUIC_OOB_H2", "1");
+                if crate::settings::var("AETHER_MASQUE_HTTP2").is_err()
+                    && crate::h2_pool::configured_pool_size() <= 1
+                {
+                    set("AETHER_MASQUE_HTTP2", "0");
+                }
+            }
             "--reconnect-secs" => {
                 let value = next_value!().clone();
                 set("AETHER_MASQUE_RECONNECT_SECS", &value);
@@ -733,6 +784,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--keepalive" => set("AETHER_WG_KEEPALIVE", next_value!()),
             "--no-profile-retry" => set("AETHER_WG_NO_PROFILE_RETRY", "1"),
+
+            "--h2-pool" => set("AETHER_H2_POOL", next_value!()),
 
             "--config" => set("AETHER_CONFIG", next_value!()),
             "--wg-config" => set("AETHER_WG_CONFIG", next_value!()),

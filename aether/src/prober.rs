@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -353,8 +353,8 @@ pub const MASQUE_GATEWAYS_V4: &[&str] = &[
 ];
 
 pub const MASQUE_VERIFIED_GATEWAYS: &[&str] = &[
-    "162.159.199.1",
     "162.159.199.2",
+    "162.159.199.1",
     "162.159.198.2",
     "162.159.198.1",
 ];
@@ -362,6 +362,12 @@ pub const MASQUE_VERIFIED_GATEWAYS: &[&str] = &[
 pub const MASQUE_ALT_PORTS: &[u16] = &[1701, 8095, 500, 4500];
 
 pub const MASQUE_PORTS: &[u16] = &[443, 500, 1701, 4500, 4443, 8443, 8095];
+
+/// Dedicated-port-first order used for Wave-0 interleaving so UDP-443 throttling does not
+/// stall the scan on 297 dead port-443 candidates before trying dedicated ports.
+const MASQUE_DEDICATED_FIRST_PORTS: &[u16] = &[4443, 8095, 8443, 443, 4500, 1701, 500];
+
+const MASQUE_WAVE0_GATEWAYS_V6: &[&str] = &["2606:4700:103::1"];
 
 pub const MASQUE_CIDRS_V6: &[&str] = &[
     "2606:4700:d0::/48",
@@ -468,6 +474,56 @@ impl IpScan {
     }
 }
 
+/// Runtime circuit breaker for ports that fail consecutively with zero hits
+/// (such as L4-blocked UDP 443), while never tripping the last remaining port.
+pub(crate) struct DeadPortBreaker {
+    misses: HashMap<u16, u32>,
+    hits: HashSet<u16>,
+    dead: HashSet<u16>,
+    total_ports: usize,
+}
+
+impl DeadPortBreaker {
+    const TRIP_THRESHOLD: u32 = 8;
+
+    pub(crate) fn new(ports: &[u16]) -> Self {
+        let unique: HashSet<u16> = ports.iter().copied().collect();
+        Self {
+            misses: HashMap::new(),
+            hits: HashSet::new(),
+            dead: HashSet::new(),
+            total_ports: unique.len(),
+        }
+    }
+
+    pub(crate) fn is_dead(&self, port: u16) -> bool {
+        self.dead.contains(&port)
+    }
+
+    pub(crate) fn record_hit(&mut self, port: u16) {
+        self.hits.insert(port);
+        self.misses.remove(&port);
+        self.dead.remove(&port);
+    }
+
+    pub(crate) fn record_miss(&mut self, port: u16) {
+        if self.hits.contains(&port) || self.dead.contains(&port) {
+            return;
+        }
+        if self.total_ports <= 1 || self.dead.len() + 1 >= self.total_ports {
+            return;
+        }
+        let count = self.misses.entry(port).or_insert(0);
+        *count += 1;
+        if *count >= Self::TRIP_THRESHOLD {
+            self.dead.insert(port);
+            log::debug!(
+                "[-] dead-port breaker: skipping port {port} after {count} consecutive misses with 0 hits"
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanMode {
     Turbo,
@@ -502,59 +558,64 @@ impl ScanMode {
         match self {
             ScanMode::Turbo => Strategy {
                 concurrency: 20,
-                per_probe_timeout: Duration::from_millis(6000),
-                overall_deadline: Duration::from_secs(45),
+                per_probe_timeout: Duration::from_millis(3500),
+                overall_deadline: Duration::from_secs(35),
                 quiet_after_first: Duration::from_secs(0),
                 target_successes: 1,
                 early_exit_first: true,
                 full_subnet: false,
                 sample_per_cidr: 64,
+                interleave_verified: true,
             },
             ScanMode::Balanced => Strategy {
                 concurrency: 16,
-                per_probe_timeout: Duration::from_millis(6000),
-                overall_deadline: Duration::from_secs(120),
-                quiet_after_first: Duration::from_secs(20),
-                target_successes: 6,
+                per_probe_timeout: Duration::from_millis(4000),
+                overall_deadline: Duration::from_secs(90),
+                quiet_after_first: Duration::from_millis(2500),
+                target_successes: 4,
                 early_exit_first: false,
                 full_subnet: false,
                 sample_per_cidr: 140,
+                interleave_verified: true,
             },
             ScanMode::Thorough => Strategy {
                 concurrency: 20,
-                per_probe_timeout: Duration::from_millis(10000),
-                overall_deadline: Duration::from_secs(300),
-                quiet_after_first: Duration::from_secs(30),
+                per_probe_timeout: Duration::from_millis(6000),
+                overall_deadline: Duration::from_secs(240),
+                quiet_after_first: Duration::from_secs(12),
                 target_successes: 0,
                 early_exit_first: false,
                 full_subnet: true,
                 sample_per_cidr: 0,
+                interleave_verified: true,
             },
             ScanMode::Verified => Strategy {
                 concurrency: 16,
-                per_probe_timeout: Duration::from_millis(5000),
-                overall_deadline: Duration::from_secs(60),
-                quiet_after_first: Duration::from_secs(8),
-                target_successes: 4,
-                early_exit_first: false,
-                full_subnet: false,
-                sample_per_cidr: 48,
-            },
-            ScanMode::Ironclad => Strategy {
-                concurrency: 4,
-                per_probe_timeout: Duration::from_millis(15000),
-                overall_deadline: Duration::from_secs(180),
-                quiet_after_first: Duration::from_secs(15),
+                per_probe_timeout: Duration::from_millis(3500),
+                overall_deadline: Duration::from_secs(45),
+                quiet_after_first: Duration::from_secs(2),
                 target_successes: 3,
                 early_exit_first: false,
                 full_subnet: false,
+                sample_per_cidr: 48,
+                interleave_verified: true,
+            },
+            ScanMode::Ironclad => Strategy {
+                concurrency: 6,
+                per_probe_timeout: Duration::from_millis(8000),
+                overall_deadline: Duration::from_secs(120),
+                quiet_after_first: Duration::from_secs(4),
+                target_successes: 2,
+                early_exit_first: false,
+                full_subnet: false,
                 sample_per_cidr: 140,
+                interleave_verified: true,
             },
         }
     }
 }
 
-const IRONCLAD_TCPING_TIMEOUT: Duration = Duration::from_secs(10);
+const IRONCLAD_TCPING_TIMEOUT: Duration = Duration::from_secs(6);
 
 struct Strategy {
     concurrency: usize,
@@ -565,6 +626,7 @@ struct Strategy {
     early_exit_first: bool,
     full_subnet: bool,
     sample_per_cidr: usize,
+    interleave_verified: bool,
 }
 
 #[derive(Clone)]
@@ -599,6 +661,21 @@ pub async fn hunt_best_gateway_avoiding(
     mode: ScanMode,
     avoid: &HashSet<IpAddr>,
 ) -> Result<ProbeResult> {
+    hunt_top_gateways_avoiding(probe, mode, avoid, 1)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(AetherError::NoCleanEndpoint)
+}
+
+/// Scans for MASQUE gateways and returns up to `want` distinct-IP fastest results (fastest first).
+pub async fn hunt_top_gateways_avoiding(
+    probe: &MasqueProbe,
+    mode: ScanMode,
+    avoid: &HashSet<IpAddr>,
+    want: usize,
+) -> Result<Vec<ProbeResult>> {
+    let want = want.max(1);
     let mut st = mode.strategy();
     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
     let timeout = st.per_probe_timeout;
@@ -612,6 +689,11 @@ pub async fn hunt_best_gateway_avoiding(
             return Err(AetherError::NoCleanEndpoint);
         }
     }
+    let effective_ports: Vec<u16> = if st.interleave_verified && probe.ports == MASQUE_PORTS {
+        MASQUE_DEDICATED_FIRST_PORTS.to_vec()
+    } else {
+        probe.ports.clone()
+    };
     let candidates = leave_out(
         build_candidates(&st, &probe.ports, effective_ip, zero_trust_mode()),
         avoid,
@@ -628,25 +710,34 @@ pub async fn hunt_best_gateway_avoiding(
         mode.label(),
         effective_ip.label(),
         candidates.len(),
-        probe.ports,
+        effective_ports,
         st.concurrency,
         st.per_probe_timeout,
         st.overall_deadline,
     );
 
     let ironclad = mode == ScanMode::Ironclad;
+    let breaker = Arc::new(parking_lot::Mutex::new(DeadPortBreaker::new(&effective_ports)));
+    let producer_breaker = Arc::clone(&breaker);
 
-    let stream = futures::stream::iter(
-        candidates
-            .into_iter()
-            .map(|(ip, port)| verify_one(probe, ip, port, timeout, ironclad)),
-    )
+    let stream = futures::stream::unfold(candidates.into_iter(), move |mut iter| {
+        let breaker = Arc::clone(&producer_breaker);
+        async move {
+            loop {
+                let cand = iter.next()?;
+                if !breaker.lock().is_dead(cand.1) {
+                    return Some((cand, iter));
+                }
+            }
+        }
+    })
+    .map(|(ip, port)| async move { (port, verify_one(probe, ip, port, timeout, ironclad).await) })
     .buffer_unordered(st.concurrency);
     tokio::pin!(stream);
 
     let deadline = Instant::now() + st.overall_deadline;
-    let mut best: Option<ProbeResult> = None;
-    let mut found = 0usize;
+    let mut results: Vec<ProbeResult> = Vec::new();
+    let mut distinct_ips: HashSet<IpAddr> = HashSet::new();
     let mut quiet_until: Option<Instant> = None;
 
     loop {
@@ -656,7 +747,7 @@ pub async fn hunt_best_gateway_avoiding(
         };
         let remaining = effective.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            if best.is_some() {
+            if !results.is_empty() {
                 if quiet_until.is_some() {
                     log::info!("[+] no new gateways recently, finalizing selection");
                 } else {
@@ -672,31 +763,35 @@ pub async fn hunt_best_gateway_avoiding(
             item = stream.next() => {
                 match item {
                     None => break,
-                    Some(None) => continue,
-                    Some(Some(pr)) => {
+                    Some((port, None)) => {
+                        breaker.lock().record_miss(port);
+                        continue;
+                    }
+                    Some((port, Some(pr))) => {
+                        breaker.lock().record_hit(port);
                         log::info!("[+] candidate ok {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
                         if st.early_exit_first {
-                            return Ok(pr);
+                            return Ok(vec![pr]);
                         }
-                        best = Some(match best {
-                            Some(cur) if cur.rtt <= pr.rtt => cur,
-                            _ => pr,
-                        });
-                        found += 1;
+                        let is_new_ip = distinct_ips.insert(pr.ip);
+                        results.push(pr);
 
-                        if st.target_successes > 0 && found >= st.target_successes && quiet_until.is_none() {
-                            log::info!("[+] reached target of {} gateways, selecting best", st.target_successes);
-                            if !st.quiet_after_first.is_zero() {
-                                quiet_until = Some(Instant::now() + st.quiet_after_first);
-                            } else {
-                                break;
-                            }
+                        if !st.quiet_after_first.is_zero() && (is_new_ip || quiet_until.is_none()) {
+                            quiet_until = Some(Instant::now() + st.quiet_after_first);
+                        }
+
+                        if st.target_successes > 0 && distinct_ips.len() >= st.target_successes {
+                            log::info!(
+                                "[+] reached target of {} distinct gateways, selecting best",
+                                st.target_successes
+                            );
+                            break;
                         }
                     }
                 }
             }
             _ = tokio::time::sleep(remaining) => {
-                if best.is_some() {
+                if !results.is_empty() {
                     if quiet_until.is_some() {
                         log::info!("[+] no new gateways recently, finalizing selection");
                     } else {
@@ -710,13 +805,22 @@ pub async fn hunt_best_gateway_avoiding(
         }
     }
 
-    match best {
-        Some(pr) => {
-            log::info!("[+] best gateway {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
-            Ok(pr)
-        }
-        None => Err(AetherError::NoCleanEndpoint),
+    if results.is_empty() {
+        return Err(AetherError::NoCleanEndpoint);
     }
+
+    results.sort_by_key(|pr| pr.rtt);
+    let mut seen_ip = HashSet::new();
+    let picked: Vec<ProbeResult> = results
+        .into_iter()
+        .filter(|pr| seen_ip.insert(pr.ip))
+        .take(want)
+        .collect();
+
+    if let Some(best) = picked.first() {
+        log::info!("[+] best gateway {}:{} rtt={:?}", best.ip, best.port, best.rtt);
+    }
+    Ok(picked)
 }
 
 /// `candidates` without the addresses in `avoid`, whatever their port.
@@ -763,9 +867,15 @@ async fn verify_one(
         };
     }
 
-    if crate::masque_h2::enabled() {
+    if crate::masque_h2::enabled() || crate::oob_quic::enabled() {
+        let raw_peer = SocketAddr::new(ip, port);
+        let peer = if !crate::masque_h2::enabled() && crate::oob_quic::enabled() {
+            crate::oob_quic::oob_h2_peer(raw_peer)
+        } else {
+            raw_peer
+        };
         let cfg = crate::masque_h2::H2TunnelConfig {
-            peer: SocketAddr::new(ip, port),
+            peer,
             sni: probe.sni.clone(),
             authority: probe.authority.clone(),
             path: probe.path.clone(),
@@ -808,10 +918,66 @@ async fn verify_one(
     }
 }
 
+fn interleave_ips(a: Vec<IpAddr>, b: Vec<IpAddr>) -> Vec<IpAddr> {
+    let mut res = Vec::with_capacity(a.len() + b.len());
+    let mut ia = a.into_iter();
+    let mut ib = b.into_iter();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(x), Some(y)) => {
+                res.push(x);
+                res.push(y);
+            }
+            (Some(x), None) => res.push(x),
+            (None, Some(y)) => res.push(y),
+            (None, None) => break,
+        }
+    }
+    res
+}
+
 fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec<(IpAddr, u16)> {
-    let primary = ports.first().copied().unwrap_or(443);
+    let effective_ports: Vec<u16> = if st.interleave_verified && ports == MASQUE_PORTS {
+        MASQUE_DEDICATED_FIRST_PORTS.to_vec()
+    } else if ports.is_empty() {
+        vec![443]
+    } else {
+        ports.to_vec()
+    };
+    let primary = effective_ports[0];
     let mut out: Vec<(IpAddr, u16)> = Vec::new();
     let mut seen: HashSet<(IpAddr, u16)> = HashSet::new();
+
+    if st.interleave_verified {
+        let wave_v4: Vec<IpAddr> = if ip.want_v4() {
+            if team {
+                MASQUE_SEEDS
+            } else {
+                MASQUE_VERIFIED_GATEWAYS
+            }
+            .iter()
+            .filter_map(|s| s.parse::<Ipv4Addr>().ok().map(IpAddr::V4))
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let wave_v6: Vec<IpAddr> = if ip.want_v6() {
+            MASQUE_WAVE0_GATEWAYS_V6
+                .iter()
+                .filter_map(|s| s.parse::<Ipv6Addr>().ok().map(IpAddr::V6))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let wave_ips = interleave_ips(wave_v4, wave_v6);
+        for &port in &effective_ports {
+            for &addr in &wave_ips {
+                if seen.insert((addr, port)) {
+                    out.push((addr, port));
+                }
+            }
+        }
+    }
 
     // Regular WARP's IPv4 scan is its gateways alone; a team's is the seeds, then the ranges.
     let (v4_seeds, ranges) = if team {
@@ -829,11 +995,10 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
     let seeds: Vec<Ipv4Addr> = v4_seeds.iter().filter_map(|s| s.parse().ok()).collect();
     let seeds6: Vec<Ipv6Addr> = v6_seeds.iter().filter_map(|s| s.parse().ok()).collect();
 
+    let mut v4_pool: Vec<IpAddr> = Vec::new();
     if ip.want_v4() {
         for a in &seeds {
-            if seen.insert((IpAddr::V4(*a), primary)) {
-                out.push((IpAddr::V4(*a), primary));
-            }
+            v4_pool.push(IpAddr::V4(*a));
         }
         let cidr_hosts: Vec<Vec<Ipv4Addr>> = ranges
             .iter()
@@ -849,19 +1014,16 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
         for i in 0..max_len {
             for hosts in &cidr_hosts {
                 if let Some(a) = hosts.get(i) {
-                    if seen.insert((IpAddr::V4(*a), primary)) {
-                        out.push((IpAddr::V4(*a), primary));
-                    }
+                    v4_pool.push(IpAddr::V4(*a));
                 }
             }
         }
     }
 
+    let mut v6_pool: Vec<IpAddr> = Vec::new();
     if ip.want_v6() {
         for a in &seeds6 {
-            if seen.insert((IpAddr::V6(*a), primary)) {
-                out.push((IpAddr::V6(*a), primary));
-            }
+            v6_pool.push(IpAddr::V6(*a));
         }
         let per = if st.sample_per_cidr == 0 {
             96
@@ -876,29 +1038,34 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
         for i in 0..max6 {
             for hosts in &cidr6 {
                 if let Some(a) = hosts.get(i) {
-                    if seen.insert((IpAddr::V6(*a), primary)) {
-                        out.push((IpAddr::V6(*a), primary));
-                    }
+                    v6_pool.push(IpAddr::V6(*a));
                 }
             }
         }
     }
 
-    if ip.want_v4() {
-        for a in &seeds {
-            for &port in ports {
-                if port != primary && seen.insert((IpAddr::V4(*a), port)) {
-                    out.push((IpAddr::V4(*a), port));
-                }
-            }
+    for addr in interleave_ips(v4_pool, v6_pool) {
+        if seen.insert((addr, primary)) {
+            out.push((addr, primary));
         }
     }
-    if ip.want_v6() {
-        for a in &seeds6 {
-            for &port in ports {
-                if port != primary && seen.insert((IpAddr::V6(*a), port)) {
-                    out.push((IpAddr::V6(*a), port));
-                }
+
+    let seed_addrs = interleave_ips(
+        if ip.want_v4() {
+            seeds.into_iter().map(IpAddr::V4).collect()
+        } else {
+            Vec::new()
+        },
+        if ip.want_v6() {
+            seeds6.into_iter().map(IpAddr::V6).collect()
+        } else {
+            Vec::new()
+        },
+    );
+    for addr in seed_addrs {
+        for &port in &effective_ports {
+            if port != primary && seen.insert((addr, port)) {
+                out.push((addr, port));
             }
         }
     }
@@ -1038,7 +1205,7 @@ mod tests {
         let v4 = build_candidates(&st, MASQUE_PORTS, IpScan::V4, true);
         for host in 1..=254u8 {
             let ip = IpAddr::V4(Ipv4Addr::new(162, 159, 199, host));
-            assert!(v4.contains(&(ip, 443)), "{ip}");
+            assert!(v4.contains(&(ip, 4443)), "{ip}");
         }
         // The gateways of WARP+ and Zero Trust on every port, as WARP's.
         for gateway in ["162.159.199.2", "162.159.197.2", "162.159.198.2"] {
@@ -1051,7 +1218,7 @@ mod tests {
         // carry an IPv4 address of the ranges in their last 32 bits, which ::1 cannot be.
         let v6 = build_candidates(&st, MASQUE_PORTS, IpScan::V6, true);
         let gateway: IpAddr = "2606:4700:103::1".parse().expect("an address");
-        assert_eq!(v6.first(), Some(&(gateway, 443)));
+        assert_eq!(v6.first(), Some(&(gateway, 4443)));
         for &port in MASQUE_PORTS {
             assert!(v6.contains(&(gateway, port)), "{port}");
         }
@@ -1063,20 +1230,13 @@ mod tests {
     }
 
     #[test]
-    fn without_a_team_the_ipv4_scan_tries_the_masque_gateways_alone_on_every_port() {
-        // In every mode: the gateways on the first port, in their order, then each of them on the
-        // other ports, and no other IPv4 address.
-        let gateways: Vec<IpAddr> = MASQUE_GATEWAYS_V4
+    fn without_a_team_the_ipv4_scan_leads_with_dedicated_ports_and_covers_all_gateways() {
+        let gateways: HashSet<IpAddr> = MASQUE_GATEWAYS_V4
             .iter()
+            .chain(MASQUE_VERIFIED_GATEWAYS.iter())
             .map(|gateway| gateway.parse().expect("an address"))
             .collect();
-        let (first, others) = MASQUE_PORTS.split_first().expect("a port");
-        let mut expected: Vec<(IpAddr, u16)> = gateways.iter().map(|ip| (*ip, *first)).collect();
-        for ip in &gateways {
-            for &port in others {
-                expected.push((*ip, port));
-            }
-        }
+        let expected_total = gateways.len() * MASQUE_PORTS.len();
         for mode in [
             ScanMode::Turbo,
             ScanMode::Balanced,
@@ -1085,8 +1245,50 @@ mod tests {
             ScanMode::Ironclad,
         ] {
             let v4 = build_candidates(&mode.strategy(), MASQUE_PORTS, IpScan::V4, false);
-            assert_eq!(v4, expected, "{}", mode.label());
+            assert_eq!(v4.len(), expected_total, "{}", mode.label());
+            assert_eq!(v4[0].1, 4443, "dedicated port leads {}", mode.label());
+            assert!(
+                v4[..MASQUE_VERIFIED_GATEWAYS.len() * 4]
+                    .iter()
+                    .any(|(_, p)| *p == 8095),
+                "{}",
+                mode.label()
+            );
+            for (ip, port) in &v4 {
+                assert!(gateways.contains(ip), "{ip} outside gateways");
+                assert!(MASQUE_PORTS.contains(port), "{port} outside MASQUE_PORTS");
+            }
         }
+    }
+
+    #[test]
+    fn dead_port_breaker_trips_only_on_zero_hit_port_while_other_ports_remain() {
+        let mut brk = DeadPortBreaker::new(&[443, 4443]);
+        for _ in 0..7 {
+            brk.record_miss(443);
+            assert!(!brk.is_dead(443));
+        }
+        brk.record_miss(443);
+        assert!(brk.is_dead(443));
+        // Never trips the last remaining port even after repeated misses.
+        for _ in 0..16 {
+            brk.record_miss(4443);
+            assert!(!brk.is_dead(4443));
+        }
+        // A port that has ever succeeded is protected from tripping.
+        let mut brk2 = DeadPortBreaker::new(&[443, 4443]);
+        brk2.record_hit(443);
+        for _ in 0..16 {
+            brk2.record_miss(443);
+            assert!(!brk2.is_dead(443));
+        }
+    }
+
+    #[test]
+    fn dual_stack_masque_candidates_interleave_v4_and_v6() {
+        let dual = build_candidates(&ScanMode::Turbo.strategy(), MASQUE_PORTS, IpScan::Both, false);
+        assert!(dual[..6].iter().any(|(ip, _)| ip.is_ipv4()));
+        assert!(dual[..6].iter().any(|(ip, _)| ip.is_ipv6()));
     }
 
     #[test]
@@ -1106,11 +1308,10 @@ mod tests {
     fn without_a_team_the_ipv6_scan_tries_warps_range_alone() {
         // 2606:4700:103::1 first and on every port, then addresses of 2606:4700:103::/48 alone,
         // on the first port.
-        let (first, _) = MASQUE_PORTS.split_first().expect("a port");
         let gateway: IpAddr = "2606:4700:103::1".parse().expect("an address");
         let st = ScanMode::Thorough.strategy();
         let v6 = build_candidates(&st, MASQUE_PORTS, IpScan::V6, false);
-        assert_eq!(v6.first(), Some(&(gateway, *first)));
+        assert_eq!(v6.first(), Some(&(gateway, 4443)));
         for &port in MASQUE_PORTS {
             assert!(v6.contains(&(gateway, port)), "{port}");
         }
@@ -1123,7 +1324,7 @@ mod tests {
                 matches!(ip, IpAddr::V6(a) if a.segments()[..3] == [0x2606, 0x4700, 0x103]),
                 "{ip}"
             );
-            assert!(*ip == gateway || port == first, "{ip}:{port}");
+            assert!(*ip == gateway || *port == 4443, "{ip}:{port}");
         }
     }
 

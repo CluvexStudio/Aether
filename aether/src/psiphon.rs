@@ -549,12 +549,24 @@ fn effective_ip(socks: SocketAddr, placement: Placement) -> std::net::IpAddr {
     }
 }
 
+#[cfg(test)]
 fn build_config(
     state: &Path,
     socks: SocketAddr,
     http: Option<SocketAddr>,
     upstream: Option<String>,
     placement: Placement,
+) -> Result<String> {
+    build_config_with_region(state, socks, http, upstream, placement, None)
+}
+
+fn build_config_with_region(
+    state: &Path,
+    socks: SocketAddr,
+    http: Option<SocketAddr>,
+    upstream: Option<String>,
+    placement: Placement,
+    region_override: Option<&str>,
 ) -> Result<String> {
     let mut map = serde_json::Map::new();
 
@@ -701,7 +713,11 @@ fn build_config(
         }
     }
 
-    if let Some(code) = region() {
+    let chosen_region = region_override
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .or_else(region);
+    if let Some(code) = chosen_region {
         log::info!("[*] psiphon is asked to leave from {code}");
         map.insert("EgressRegion".into(), serde_json::Value::from(code));
     }
@@ -821,6 +837,33 @@ pub async fn start(
     upstream: Option<String>,
     placement: Placement,
 ) -> Result<Running> {
+    start_inner(state, socks, http, upstream, placement, None).await
+}
+
+pub(crate) async fn start_for_region(
+    state: &Path,
+    upstream: Option<String>,
+    region_code: &str,
+) -> Result<Running> {
+    start_inner(
+        state,
+        BEHIND_HELD,
+        None,
+        upstream,
+        Placement::BehindHeld,
+        Some(region_code),
+    )
+    .await
+}
+
+async fn start_inner(
+    state: &Path,
+    socks: SocketAddr,
+    http: Option<SocketAddr>,
+    upstream: Option<String>,
+    placement: Placement,
+    region_override: Option<&str>,
+) -> Result<Running> {
     let exe = binary().ok_or_else(|| PsiphonError::NotInstalled(install_hint()))?;
 
     std::fs::create_dir_all(state).map_err(|error| PsiphonError::StateDir {
@@ -828,7 +871,8 @@ pub async fn start(
         error,
     })?;
 
-    let config = build_config(state, socks, http, upstream, placement)?;
+    let config =
+        build_config_with_region(state, socks, http, upstream, placement, region_override)?;
     let config_path = state.join("aether-psiphon.json");
     crate::config::write_private_file(&config_path, &config)
         .map_err(PsiphonError::ConfigNotSaved)?;

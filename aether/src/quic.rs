@@ -33,7 +33,7 @@ fn net_queue() -> usize {
     crate::sysprofile::channel_capacity()
 }
 
-async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
+pub(crate) async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
     use socket2::{Domain, Socket, Type};
     let domain = if bind_addr.is_ipv4() {
         Domain::IPV4
@@ -132,7 +132,7 @@ impl Internals {
 
 type NetPacket = (SocketAddr, SocketAddr, Vec<u8>);
 
-fn bind_addr_for(peer: &SocketAddr) -> SocketAddr {
+pub(crate) fn bind_addr_for(peer: &SocketAddr) -> SocketAddr {
     if peer.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
@@ -590,14 +590,14 @@ pub async fn run(
     }
 }
 
-async fn sleep_opt(timeout: Option<Duration>) {
+pub(crate) async fn sleep_opt(timeout: Option<Duration>) {
     match timeout {
         Some(d) => tokio::time::sleep(d).await,
         None => std::future::pending::<()>().await,
     }
 }
 
-fn log_or_debug(quiet: bool, msg: String) {
+pub(crate) fn log_or_debug(quiet: bool, msg: String) {
     if quiet {
         log::debug!("{msg}");
     } else {
@@ -664,7 +664,10 @@ fn poll_h3(
     Ok(())
 }
 
-fn drain_capsules(capsules: &mut CapsuleParser, addr_tx: &Option<mpsc::Sender<AssignedAddr>>) {
+pub(crate) fn drain_capsules(
+    capsules: &mut CapsuleParser,
+    addr_tx: &Option<mpsc::Sender<AssignedAddr>>,
+) {
     loop {
         match capsules.next_capsule() {
             Ok(Some(masque::Capsule::AddressAssign(addrs))) => {
