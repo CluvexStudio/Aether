@@ -1,0 +1,37 @@
+[Unit]
+Description=Aether Censorship-Circumvention Proxy & L3 Tunnel
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+DynamicUser=yes
+StateDirectory=aether
+ConfigurationDirectory=aether
+Environment=AETHER_CONFIG_DIR=/var/lib/aether
+Environment=AETHER_SOCKS=127.0.0.1:1819
+Environment=AETHER_API_LISTEN=127.0.0.1:9090
+ExecStart=/usr/local/bin/aether --masque --auto
+ExecStopPost=/usr/local/bin/aether --cleanup
+
+# Least-privilege hardening (add CAP_NET_ADMIN only when --tun or --mark is enabled)
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/var/lib/aether
+
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
