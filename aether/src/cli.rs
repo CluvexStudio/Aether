@@ -65,6 +65,9 @@ Connection:
                            CAP_NET_ADMIN); a name is looked up outside the mark, so
                            without --upstream the calls to the WARP API take an IP
                            address only, see --api-address
+  --egress-iface <name>    bind every outgoing socket to this OS network interface
+                           (SO_BINDTODEVICE on Linux, IP_BOUND_IF on macOS,
+                           IP_UNICAST_IF on Windows)
   --exit-loc <spec>        refuse a tunnel whose exit country is not wanted, checked
                            through the finished tunnel before socks5 serves and again
                            every minute after: !IR,AZ,RU blocks those, DE,SE allows
@@ -463,6 +466,7 @@ Environment variables:
   AETHER_PSIPHON_SERVER_ENTRIES    --psiphon-server-entries
   AETHER_PSIPHON_READY_SECS        how long to wait for psiphon to tunnel (180)
   AETHER_TOR_DIR                   --tor-dir
+  AETHER_EGRESS_IFACE              --egress-iface
   AETHER_TOR_DIRECT_SECS           how long to try tor plainly before bridges (75)
   AETHER_TOR_STALL_SECS            give up on a bridge after this long with no
                                    headway, however far it got (75)
@@ -652,6 +656,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--native-lib-dir" => set("AETHER_NATIVE_LIB_DIR", next_value!()),
             "--psiphon-server-entries" => set("AETHER_PSIPHON_SERVER_ENTRIES", next_value!()),
             "--mark" => set("AETHER_MARK", next_value!()),
+            "--egress-iface" => set("AETHER_EGRESS_IFACE", next_value!()),
             "--exit-loc" => set("AETHER_EXIT_LOC", next_value!()),
             "--exit-loc-secs" => set("AETHER_EXIT_LOC_SECS", next_value!()),
             "--stats" => set("AETHER_STATS", "1"),
