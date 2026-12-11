@@ -1286,7 +1286,6 @@ mod relay_tests {
 
     #[test]
     fn locate_checks_native_lib_dir_for_android_jnilibs_layout() {
-        let _ctx = crate::settings::fresh();
         let dir = std::env::temp_dir().join(format!(
             "aether-native-lib-test-{}-{:016x}",
             std::process::id(),
@@ -1302,6 +1301,7 @@ mod relay_tests {
         }
         crate::settings::set("AETHER_NATIVE_LIB_DIR", dir.to_string_lossy());
         let found = locate("lyrebird");
+        crate::settings::remove("AETHER_NATIVE_LIB_DIR");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, Some(fake));
     }
