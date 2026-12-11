@@ -139,7 +139,7 @@ pub struct Addresses {
     pub v6: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Identity {
     pub device_id: String,
     pub access_token: String,
@@ -155,6 +155,26 @@ pub struct Identity {
     pub gateway_proxy: String,
     pub assigned_endpoint: String,
     pub refused: bool,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("device_id", &self.device_id)
+            .field("access_token", &"<redacted>")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .field("cert_issued_at", &self.cert_issued_at)
+            .field("ipv4", &self.ipv4)
+            .field("ipv6", &self.ipv6)
+            .field("wg_private_key", &"<redacted>")
+            .field("client_id", &self.client_id)
+            .field("organization", &self.organization)
+            .field("gateway_proxy", &self.gateway_proxy)
+            .field("assigned_endpoint", &self.assigned_endpoint)
+            .field("refused", &self.refused)
+            .finish()
+    }
 }
 
 pub struct MasqueKeyPair {
