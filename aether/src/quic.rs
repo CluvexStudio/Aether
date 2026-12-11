@@ -34,22 +34,7 @@ fn net_queue() -> usize {
 }
 
 async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
-    use socket2::{Domain, Socket, Type};
-    let domain = if bind_addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-    let sock = Socket::new(domain, Type::DGRAM, None).map_err(AetherError::Io)?;
-    sock.set_nonblocking(true).map_err(AetherError::Io)?;
-
-    let buf_size = crate::sysprofile::udp_socket_buf_bytes();
-    let _ = sock.set_recv_buffer_size(buf_size);
-    let _ = sock.set_send_buffer_size(buf_size);
-    crate::egress::apply(socket2::SockRef::from(&sock)).map_err(AetherError::Io)?;
-
-    sock.bind(&bind_addr.into()).map_err(AetherError::Io)?;
-    UdpSocket::from_std(sock.into()).map_err(AetherError::Io)
+    crate::egress::udp_bind(bind_addr).map_err(AetherError::Io)
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +104,19 @@ pub struct Internals {
 }
 
 impl Internals {
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        outbound_rx: mpsc::Receiver<Vec<u8>>,
+        inbound_tx: mpsc::Sender<Vec<u8>>,
+        ctrl_rx: mpsc::Receiver<Control>,
+    ) -> Self {
+        Self {
+            outbound_rx,
+            inbound_tx,
+            ctrl_rx,
+        }
+    }
+
     pub fn into_parts(
         self,
     ) -> (
@@ -639,9 +637,9 @@ fn poll_h3(
                     if n == 0 {
                         break;
                     }
-                    capsules.push(&body[..n]);
+                    capsules.push(&body[..n])?;
+                    drain_capsules(capsules, addr_tx);
                 }
-                drain_capsules(capsules, addr_tx);
             }
 
             Ok((stream_id, h3::Event::Finished)) if stream_id == req_stream => {

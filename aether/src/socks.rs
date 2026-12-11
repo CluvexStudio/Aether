@@ -319,6 +319,7 @@ where
                         return Err(error.into());
                     }
                 };
+                let _ = sock.set_nodelay(true);
                 enable_keepalive(&sock);
                 let client = serve_one(sock, peer);
                 clients.spawn(async move {
@@ -384,7 +385,10 @@ pub(crate) async fn forward<L: Borrow<TcpListener>>(
         client_limit(),
         move |sock, peer| async move {
             match TcpStream::connect(to).await {
-                Ok(remote) => relay_uncounted(sock, remote, half_close_linger()).await,
+                Ok(remote) => {
+                    let _ = remote.set_nodelay(true);
+                    relay_uncounted(sock, remote, half_close_linger()).await;
+                }
                 Err(e) => log::debug!("{kind} client {peer}: {to} did not take it: {e}"),
             }
         },
@@ -402,28 +406,7 @@ fn due(last: &mut Option<std::time::Instant>, every: Duration) -> bool {
 }
 
 fn enable_keepalive(sock: &TcpStream) {
-    let idle = crate::netstack::tcp_keepalive();
-    let probes = socket2::TcpKeepalive::new().with_time(idle);
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "windows"
-    ))]
-    let probes =
-        probes.with_interval((idle / 4).clamp(Duration::from_secs(5), Duration::from_secs(30)));
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd"
-    ))]
-    let probes = probes.with_retries(4);
-
-    if let Err(error) = socket2::SockRef::from(sock).set_tcp_keepalive(&probes) {
+    if let Err(error) = crate::egress::enable_tcp_keepalive(socket2::SockRef::from(sock)) {
         log::debug!("could not enable keep-alive on a connection: {error}");
     }
 }
@@ -1215,7 +1198,12 @@ where
     relay_halves(upload, download, &activity, linger).await;
 }
 
-const RELAY_CHUNK: usize = 16384;
+fn relay_chunk() -> usize {
+    match crate::sysprofile::tuning().tier {
+        crate::sysprofile::Tier::Low => 16 * 1024,
+        crate::sysprofile::Tier::Medium | crate::sysprofile::Tier::High => 64 * 1024,
+    }
+}
 
 pub(crate) fn half_close_linger() -> Duration {
     let secs = crate::settings::var("AETHER_HALF_CLOSE_SECS")
@@ -1284,9 +1272,10 @@ pub(crate) async fn relay_tunneled(
 ) {
     let (mut rd, mut wr) = sock.into_split();
     let activity = Activity::new();
+    let chunk_size = relay_chunk();
 
     let upload = async {
-        let mut buf = vec![0u8; RELAY_CHUNK];
+        let mut buf = vec![0u8; chunk_size];
         loop {
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -1303,11 +1292,38 @@ pub(crate) async fn relay_tunneled(
     };
 
     let download = async {
+        let mut coalesced = Vec::new();
         while let Some(chunk) = from_stack.recv().await {
-            if wr.write_all(&chunk).await.is_err() {
+            if chunk.len() >= chunk_size {
+                if wr.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                crate::stats::add_down(chunk.len());
+                activity.touch();
+                continue;
+            }
+            let Ok(second) = from_stack.try_recv() else {
+                if wr.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                crate::stats::add_down(chunk.len());
+                activity.touch();
+                continue;
+            };
+            coalesced.clear();
+            coalesced.reserve(chunk_size.min(chunk.len() + second.len()));
+            coalesced.extend_from_slice(&chunk);
+            coalesced.extend_from_slice(&second);
+            while coalesced.len() < chunk_size {
+                match from_stack.try_recv() {
+                    Ok(next) => coalesced.extend_from_slice(&next),
+                    Err(_) => break,
+                }
+            }
+            if wr.write_all(&coalesced).await.is_err() {
                 return;
             }
-            crate::stats::add_down(chunk.len());
+            crate::stats::add_down(coalesced.len());
             activity.touch();
         }
         let _ = wr.shutdown().await;
@@ -1362,7 +1378,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; RELAY_CHUNK];
+    let mut buf = vec![0u8; relay_chunk()];
     loop {
         let n = from.read(&mut buf).await?;
         if n == 0 {
