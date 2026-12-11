@@ -46,7 +46,9 @@ async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
     let buf_size = crate::sysprofile::udp_socket_buf_bytes();
     let _ = sock.set_recv_buffer_size(buf_size);
     let _ = sock.set_send_buffer_size(buf_size);
-    crate::egress::apply(socket2::SockRef::from(&sock)).map_err(AetherError::Io)?;
+    if !bind_addr.ip().is_loopback() {
+        crate::egress::apply(socket2::SockRef::from(&sock)).map_err(AetherError::Io)?;
+    }
 
     sock.bind(&bind_addr.into()).map_err(AetherError::Io)?;
     UdpSocket::from_std(sock.into()).map_err(AetherError::Io)
@@ -133,11 +135,19 @@ impl Internals {
 type NetPacket = (SocketAddr, SocketAddr, Vec<u8>);
 
 fn bind_addr_for(peer: &SocketAddr) -> SocketAddr {
-    if peer.is_ipv4() {
-        "0.0.0.0:0".parse().unwrap()
+    if peer.ip().is_loopback() {
+        if peer.is_ipv4() {
+            "127.0.0.1:0"
+        } else {
+            "[::1]:0"
+        }
+    } else if peer.is_ipv4() {
+        "0.0.0.0:0"
     } else {
-        "[::]:0".parse().unwrap()
+        "[::]:0"
     }
+    .parse()
+    .unwrap()
 }
 
 fn random_scid() -> [u8; 16] {
