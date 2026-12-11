@@ -71,3 +71,9 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+[lints.clippy]
+await_holding_lock = "deny"
+mem_forget = "deny"
+cast_ptr_alignment = "deny"
+large_stack_arrays = "deny"
