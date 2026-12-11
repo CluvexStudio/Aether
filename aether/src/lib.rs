@@ -31,6 +31,7 @@ pub mod sniff;
 pub mod socks;
 pub mod stats;
 pub mod sysprofile;
+pub mod tcp_desync;
 pub mod tls;
 pub mod tor;
 pub mod tunnelping;
@@ -99,6 +100,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     quic::masque_sni()?;
     account::check_api_settings()?;
     upstream::check_setting()?;
+    tcp_desync::check_config()?;
     account::forget_api_ech();
     account::forget_answered_api_host();
 

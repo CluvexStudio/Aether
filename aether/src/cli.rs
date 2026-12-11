@@ -166,6 +166,18 @@ MASQUE transport:
                            in cloudflareclient.com, as Iran's does)
   --fragment-size <n|a-b>  fragment chunk size in bytes (default 8-16)
   --fragment-delay <n|a-b> delay between fragments in ms (default 2-10)
+  --tls-record-merge       split the TLS ClientHello at byte 1 and SNI midpoint
+                           into multiple TLS Handshake records sent coalesced in
+                           one TCP write (0 ms delay; off by default)
+  --tls-0len               prepend a 5-byte zero-length TLS Handshake record
+                           ahead of the ClientHello in the same TCP write (off by
+                           default; opt-in because strict RFC 8446 servers may
+                           reject zero-length Handshake fragments)
+  --tcp-oob <spec>         append one TCP urgent (MSG_OOB) byte to leading writes
+                           on MASQUE HTTP/2 and WARP API connections without
+                           root/Admin, e.g. 0 or 0,_,9 ('_' skips a write; later
+                           urgent writes wait for peer ACK; suppressed when using
+                           --upstream)
 
 TLS:
   the TLS handshakes of the tunnel and its setup, MASQUE over HTTP/2 and HTTP/3,
@@ -500,6 +512,9 @@ Environment variables:
   AETHER_MASQUE_H2_FRAGMENT        --fragment (default off)
   AETHER_MASQUE_H2_FRAGMENT_SIZE   --fragment-size
   AETHER_MASQUE_H2_FRAGMENT_DELAY  --fragment-delay
+  AETHER_TLS_RECORD_MERGE          --tls-record-merge (default off)
+  AETHER_TLS_0LEN                  --tls-0len (default off)
+  AETHER_TCP_OOB                   --tcp-oob (default off)
   AETHER_MASQUE_SNI                --masque-sni
   AETHER_TLS_VERIFY                --tls-verify (on by default with --team)
   AETHER_INSECURE                  1 for --insecure
@@ -730,6 +745,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--fragment" => set("AETHER_MASQUE_H2_FRAGMENT", "1"),
             "--fragment-size" => set("AETHER_MASQUE_H2_FRAGMENT_SIZE", next_value!()),
             "--fragment-delay" => set("AETHER_MASQUE_H2_FRAGMENT_DELAY", next_value!()),
+            "--tls-record-merge" => set("AETHER_TLS_RECORD_MERGE", "1"),
+            "--tls-0len" => set("AETHER_TLS_0LEN", "1"),
+            "--tcp-oob" => set("AETHER_TCP_OOB", next_value!()),
 
             "--keepalive" => set("AETHER_WG_KEEPALIVE", next_value!()),
             "--no-profile-retry" => set("AETHER_WG_NO_PROFILE_RETRY", "1"),

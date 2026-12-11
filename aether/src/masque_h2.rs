@@ -20,6 +20,7 @@ pub enum H2Error {
     VerifyTimeout,
 }
 use crate::fragment::{FragmentConfig, FragmentingStream};
+use crate::tcp_desync::{TcpDesyncConfig, TcpDesyncStream};
 use crate::masque::{self, Capsule, CapsuleParser};
 use crate::quic::{AssignedAddr, Control, Internals};
 use crate::tls;
@@ -209,7 +210,7 @@ pub async fn dial(peer: std::net::SocketAddr) -> Result<TcpStream> {
 async fn connect_tls(
     cfg: &H2TunnelConfig,
     fragment: FragmentConfig,
-) -> Result<tokio_boring::SslStream<FragmentingStream<TcpStream>>> {
+) -> Result<tokio_boring::SslStream<FragmentingStream<TcpDesyncStream>>> {
     let mut ech = cfg.ech_config_list.clone();
     let mut retried = false;
     loop {
@@ -223,6 +224,9 @@ async fn connect_tls(
         }
         let tcp = dial(cfg.peer).await?;
         let _ = tcp.set_nodelay(true);
+        let direct_tcp =
+            crate::upstream::configured().is_none() || crate::routing::is_private(cfg.peer.ip());
+        let tcp = TcpDesyncStream::new(tcp, TcpDesyncConfig::from_env_for_path(direct_tcp));
         let stream = FragmentingStream::new(tcp, fragment);
         match tokio_boring::connect(tls_config, &cfg.sni, stream).await {
             Ok(tls) => {
