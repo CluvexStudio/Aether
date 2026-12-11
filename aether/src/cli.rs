@@ -83,6 +83,8 @@ Connection:
   --ip <v4|v6|both>        the same choice written out
   --peer <ip:port>         force a MASQUE/WireGuard peer, skip scanning
   --wg-peer <ip:port>      force a WireGuard peer (warp-in-warp outer), skip scanning
+  --quic-ooo-init          use X25519MLKEM768 key share to split the QUIC Initial
+                           ClientHello across two packets and transmit them out of order
 
 Protocol:
   --masque                 use MASQUE over QUIC/HTTP-3 (default)
@@ -178,7 +180,12 @@ MASQUE transport:
                            answers, off nothing. auto (default) sends both, and
                            a scan also tries some gateways without the STUN
                            request and keeps to what answers
+  --quic-keepalive <secs>  QUIC ping keepalive interval in seconds (0 disables)
   --no-quic-v2             leave the QUIC v2 packet out of auto
+  --quic-primer <mode>     off | stun | 0rtt | v2 | poly (overrides --opener)
+  --quic-cc <algo>         bbr2 | cubic | reno (default bbr2)
+  --masque-mtu <n>         inner tunnel MTU (576..=1400 on HTTP/3, 576..=1500 on HTTP/2)
+  --quic-migrate-secs <n>  periodic passive UDP port hopping interval in seconds (0=off, min 5)
   --h2-peer <ip:port>      override the peer used for the HTTP/2 transport
   --no-data-check          skip the end-to-end data-plane validation
   --validate-secs <n>      seconds to wait for data-plane validation (default 10)
@@ -507,6 +514,7 @@ Environment variables:
   AETHER_IP                        --ip: v4, v6 or both
   AETHER_PEER                      --peer
   AETHER_WG_PEER                   --wg-peer
+  AETHER_QUIC_OOO_INIT             1 for --quic-ooo-init
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
   AETHER_GOOL_INNER                --gool-peer
   AETHER_NAT64                     --nat64
@@ -523,6 +531,10 @@ Environment variables:
   AETHER_HANDSHAKE_VIA             --handshake-via
   AETHER_OPENER                    --opener
   AETHER_QUIC_V2                   0 for --no-quic-v2
+  AETHER_QUIC_PRIMER               --quic-primer (off, stun, 0rtt, v2 or poly)
+  AETHER_QUIC_CC                   --quic-cc (bbr2, cubic or reno)
+  AETHER_MASQUE_MTU                --masque-mtu (576..=1400 H3, 576..=1500 H2)
+  AETHER_QUIC_MIGRATE_SECS         --quic-migrate-secs (0=off, min 5)
   AETHER_MASQUE_H2_PEER            --h2-peer
   AETHER_MASQUE_NO_DATA_CHECK      --no-data-check, MASQUE side
   AETHER_WG_NO_DATA_CHECK          --no-data-check, WireGuard side
@@ -701,6 +713,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--peer" => set("AETHER_PEER", next_value!()),
             "--wg-peer" => set("AETHER_WG_PEER", next_value!()),
+            "--quic-ooo-init" => set("AETHER_QUIC_OOO_INIT", "1"),
+            "--quic-keepalive" => set("AETHER_QUIC_KEEPALIVE_SECS", next_value!()),
 
             "--wiw-outer" | "--gool-outer" | "--outer-peer" => {
                 set("AETHER_WIW_OUTER_PEER", next_value!())
@@ -744,6 +758,10 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--handshake-via" => set("AETHER_HANDSHAKE_VIA", next_value!()),
             "--opener" => set("AETHER_OPENER", next_value!()),
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
+            "--quic-primer" => set("AETHER_QUIC_PRIMER", next_value!()),
+            "--quic-cc" => set("AETHER_QUIC_CC", next_value!()),
+            "--masque-mtu" => set("AETHER_MASQUE_MTU", next_value!()),
+            "--quic-migrate-secs" => set("AETHER_QUIC_MIGRATE_SECS", next_value!()),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
             "--masque-sni" => set("AETHER_MASQUE_SNI", next_value!()),
             "--ech" => set("AETHER_ECH", next_value!()),
