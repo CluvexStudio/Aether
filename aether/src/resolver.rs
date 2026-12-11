@@ -232,8 +232,14 @@ impl ResolverSpec {
         let raw = crate::settings::var("AETHER_DNS").unwrap_or_default();
         let mut list = Self::parse_list(&raw);
         if list.is_empty() {
-            list.push(Self::Udp("1.1.1.1:53".parse().unwrap()));
-            list.push(Self::Udp("1.0.0.1:53".parse().unwrap()));
+            list.push(Self::Udp(SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::new(1, 1, 1, 1),
+                53,
+            ))));
+            list.push(Self::Udp(SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::new(1, 0, 0, 1),
+                53,
+            ))));
         }
         list
     }
@@ -802,7 +808,7 @@ tokio::task_local! {
 }
 
 pub async fn with_mux<F: Future>(mux: Arc<MuxUdp>, fut: F) -> F::Output {
-    TASK_MUX.scope(mux, fut).await
+    TASK_MUX.scope(mux, Box::pin(fut)).await
 }
 
 pub(crate) fn current_mux() -> Option<Arc<MuxUdp>> {
@@ -975,194 +981,13 @@ async fn exchange_tcp_over_stack(
     .map_err(|_| AetherError::from(SocksError::DnsTimeoutFrom(server)))?
 }
 
-#[cfg(windows)]
-fn cached_windows_roots() -> &'static [Vec<u8>] {
-    use std::ffi::{c_char, c_void, CStr};
-    use std::sync::OnceLock;
-
-    const X509_ASN_ENCODING: u32 = 0x0000_0001;
-    const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
-    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 1 << 16;
-    const CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000;
-    const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x0000_4000;
-    const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
-    const OID_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
-    const OID_ANY_EKU: &str = "2.5.29.37.0";
-
-    #[repr(C)]
-    struct CertContext {
-        dw_cert_encoding_type: u32,
-        pb_cert_encoded: *const u8,
-        cb_cert_encoded: u32,
-        p_cert_info: *const c_void,
-        h_cert_store: *const c_void,
-    }
-
-    #[repr(C)]
-    struct CertEnhkeyUsage {
-        c_usage_identifier: u32,
-        rgpsz_usage_identifier: *const *const c_char,
-    }
-
-    #[link(name = "crypt32")]
-    extern "system" {
-        fn CertOpenStore(
-            lpsz_store_provider: *const c_void,
-            dw_msg_and_cert_encoding_type: u32,
-            h_crypt_prov: usize,
-            dw_flags: u32,
-            pv_para: *const c_void,
-        ) -> *mut c_void;
-        fn CertEnumCertificatesInStore(
-            h_cert_store: *mut c_void,
-            p_prev_cert_context: *const CertContext,
-        ) -> *const CertContext;
-        fn CertGetEnhancedKeyUsage(
-            p_cert_context: *const CertContext,
-            dw_flags: u32,
-            p_usage: *mut CertEnhkeyUsage,
-            pcb_usage: *mut u32,
-        ) -> i32;
-        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetLastError() -> u32;
-        fn SetLastError(dw_err_code: u32);
-    }
-
-    fn allows_server_auth(ctx: *const CertContext) -> bool {
-        let mut needed: u32 = 0;
-        unsafe { SetLastError(0) };
-        if unsafe { CertGetEnhancedKeyUsage(ctx, 0, std::ptr::null_mut(), &mut needed) } == 0 {
-            return unsafe { GetLastError() } == CRYPT_E_NOT_FOUND;
-        }
-        if needed < std::mem::size_of::<CertEnhkeyUsage>() as u32 {
-            return false;
-        }
-        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
-        let mut buf = vec![0usize; words];
-        let usage_ptr = buf.as_mut_ptr().cast::<CertEnhkeyUsage>();
-        unsafe { SetLastError(0) };
-        if unsafe { CertGetEnhancedKeyUsage(ctx, 0, usage_ptr, &mut needed) } == 0 {
-            return unsafe { GetLastError() } == CRYPT_E_NOT_FOUND;
-        }
-        let usage = unsafe { &*usage_ptr };
-        if usage.c_usage_identifier == 0 {
-            return unsafe { GetLastError() } == CRYPT_E_NOT_FOUND;
-        }
-        if usage.rgpsz_usage_identifier.is_null() {
-            return false;
-        }
-        let oids = unsafe {
-            std::slice::from_raw_parts(
-                usage.rgpsz_usage_identifier,
-                usage.c_usage_identifier as usize,
-            )
-        };
-        oids.iter().any(|&p| {
-            !p.is_null()
-                && unsafe { CStr::from_ptr(p) }
-                    .to_str()
-                    .is_ok_and(|s| s == OID_SERVER_AUTH || s == OID_ANY_EKU)
-        })
-    }
-
-    static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
-    ROOTS.get_or_init(|| {
-        let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
-        let store = unsafe {
-            CertOpenStore(
-                CERT_STORE_PROV_SYSTEM_W,
-                0,
-                0,
-                CERT_SYSTEM_STORE_CURRENT_USER
-                    | CERT_STORE_READONLY_FLAG
-                    | CERT_STORE_OPEN_EXISTING_FLAG,
-                store_name.as_ptr().cast::<c_void>(),
-            )
-        };
-        if store.is_null() {
-            return Vec::new();
-        }
-        let mut ders = Vec::new();
-        let mut prev: *const CertContext = std::ptr::null();
-        loop {
-            let ctx = unsafe { CertEnumCertificatesInStore(store, prev) };
-            if ctx.is_null() {
-                break;
-            }
-            let c = unsafe { &*ctx };
-            if (c.dw_cert_encoding_type & X509_ASN_ENCODING) != 0
-                && !c.pb_cert_encoded.is_null()
-                && c.cb_cert_encoded > 0
-                && allows_server_auth(ctx)
-            {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(c.pb_cert_encoded, c.cb_cert_encoded as usize)
-                };
-                ders.push(bytes.to_vec());
-            }
-            prev = ctx;
-        }
-        unsafe {
-            CertCloseStore(store, 0);
-        }
-        ders
-    })
-}
-
 fn load_os_roots(builder: &mut SslContextBuilder) -> Result<()> {
-    #[cfg(windows)]
-    {
-        let mut added = 0usize;
-        let store = builder.cert_store_mut();
-        for der in cached_windows_roots() {
-            if let Ok(cert) = boring::x509::X509::from_der(der) {
-                if store.add_cert(cert).is_ok() {
-                    added += 1;
-                }
-            }
-        }
-        if added == 0 {
-            return Err(AetherError::Tls(
-                "failed to load root CA certificates from Windows ROOT store".into(),
-            ));
-        }
-        Ok(())
+    if crate::tls::load_os_roots(builder) == 0 {
+        return Err(AetherError::Tls(
+            "failed to load root CA certificates from the system trust store".into(),
+        ));
     }
-    #[cfg(not(windows))]
-    {
-        if let Ok(path) = std::env::var("SSL_CERT_FILE") {
-            let trimmed = path.trim();
-            if !trimmed.is_empty() && builder.set_ca_file(trimmed).is_ok() {
-                return Ok(());
-            }
-        }
-        for path in [
-            "/etc/ssl/certs/ca-certificates.crt",
-            "/etc/pki/tls/certs/ca-bundle.crt",
-            "/etc/ssl/cert.pem",
-            "/etc/ssl/certs/ca-bundle.crt",
-        ] {
-            if std::path::Path::new(path).is_file() && builder.set_ca_file(path).is_ok() {
-                return Ok(());
-            }
-        }
-        for dir in [
-            "/apex/com.android.conscrypt/cacerts",
-            "/system/etc/security/cacerts",
-        ] {
-            let p = std::path::Path::new(dir);
-            if p.is_dir() && builder.load_verify_locations(None, Some(p)).is_ok() {
-                return Ok(());
-            }
-        }
-        builder
-            .set_default_verify_paths()
-            .map_err(|e| AetherError::Tls(format!("load OS root CAs: {e}")))
-    }
+    Ok(())
 }
 
 fn configure_tls_client(sni: &str, alpn: &[u8]) -> Result<ConnectConfiguration> {
@@ -1979,8 +1804,8 @@ impl DnsEngine {
             }
             DnsStrategy::Dual => {
                 let (r4, r6) = tokio::join!(
-                    self.query_qtype_hedged(stack, resolvers, name, QTYPE_A),
-                    self.query_qtype_hedged(stack, resolvers, name, QTYPE_AAAA),
+                    Box::pin(self.query_qtype_hedged(stack, resolvers, name, QTYPE_A)),
+                    Box::pin(self.query_qtype_hedged(stack, resolvers, name, QTYPE_AAAA)),
                 );
                 let mut v4s = Vec::new();
                 let mut v6s = Vec::new();
@@ -2187,12 +2012,12 @@ impl DnsEngine {
         let engine = Arc::clone(self);
         let mux = current_mux();
         tokio::spawn(async move {
-            let work = async {
+            let work = Box::pin(async {
                 let res = engine
                     .resolve_network(&stack, &resolvers, &norm, strategy)
                     .await;
                 let _ = engine.finish_flight(guard, res);
-            };
+            });
             match mux {
                 Some(m) => with_mux(m, work).await,
                 None => work.await,
