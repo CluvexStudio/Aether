@@ -139,3 +139,43 @@ pub(crate) fn join_outcome(
         })),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn task_guard_aborts_pushed_tasks_on_drop() {
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let mut guard = TaskGuard::new();
+        guard.push(handle.abort_handle());
+        drop(guard);
+        let err = handle.await.expect_err("task should be aborted on guard drop");
+        assert!(err.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn join_outcome_classifies_stopped_error_cancelled_and_panic() {
+        let stopped = join_outcome("worker", Ok(Ok(()))).unwrap_err();
+        assert!(stopped.to_string().contains("worker stopped"));
+
+        let passthrough = join_outcome("worker", Ok(Err(AetherError::NoCleanEndpoint))).unwrap_err();
+        assert!(matches!(passthrough, AetherError::NoCleanEndpoint));
+
+        let cancelled_handle = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(())
+        });
+        cancelled_handle.abort();
+        let cancelled = join_outcome("worker", cancelled_handle.await).unwrap_err();
+        assert!(cancelled.to_string().contains("cancelled"));
+
+        let panicked_handle: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async {
+            panic!("boom");
+        });
+        let panicked = join_outcome("worker", panicked_handle.await).unwrap_err();
+        assert!(panicked.to_string().contains("panicked"));
+    }
+}

@@ -80,3 +80,37 @@ pub const MASQUE_PINS: &[Pin] = &[
         spki_sha256: *b"\x3f\xbb\x1d\x74\x52\xd3\x2b\x38\x81\xeb\x4b\x5d\x48\x42\x14\x45\xb6\xb9\xd8\xf5\x22\x59\x59\xf0\x33\x53\x2d\x50\x26\x37\xb0\x40",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn registration_identity_constants_are_self_consistent() {
+        assert!(!DEFAULT_MODEL.is_empty());
+        assert!(UA_REGISTER.contains("Android"));
+        assert!(CF_CLIENT_VERSION.starts_with("a-"));
+    }
+
+    #[test]
+    fn static_address_pools_and_masque_pins_are_valid_and_distinct() {
+        for addr in API_FRONT_ADDRESSES.iter() {
+            assert!(
+                addr.parse::<Ipv4Addr>().is_ok(),
+                "invalid IPv4 literal: {addr}"
+            );
+        }
+        let mut seen = HashSet::new();
+        assert!(!MASQUE_PINS.is_empty());
+        for pin in MASQUE_PINS {
+            assert_ne!(
+                pin.spki_sha256, [0u8; 32],
+                "pin {} must not be all-zero",
+                pin.name
+            );
+            assert!(seen.insert(pin.spki_sha256), "duplicate pin {}", pin.name);
+        }
+    }
+}

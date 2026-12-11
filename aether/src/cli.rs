@@ -798,3 +798,35 @@ fn append(key: &str, value: &str) {
         _ => crate::settings::set(key, value),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_handles_standard_flags_and_rejects_bad_inputs() {
+        let _ctx = crate::settings::fresh();
+        let res = parse_args(vec![
+            "--bind".into(),
+            "127.0.0.1:2820".into(),
+            "--masque".into(),
+            "--h2".into(),
+            "--tls-verify".into(),
+            "--log-level".into(),
+            "debug".into(),
+        ])
+        .unwrap();
+        assert_eq!(res, Parsed::Run);
+        assert_eq!(
+            crate::settings::var("AETHER_SOCKS").unwrap(),
+            "127.0.0.1:2820"
+        );
+        assert_eq!(crate::settings::var("AETHER_PROTOCOL").unwrap(), "masque");
+        assert_eq!(crate::settings::var("AETHER_MASQUE_HTTP2").unwrap(), "1");
+        assert!(crate::settings::flag("AETHER_TLS_VERIFY"));
+        assert_eq!(crate::settings::var("AETHER_LOG_LEVEL").unwrap(), "debug");
+
+        assert!(parse_args(vec!["--no-such-flag".into()]).is_err());
+        assert!(parse_args(vec!["--bind".into()]).is_err());
+    }
+}

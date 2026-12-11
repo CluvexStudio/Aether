@@ -1,0 +1,8 @@
+# Clippy enforcement thresholds shared by local dev and 3-OS CI.
+# Keeps stack frames and async futures compact for Windows' 1 MiB main-thread stack
+# and mobile/embedded memory limits.
+future-size-threshold = 16384
+array-size-threshold = 4096
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+msrv = "1.88.0"

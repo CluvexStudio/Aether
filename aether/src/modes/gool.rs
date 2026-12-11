@@ -361,3 +361,52 @@ pub(crate) async fn run_gool_tunnel(
 
     outcome
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gool_classic_detects_mode_and_wiw_peer_overrides() {
+        let _ctx = crate::settings::fresh();
+        assert!(!gool_classic());
+        crate::settings::set("AETHER_GOOL_MODE", "classic");
+        assert!(gool_classic());
+        crate::settings::remove("AETHER_GOOL_MODE");
+        assert!(!gool_classic());
+        crate::settings::set("AETHER_WIW_OUTER_PEER", "162.159.192.1:2408");
+        assert!(gool_classic());
+    }
+
+    #[test]
+    fn gool_inner_peers_respects_override_and_deduplicates_assigned() {
+        let _ctx = crate::settings::fresh();
+        let id = account::Identity {
+            device_id: String::new(),
+            access_token: String::new(),
+            cert_pem: Vec::new(),
+            key_pem: Vec::new(),
+            cert_issued_at: 0,
+            ipv4: "172.16.0.2".to_string(),
+            ipv6: String::new(),
+            wg_private_key: [0u8; 32],
+            wg_peer_public_key: [0u8; 32],
+            client_id: [0u8; 3],
+            organization: String::new(),
+            gateway_proxy: String::new(),
+            assigned_endpoint: "162.159.192.1".to_string(),
+            refused: false,
+        };
+        let defaults = gool_inner_peers(&id).unwrap();
+        assert!(!defaults.is_empty());
+        assert_eq!(defaults[0], "162.159.192.1:2408".parse().unwrap());
+        assert_eq!(defaults.iter().filter(|&&p| p == defaults[0]).count(), 1);
+
+        crate::settings::set("AETHER_GOOL_INNER", "188.114.96.1:2408");
+        let forced = gool_inner_peers(&id).unwrap();
+        assert_eq!(forced, vec!["188.114.96.1:2408".parse().unwrap()]);
+
+        crate::settings::set("AETHER_GOOL_INNER", "not-an-endpoint");
+        assert!(gool_inner_peers(&id).is_err());
+    }
+}
