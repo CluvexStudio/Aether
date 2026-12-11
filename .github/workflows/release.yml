@@ -502,9 +502,9 @@ jobs:
   # and later, the level PattNG builds aether, hev-socks5-tunnel and
   # libv2ray for.
   #
-  # The transports are built as static GOOS=linux binaries rather than
-  # GOOS=android: android needs cgo, while a CGO_ENABLED=0 linux ELF
-  # runs as-is under Android and Termux.
+  # The transports are built as GOOS=android PIE (ET_DYN) binaries via
+  # the NDK clang cross-compiler: Android/Termux rejects non-PIE ET_EXEC
+  # (e_type: 2) binaries produced by CGO_ENABLED=0 GOOS=linux.
   # ------------------------------------------------------------------
   android:
     name: Build ${{ matrix.archive }}
@@ -517,16 +517,19 @@ jobs:
             target: aarch64-linux-android
             goarch: arm64
             goarm: ""
+            ndk_clang: aarch64-linux-android29-clang
             archive: aether-android-arm64.tar.gz
           - abi: armeabi-v7a
             target: armv7-linux-androideabi
             goarch: arm
             goarm: "7"
+            ndk_clang: armv7a-linux-androideabi29-clang
             archive: aether-android-armv7.tar.gz
           - abi: x86_64
             target: x86_64-linux-android
             goarch: amd64
             goarm: ""
+            ndk_clang: x86_64-linux-android29-clang
             archive: aether-android-x86_64.tar.gz
     defaults:
       run:
@@ -560,10 +563,23 @@ jobs:
         run: cargo install cargo-ndk --locked
 
       - name: Build pluggable transports
-        run: bash ../pt-build.sh linux ${{ matrix.goarch }} "$PWD/pt" "${{ matrix.goarm }}" "$PWD/LICENSES"
+        env:
+          CC: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.ndk_clang }}
+        run: bash ../pt-build.sh android ${{ matrix.goarch }} "$PWD/pt" "${{ matrix.goarm }}" "$PWD/LICENSES"
 
       - name: Build psiphon
-        run: bash ../psiphon-build.sh linux ${{ matrix.goarch }} "$PWD/pt" "${{ matrix.goarm }}" "$PWD/LICENSES"
+        env:
+          CC: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.ndk_clang }}
+        run: |
+          bash ../psiphon-build.sh android ${{ matrix.goarch }} "$PWD/pt" "${{ matrix.goarm }}" "$PWD/LICENSES"
+          for bin in "$PWD/pt/lyrebird" "$PWD/pt/psiphon-tunnel-core"; do
+            etype=$(readelf -h "$bin" | awk '/Type:/ {print $2}')
+            echo "[android ${{ matrix.abi }}] $(basename "$bin") ELF type: $etype"
+            if [ "$etype" != "DYN" ]; then
+              echo "ERROR: $bin is not PIE (ET_DYN); Android/Termux requires PIE" >&2
+              exit 1
+            fi
+          done
 
       - name: Build release binary
         env:

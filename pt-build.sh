@@ -187,8 +187,17 @@ mkdir -p "$out"
 
 (
     cd "$src"
-    export GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0
-    go build -trimpath -ldflags "-s -w" -o "$out/lyrebird$ext" ./cmd/lyrebird
+    if [ "$goos" = "android" ]; then
+        if [ -z "${CC:-}" ]; then
+            echo "pt-build: GOOS=android requires CC (Android NDK clang)" >&2
+            exit 2
+        fi
+        export GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=1
+        go build -buildmode=pie -trimpath -ldflags "-s -w -checklinkname=0" -o "$out/lyrebird$ext" ./cmd/lyrebird
+    else
+        export GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0
+        go build -trimpath -ldflags "-s -w" -o "$out/lyrebird$ext" ./cmd/lyrebird
+    fi
     if [ -n "$licensedir" ]; then
         go_notices lyrebird ./cmd/lyrebird "$licensedir/lyrebird-THIRD-PARTY-NOTICES.txt"
     fi

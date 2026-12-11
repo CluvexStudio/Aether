@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -31,8 +32,8 @@ pub enum PsiphonError {
     NoNotices,
     #[error("psiphon did not come up in time; it may be blocked on this network")]
     NotReadyInTime,
-    #[error("psiphon stopped before it was ready")]
-    StoppedBeforeReady,
+    #[error("psiphon stopped before it was ready{detail}")]
+    StoppedBeforeReady { detail: String },
     #[error("psiphon: {0}")]
     Io(std::io::Error),
     #[error("psiphon stopped: {0}")]
@@ -860,6 +861,7 @@ pub async fn start(
     let mut socks_port: Option<u16> = None;
     let mut http_port: Option<u16> = None;
     let mut tunnelled = false;
+    let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(3);
 
     let deadline = tokio::time::Instant::now() + ready_timeout();
 
@@ -867,7 +869,17 @@ pub async fn start(
         let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
             Err(_) => return Err(PsiphonError::NotReadyInTime.into()),
             Ok(Err(e)) => return Err(PsiphonError::Io(e).into()),
-            Ok(Ok(None)) => return Err(PsiphonError::StoppedBeforeReady.into()),
+            Ok(Ok(None)) => {
+                let status = tokio::time::timeout(Duration::from_millis(500), child.wait())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                let detail = format_early_exit_detail(status, &stderr_tail);
+                if !detail.is_empty() {
+                    log::warn!("[-] psiphon exited before ready{detail}");
+                }
+                return Err(PsiphonError::StoppedBeforeReady { detail }.into());
+            }
             Ok(Ok(Some(line))) => line,
         };
 
@@ -875,6 +887,14 @@ pub async fn start(
             Ok(notice) => notice,
             Err(_) => {
                 log::debug!("[psiphon] {line}");
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if stderr_tail.len() == 3 {
+                        stderr_tail.pop_front();
+                    }
+                    let capped: String = trimmed.chars().take(240).collect();
+                    stderr_tail.push_back(capped);
+                }
                 continue;
             }
         };
@@ -929,6 +949,25 @@ pub async fn start(
     });
 
     Ok(Running { child, socks, http })
+}
+
+fn format_early_exit_detail(
+    status: Option<std::process::ExitStatus>,
+    stderr_tail: &VecDeque<String>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = status {
+        parts.push(s.to_string());
+    }
+    if !stderr_tail.is_empty() {
+        let joined: Vec<&str> = stderr_tail.iter().map(String::as_str).collect();
+        parts.push(joined.join(" | "));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", parts.join(": "))
+    }
 }
 
 fn announce(proxy: SocketAddr, what: &'static str) {
@@ -1619,6 +1658,25 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         clear();
+    }
+
+    #[test]
+    fn early_exit_detail_surfaces_stderr_lines_and_handles_empty() {
+        let mut tail = VecDeque::new();
+        assert_eq!(format_early_exit_detail(None, &tail), "");
+
+        tail.push_back(
+            r#"error: "/data/data/com.termux/files/usr/bin/pt/psiphon-tunnel-core" has unexpected e_type: 2"#
+                .to_string(),
+        );
+        let detail = format_early_exit_detail(None, &tail);
+        assert!(detail.contains("unexpected e_type: 2"), "{detail}");
+        let err = PsiphonError::StoppedBeforeReady { detail };
+        assert!(
+            err.to_string()
+                .starts_with("psiphon stopped before it was ready: "),
+            "{err}"
+        );
     }
 
     #[test]
