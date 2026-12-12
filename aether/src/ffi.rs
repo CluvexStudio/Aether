@@ -161,14 +161,10 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
     RUNTIME
         .get_or_init(|| {
             let mut builder = tokio::runtime::Builder::new_multi_thread();
-            #[cfg(target_os = "android")]
-            {
-                // Cap worker threads on Android to avoid waking all big.LITTLE cores and lmkd pressure.
-                let threads = std::thread::available_parallelism()
-                    .map(|n| n.get().clamp(2, 4))
-                    .unwrap_or(2);
-                builder.worker_threads(threads);
-            }
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2);
+            builder.worker_threads(threads);
             builder.enable_all().build().ok()
         })
         .as_ref()
@@ -1119,53 +1115,58 @@ pub extern "C" fn aether_instance_set_event_cb(
 pub extern "C" fn aether_instance_start(id: u64) -> *mut c_char {
     respond(|| {
         let rt = runtime().ok_or_else(|| "could not start the async runtime".to_string())?;
-        let mut reg = instances().lock();
-        let entry = reg
-            .get_mut(&id)
-            .ok_or_else(|| format!("there is no instance {id}"))?;
-        if let Some(running) = entry.running.as_ref() {
-            if !running.finished.load(Ordering::Acquire) {
-                return Err(format!("instance {id} is already running"));
+        let ctx = {
+            let mut reg = instances().lock();
+            let entry = reg
+                .get_mut(&id)
+                .ok_or_else(|| format!("there is no instance {id}"))?;
+            if let Some(running) = entry.running.as_ref() {
+                if !running.finished.load(Ordering::Acquire) {
+                    return Err(format!("instance {id} is already running"));
+                }
             }
-        }
-        let ctx = Arc::clone(&entry.ctx);
-        let args = entry.args.clone();
-        let cancel = api::Cancel::new();
-        let cancel_task = cancel.clone();
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_task = Arc::clone(&finished);
+            let ctx = Arc::clone(&entry.ctx);
+            let args = entry.args.clone();
+            let cancel = api::Cancel::new();
+            let cancel_task = cancel.clone();
+            let finished = Arc::new(AtomicBool::new(false));
+            let finished_task = Arc::clone(&finished);
+            let ctx_task = Arc::clone(&ctx);
 
+            let handle = rt.spawn(crate::context::scope(Arc::clone(&ctx_task), async move {
+                let outcome = AssertUnwindSafe(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_task.wait() => Ok(()),
+                        res = crate::run_with(args) => res,
+                    }
+                })
+                .catch_unwind()
+                .await;
+
+                match outcome {
+                    Ok(Ok(())) => ctx_task.set_state("stopped"),
+                    Ok(Err(e)) => {
+                        ctx_task.emit("error", json!({ "message": describe(e) }));
+                        ctx_task.set_state("stopped");
+                    }
+                    Err(payload) => {
+                        ctx_task.emit("error", panic_value(payload.as_ref()));
+                        ctx_task.set_state("stopped");
+                    }
+                }
+                finished_task.store(true, Ordering::Release);
+            }));
+
+            entry.running = Some(RunningInstance {
+                cancel,
+                abort: handle.abort_handle(),
+                finished,
+            });
+            ctx
+        };
+        // Emit state transition outside `instances().lock()` so re-entrant C callbacks cannot deadlock.
         ctx.set_state("starting");
-        let handle = rt.spawn(crate::context::scope(Arc::clone(&ctx), async move {
-            let outcome = AssertUnwindSafe(async {
-                tokio::select! {
-                    biased;
-                    _ = cancel_task.wait() => Ok(()),
-                    res = crate::run_with(args) => res,
-                }
-            })
-            .catch_unwind()
-            .await;
-
-            match outcome {
-                Ok(Ok(())) => ctx.set_state("stopped"),
-                Ok(Err(e)) => {
-                    ctx.emit("error", json!({ "message": describe(e) }));
-                    ctx.set_state("stopped");
-                }
-                Err(payload) => {
-                    ctx.emit("error", panic_value(payload.as_ref()));
-                    ctx.set_state("stopped");
-                }
-            }
-            finished_task.store(true, Ordering::Release);
-        }));
-
-        entry.running = Some(RunningInstance {
-            cancel,
-            abort: handle.abort_handle(),
-            finished,
-        });
         Ok(json!({"instance": id, "state": "starting"}))
     })
 }
