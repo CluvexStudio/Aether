@@ -414,12 +414,18 @@ impl Upstream {
             let bound = read_reply(&mut control).await?;
 
             let relay = relay_address(bound, &self.host, self.port).await?;
-            let local = if relay.is_ipv4() {
+            let local = if relay.ip().is_loopback() {
+                if relay.is_ipv4() {
+                    "127.0.0.1:0"
+                } else {
+                    "[::1]:0"
+                }
+            } else if relay.is_ipv4() {
                 "0.0.0.0:0"
             } else {
                 "[::]:0"
             };
-            let socket = crate::egress::udp_bind(local.parse().expect("a wildcard address"))?;
+            let socket = crate::egress::udp_bind(local.parse().expect("a valid bind address"))?;
             socket.connect(relay).await?;
 
             Ok(UdpRelay {
@@ -677,13 +683,19 @@ async fn attach_detour_via(
 }
 
 pub async fn bind_via_upstream(peer: SocketAddr) -> Result<(UdpSocket, SocketAddr, DetourGuard)> {
-    let bind = if peer.is_ipv4() {
+    let bind = if peer.ip().is_loopback() {
+        if peer.is_ipv4() {
+            "127.0.0.1:0"
+        } else {
+            "[::1]:0"
+        }
+    } else if peer.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     };
 
-    let socket = crate::egress::udp_bind(bind.parse().expect("a wildcard address"))?;
+    let socket = crate::egress::udp_bind(bind.parse().expect("a valid bind address"))?;
     let detour = attach_detour(&socket, peer).await?;
 
     let local = socket.local_addr()?;
