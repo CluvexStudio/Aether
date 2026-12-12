@@ -1196,20 +1196,26 @@ mod tests {
             }
         });
 
-        // Simulate pure upload (25 tiny ACKs, 0 large RX packets) before the 3s probe tick.
-        for _ in 0..25 {
-            let ack = test_build_ipv4_udp(
-                std::net::Ipv4Addr::new(1, 1, 1, 1),
-                443,
-                std::net::Ipv4Addr::new(172, 16, 0, 2),
-                55555,
-                &[0u8; 16],
-            );
-            let _ = to_stack.send(ack).await;
-        }
+        // Simulate pure upload (25 tiny ACKs, 0 large RX packets) AFTER watch_dataplane starts
+        // so rx_delta >= 20 is guaranteed inside the 3s probe window on every OS scheduler.
+        let ack_tx = to_stack.clone();
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for _ in 0..25 {
+                let ack = test_build_ipv4_udp(
+                    std::net::Ipv4Addr::new(1, 1, 1, 1),
+                    443,
+                    std::net::Ipv4Addr::new(172, 16, 0, 2),
+                    55555,
+                    &[0u8; 16],
+                );
+                let _ = ack_tx.send(ack).await;
+            }
+        });
 
         // Watchdog must probe with an EDNS0-padded packet, receive the reply, and stay alive.
         let res = tokio::time::timeout(Duration::from_secs(5), watch_dataplane(&stack)).await;
+        feeder.abort();
         healthy_mock.abort();
         drop(to_stack);
         assert!(res.is_err(), "healthy tunnel must not trigger reconnect");
