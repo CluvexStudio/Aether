@@ -98,7 +98,7 @@ Protocol:
                            when there is none
   --gool-peer <ip:port>    the wireguard endpoint gool dials inside the tunnel
                            (default: the one its registration names, port 2408)
-  --nat64 <spec>           how gool reaches its wireguard hop. auto (default)
+  --nat64 <spec>           how gool and mim reach their inner hop. auto (default)
                            goes through a public NAT64 in NL, GB, FI or US,
                            whichever --exit-loc accepts, and dials directly
                            when none answers or with --handshake-via. A
@@ -109,9 +109,10 @@ Protocol:
   --gool-classic           the older gool: wireguard tunneled in wireguard
   --mim, --masque-in-masque
                            use MASQUE-in-MASQUE: a masque tunnel carried inside
-                           another one, which changes the address you come out
-                           of the way gool does, on the same carrier for both
-                           hops (HTTP/3 in HTTP/3, or --h2 for HTTP/2 in HTTP/2)
+                           another one. The inner hop goes through a public
+                           NAT64 the way gool does (see --nat64), on the same
+                           carrier for both hops (HTTP/3 in HTTP/3, or --h2 for
+                           HTTP/2 in HTTP/2)
   --protocol <name>        masque | wg | gool | mim
 
 Classic gool (WARP-in-WARP) endpoints:

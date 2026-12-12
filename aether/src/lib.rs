@@ -178,9 +178,11 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         );
     }
 
-    if (protocol != Protocol::WarpInWarp || gool_classic()) && nat64::named()? {
+    let uses_nat64 = (protocol == Protocol::WarpInWarp && !gool_classic())
+        || protocol == Protocol::MasqueInMasque;
+    if !uses_nat64 && nat64::named()? {
         log::warn!(
-            "[-] the NAT64 you named is ignored on {}; only gool over MASQUE goes through one",
+            "[-] the NAT64 you named is ignored on {}; only gool over MASQUE and MASQUE-in-MASQUE go through one",
             protocol.label()
         );
     }
