@@ -70,7 +70,8 @@ impl log::Log for CallbackLogger {
         let Ok(target) = CString::new(record.target().replace('\0', " ")) else {
             return;
         };
-        let Ok(msg) = CString::new(record.args().to_string().replace('\0', " ")) else {
+        let cleaned = sanitize_callback_log(&record.args().to_string());
+        let Ok(msg) = CString::new(cleaned.replace('\0', " ")) else {
             return;
         };
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -79,6 +80,78 @@ impl log::Log for CallbackLogger {
     }
 
     fn flush(&self) {}
+}
+
+/// Sanitizes control/CR/LF bytes and scrubs credentials before forwarding logs across FFI.
+fn sanitize_callback_log(raw: &str) -> String {
+    let mut sanitized = String::with_capacity(raw.len().min(16 * 1024));
+    for ch in raw.chars() {
+        match ch {
+            '\n' => sanitized.push_str("\\n"),
+            '\r' => sanitized.push_str("\\r"),
+            '\t' => sanitized.push(' '),
+            c if c.is_control() => sanitized.push(' '),
+            c => sanitized.push(c),
+        }
+        if sanitized.len() >= 16 * 1024 {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(sanitized.len());
+    let mut i = 0;
+    let bytes = sanitized.as_bytes();
+    while i < bytes.len() {
+        let rest = &sanitized[i..];
+        let matched = [
+            "authorization: ",
+            "proxy-authorization: ",
+            "bearer ",
+            "access_token=",
+            "private_key=",
+            "secret_key=",
+            "api_token=",
+            "proxy_auth=",
+        ]
+        .iter()
+        .find(|&&p| {
+            rest.len() >= p.len()
+                && rest.is_char_boundary(p.len())
+                && rest[..p.len()].eq_ignore_ascii_case(p)
+        })
+        .copied();
+        if let Some(prefix) = matched {
+            let mut consumed = prefix.len();
+            out.push_str(&rest[..consumed]);
+            let mut after = &rest[consumed..];
+            if prefix.ends_with(": ") {
+                for scheme in ["bearer ", "basic ", "token "] {
+                    if after.len() >= scheme.len()
+                        && after.is_char_boundary(scheme.len())
+                        && after[..scheme.len()].eq_ignore_ascii_case(scheme)
+                    {
+                        out.push_str(&after[..scheme.len()]);
+                        after = &after[scheme.len()..];
+                        consumed += scheme.len();
+                        break;
+                    }
+                }
+            }
+            let val_len = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | '\\')
+                })
+                .unwrap_or(after.len());
+            if val_len > 0 {
+                out.push_str("[REDACTED]");
+                i += consumed + val_len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 type Reply = std::result::Result<Value, String>;
