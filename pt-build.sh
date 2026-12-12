@@ -157,12 +157,12 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 src=""
-if git clone --quiet "$repo" "$work/lyrebird" 2>/dev/null; then
+if git clone --quiet "$repo" "$work/lyrebird" 2>/dev/null &&
+    git -C "$work/lyrebird" checkout --quiet "$commit" 2>/dev/null; then
     src="$work/lyrebird"
-    git -C "$src" checkout --quiet "$commit" 2>/dev/null ||
-        echo "pt-build: pinned commit is gone, using the default branch" >&2
 else
-    echo "pt-build: cannot reach gitlab, taking the go module proxy instead" >&2
+    echo "pt-build: cannot get $commit from gitlab, taking the go module proxy's copy of it instead" >&2
+    rm -rf "$work/lyrebird"
     curl -fsSL "https://proxy.golang.org/$module/@v/$version.zip" -o "$work/lyrebird.zip"
     (cd "$work" && unzip -q lyrebird.zip)
 
