@@ -236,12 +236,11 @@ pub async fn serve<L: Borrow<TcpListener>>(listener: L, stack: StackHandle) -> R
     let listen = listener.borrow().local_addr()?;
     log::info!("[+] socks5 server listening on {listen}");
     warn_if_world_reachable("socks5", listen);
-    let bind_ip = listen.ip();
 
     accept_clients(listener, "socks5", client_limit(), move |sock, peer| {
         let stack = stack.clone();
         async move {
-            if let Err(e) = handle_client(sock, stack, bind_ip).await {
+            if let Err(e) = handle_client(sock, stack).await {
                 log::debug!("socks client {peer} ended: {e}");
             }
         }
@@ -533,14 +532,14 @@ fn failed_while_queued(code: i32) -> bool {
     }
 }
 
-async fn handle_client(mut sock: TcpStream, stack: StackHandle, bind_ip: IpAddr) -> Result<()> {
+async fn handle_client(mut sock: TcpStream, stack: StackHandle) -> Result<()> {
     let (cmd, target, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_request(&mut sock))
         .await
         .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
 
     match cmd {
         CMD_CONNECT => handle_connect(sock, stack, target, port).await,
-        CMD_UDP_ASSOCIATE => handle_udp_associate(sock, stack, bind_ip, target, port).await,
+        CMD_UDP_ASSOCIATE => handle_udp_associate(sock, stack, target).await,
         _ => {
             reply(&mut sock, REP_NOT_SUPPORTED).await?;
             Err(AetherError::from(SocksError::UnsupportedCommand))
@@ -1124,9 +1123,8 @@ where
 {
     let control_peer = sock.peer_addr()?;
     let expected_ip = expected_udp_source(control_peer, &requested);
-    let bind_ip = sock.local_addr()?.ip();
 
-    let relay = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    let relay = UdpSocket::bind(udp_relay_address(&sock)?).await?;
     let relay_addr = relay.local_addr()?;
     reply_bound(&mut sock, relay_addr).await?;
 
@@ -1425,6 +1423,15 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+fn udp_relay_address(sock: &TcpStream) -> std::io::Result<SocketAddr> {
+    let mut reached = sock.local_addr()?;
+    if let IpAddr::V4(v4) = normalize_ip(reached.ip()) {
+        reached = SocketAddr::new(v4.into(), 0);
+    }
+    reached.set_port(0);
+    Ok(reached)
+}
+
 fn expected_udp_source(control_peer: SocketAddr, requested: &Target) -> IpAddr {
     match requested {
         Target::Ip(ip) if !ip.is_unspecified() => normalize_ip(*ip),
@@ -1595,14 +1602,12 @@ async fn open_through_gateway(
 async fn handle_udp_associate(
     mut sock: TcpStream,
     stack: StackHandle,
-    bind_ip: IpAddr,
     requested: Target,
-    _requested_port: u16,
 ) -> Result<()> {
     let control_peer = sock.peer_addr()?;
     let expected_ip = expected_udp_source(control_peer, &requested);
 
-    let relay = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    let relay = UdpSocket::bind(udp_relay_address(&sock)?).await?;
     let relay_addr = relay.local_addr()?;
     reply_bound(&mut sock, relay_addr).await?;
 
