@@ -339,7 +339,7 @@ pub(crate) async fn run_mim(
             None => inner_masque_candidates(
                 outer,
                 MIM_INNER_TRIES,
-                verified_scan_selected(&scan_settings),
+                !prober::zero_trust_mode() || verified_scan_selected(&scan_settings),
             ),
         };
 
