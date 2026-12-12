@@ -15,7 +15,7 @@ char *ver = aether_version();
 aether_string_free(ver);
 
 char *created = aether_instance_new(config_json);
-// Parse {"ok":true,"id":<u64>}
+// Parse {"ok":true,"instance":<u64>}
 aether_string_free(created);
 
 aether_instance_set_protect_fd_cb(id, my_protect_cb, user_ctx);
@@ -53,7 +53,7 @@ Validate any config before embedding with `aether --validate-config config.json`
   },
   "transport": {
     "protocol": "masque",
-    "ip_version": "v4",
+    "ip": "v4",
     "masque": {
       "oob_region": "auto",
       "quic_cc": "bbr2",
