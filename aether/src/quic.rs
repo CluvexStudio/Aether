@@ -816,11 +816,8 @@ pub fn default_sni() -> &'static str {
     consts::DEFAULT_MASQUE_SNI
 }
 
-/// The server name the MASQUE handshakes put in their ClientHello, over HTTP/3 and HTTP/2:
-/// that of --masque-sni (AETHER_MASQUE_SNI), see `masque_sni_of`. Only the TLS name changes;
-/// the HTTP host, the :authority of the CONNECT request, stays `default_authority`.
 pub fn masque_sni() -> Result<String> {
-    masque_sni_of(&crate::settings::var("AETHER_MASQUE_SNI").unwrap_or_default())
+    crate::sni::current()
 }
 
 /// The server name `value`, given to --masque-sni, makes the MASQUE handshakes send: none

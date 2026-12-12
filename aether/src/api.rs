@@ -402,7 +402,7 @@ pub async fn scan(identity: &Identity, request: &ScanRequest, cancel: &Cancel) -
     match request.transport {
         Transport::Masque => {
             let probe = prober::MasqueProbe {
-                sni: quic::masque_sni()?,
+                guises: Arc::from(prober::guises()?),
                 authority: quic::default_authority().to_string(),
                 path: quic::default_path().to_string(),
                 cert_pem: Arc::from(identity.cert_pem.clone()),
@@ -420,6 +420,7 @@ pub async fn scan(identity: &Identity, request: &ScanRequest, cancel: &Cancel) -
                 prober::hunt_best_gateway_avoiding(&probe, mode, &avoid),
             )
             .await?;
+            probe.guises[best.guise].adopt();
             Ok(Endpoint {
                 ip: best.ip,
                 port: best.port,

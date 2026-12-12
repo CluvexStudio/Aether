@@ -27,6 +27,7 @@ pub mod quic;
 mod relay;
 pub mod routing;
 pub mod settings;
+pub mod sni;
 pub mod sniff;
 pub mod socks;
 pub mod stats;
@@ -69,6 +70,7 @@ pub async fn run() -> Result<()> {
 
 pub async fn run_with(args: Vec<String>) -> Result<()> {
     let _settings = crate::settings::fresh();
+    sni::forget();
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
     }
@@ -96,7 +98,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
 
     install_netstack_panic_guard();
     tls::check_tls_options()?;
-    quic::masque_sni()?;
+    sni::current()?;
     account::check_api_settings()?;
     upstream::check_setting()?;
     account::forget_api_ech();

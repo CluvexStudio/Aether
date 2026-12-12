@@ -174,10 +174,15 @@ TLS:
   sign-in and the bridge fetches check the server's certificate against the
   system's roots; with --team or --tls-verify, the WARP API calls and the DoH
   lookup do too, and the MASQUE gateway's is held to aether's pins
-  --masque-sni <name>      the server name the MASQUE handshakes, over HTTP/3 and
-                           HTTP/2, put in their ClientHello (default
-                           www.cloudflare.com; the WARP client sends
-                           consumer-masque.cloudflareclient.com); the HTTP host,
+  --masque-sni <names>     the server names the MASQUE handshakes, over HTTP/3 and
+                           HTTP/2, put in their ClientHello: one name to always
+                           send it, a comma list to pick from, or auto (default:
+                           www.cloudflare.com first, then a few more names of
+                           Cloudflare's own). A scan tries about one gateway in
+                           four with another name of the list; when only those
+                           answer, the run moves to that and keeps it for the
+                           next start. The WARP client sends
+                           consumer-masque.cloudflareclient.com; the HTTP host,
                            the :authority of the CONNECT request, stays
                            cloudflareaccess.com. With --ech it is the name
                            inside the encrypted ClientHello

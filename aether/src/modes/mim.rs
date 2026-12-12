@@ -297,6 +297,7 @@ pub(crate) async fn run_mim(
                     log::warn!(
                         "[-] outer edge {peer} failed {consecutive_fails} times in a row; rescanning"
                     );
+                    crate::sni::forget();
                 }
             }
             if pinned.inner.is_none() {

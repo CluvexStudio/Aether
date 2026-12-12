@@ -66,7 +66,7 @@ pub(crate) async fn hunt_masque_peer(
     );
     let mode = prober::ScanMode::parse(mode_str);
     let probe = prober::MasqueProbe {
-        sni: quic::masque_sni()?,
+        guises: std::sync::Arc::from(prober::guises()?),
         authority: quic::default_authority().to_string(),
         path: quic::default_path().to_string(),
         cert_pem: std::sync::Arc::from(identity.cert_pem.clone()),
@@ -79,6 +79,11 @@ pub(crate) async fn hunt_masque_peer(
     };
 
     let best = prober::hunt_best_gateway_avoiding(&probe, mode, avoid).await?;
+    let guise = &probe.guises[best.guise];
+    if let Some(what) = guise.apart_from(&probe.guises[0]) {
+        log::warn!("[-] the scan reached gateways only with {what}; switching to it");
+    }
+    guise.adopt();
     log::info!(
         "[+] selected MASQUE gateway {}:{} (rtt {:?})",
         best.ip,
@@ -102,7 +107,7 @@ pub(crate) async fn quick_verify_masque_peer(
     ech: Option<Vec<u8>>,
     noize: noize::NoizeConfig,
 ) -> bool {
-    let sni = match quic::masque_sni() {
+    let sni = match crate::sni::current() {
         Ok(sni) => sni,
         Err(e) => {
             log::warn!("[-] {e}");
@@ -159,6 +164,9 @@ pub(crate) async fn run_masque(
     let mut quick_peer: Option<SocketAddr> = None;
 
     if forced.is_none() {
+        if let Some(cached) = lastconn::load(&lastconn_path) {
+            crate::sni::adopt(&cached.sni);
+        }
         if let Some(assigned) = team_endpoint() {
             log::info!("[*] verifying the endpoint the organization assigned: {assigned}");
             if quick_verify_masque_peer(&identity, assigned, tls::session_ech(), noize_config())
@@ -215,6 +223,7 @@ pub(crate) async fn run_masque(
                     MASQUE_GATEWAY_REST
                 );
                 last_good_peer = None;
+                crate::sni::forget();
             }
         }
 
@@ -276,11 +285,12 @@ pub(crate) async fn run_masque(
 
         if forced.is_none() {
             let profile = noize_profile();
-            lastconn::save(
+            lastconn::save_masque(
                 &lastconn_path,
                 &peer.to_string(),
                 &profile,
                 masque_carrier(),
+                &crate::sni::current()?,
             );
         }
 
@@ -390,7 +400,7 @@ pub(crate) async fn establish_masque(
         startup,
         label,
     } = hop;
-    let sni = quic::masque_sni()?;
+    let sni = crate::sni::current()?;
     let (chans, internals) = quic::channels();
     let quic::Channels {
         outbound_tx,
