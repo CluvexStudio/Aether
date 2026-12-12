@@ -12,6 +12,7 @@ pub mod error;
 pub mod exitloc;
 pub mod ffi;
 pub mod fragment;
+pub mod handoff;
 pub mod https;
 pub mod lastconn;
 pub mod masque;
@@ -73,6 +74,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     let _settings = crate::settings::fresh();
     sni::forget();
     opener::forget();
+    handoff::forget();
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
     }
@@ -104,6 +106,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     opener::current()?;
     account::check_api_settings()?;
     upstream::check_setting()?;
+    handoff::check_setting()?;
     account::forget_api_ech();
     account::forget_answered_api_host();
 
@@ -172,6 +175,11 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             protocol.label()
         );
     }
+
+    handoff::check_protocol(
+        protocol.label(),
+        !needs_udp_to_warp(protocol, gool_classic()),
+    )?;
 
     let mut tor_and_psiphon = TaskGuard::new();
     let held = crate::socks::dialable(listeners.socks.local_addr().unwrap_or(listen));

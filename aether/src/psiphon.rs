@@ -101,7 +101,7 @@ fn region() -> Option<String> {
         .filter(|value| value.len() == 2 && value.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
-fn ready_timeout() -> Duration {
+pub(crate) fn ready_timeout() -> Duration {
     let secs = crate::settings::var("AETHER_PSIPHON_READY_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -549,12 +549,24 @@ fn effective_ip(socks: SocketAddr, placement: Placement) -> std::net::IpAddr {
     }
 }
 
+#[cfg(test)]
 fn build_config(
     state: &Path,
     socks: SocketAddr,
     http: Option<SocketAddr>,
     upstream: Option<String>,
     placement: Placement,
+) -> Result<String> {
+    build_config_in(state, socks, http, upstream, placement, None)
+}
+
+fn build_config_in(
+    state: &Path,
+    socks: SocketAddr,
+    http: Option<SocketAddr>,
+    upstream: Option<String>,
+    placement: Placement,
+    egress: Option<&str>,
 ) -> Result<String> {
     let mut map = serde_json::Map::new();
 
@@ -701,7 +713,7 @@ fn build_config(
         }
     }
 
-    if let Some(code) = region() {
+    if let Some(code) = egress.map(str::to_string).or_else(region) {
         log::info!("[*] psiphon is asked to leave from {code}");
         map.insert("EgressRegion".into(), serde_json::Value::from(code));
     }
@@ -751,6 +763,10 @@ pub struct Running {
 }
 
 impl Running {
+    pub(crate) fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     pub async fn wait(&mut self) -> Result<()> {
         let status = self.child.wait().await.map_err(PsiphonError::Io)?;
         Err(PsiphonError::Stopped(status).into())
@@ -821,6 +837,33 @@ pub async fn start(
     upstream: Option<String>,
     placement: Placement,
 ) -> Result<Running> {
+    start_in(state, socks, http, upstream, placement, None).await
+}
+
+pub(crate) async fn start_for_region(
+    state: &Path,
+    upstream: Option<String>,
+    region: &str,
+) -> Result<Running> {
+    start_in(
+        state,
+        BEHIND_HELD,
+        None,
+        upstream,
+        Placement::BehindHeld,
+        Some(region),
+    )
+    .await
+}
+
+async fn start_in(
+    state: &Path,
+    socks: SocketAddr,
+    http: Option<SocketAddr>,
+    upstream: Option<String>,
+    placement: Placement,
+    egress: Option<&str>,
+) -> Result<Running> {
     let exe = binary().ok_or_else(|| PsiphonError::NotInstalled(install_hint()))?;
 
     std::fs::create_dir_all(state).map_err(|error| PsiphonError::StateDir {
@@ -828,7 +871,7 @@ pub async fn start(
         error,
     })?;
 
-    let config = build_config(state, socks, http, upstream, placement)?;
+    let config = build_config_in(state, socks, http, upstream, placement, egress)?;
     let config_path = state.join("aether-psiphon.json");
     crate::config::write_private_file(&config_path, &config)
         .map_err(PsiphonError::ConfigNotSaved)?;

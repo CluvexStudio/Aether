@@ -269,6 +269,7 @@ pub(crate) async fn run_mim(
     secondary: account::Identity,
     listeners: Listeners,
 ) -> Result<()> {
+    let _handoff = crate::handoff::session();
     let pinned = mim_endpoints_from_env()?;
 
     match (pinned.outer, pinned.inner) {
@@ -363,6 +364,9 @@ pub(crate) async fn run_mim(
         .await;
         if pinned.outer.is_some() {
             reconsider_opener(&ended, started.elapsed());
+        }
+        if matches!(ended, Err(AetherError::ExitLocation(_))) {
+            crate::handoff::exit_refused().await;
         }
         match ended {
             Ok(()) => log::warn!("[-] masque-in-masque tunnel closed; reconnecting"),

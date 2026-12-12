@@ -249,6 +249,42 @@ pub async fn serve<L: Borrow<TcpListener>>(listener: L, stack: StackHandle) -> R
     .await
 }
 
+pub(crate) async fn serve_own(listener: TcpListener, stack: StackHandle) -> Result<()> {
+    accept_clients(listener, "socks5", client_limit(), move |sock, peer| {
+        let stack = stack.clone();
+        async move {
+            if let Err(e) = carry_own(sock, stack).await {
+                log::debug!("aether's own socks client {peer} ended: {e}");
+            }
+        }
+    })
+    .await
+}
+
+async fn carry_own(mut sock: TcpStream, stack: StackHandle) -> Result<()> {
+    let (cmd, target, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_request(&mut sock))
+        .await
+        .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
+    if cmd != CMD_CONNECT {
+        reply(&mut sock, REP_NOT_SUPPORTED).await?;
+        return Err(AetherError::from(SocksError::UnsupportedCommand));
+    }
+    let opened = match resolve(&stack, target).await {
+        Ok(ip) => stack.open_tcp(SocketAddr::new(ip, port)).await,
+        Err(e) => Err(e),
+    };
+    let (sender, from_stack) = match opened {
+        Ok(conn) => conn.into_split(),
+        Err(e) => {
+            let _ = reply(&mut sock, REP_GENERAL).await;
+            return Err(e);
+        }
+    };
+    reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+    relay_tunneled(sock, sender, from_stack, half_close_linger()).await;
+    Ok(())
+}
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const ACCEPT_WARN_EVERY: Duration = Duration::from_secs(10);

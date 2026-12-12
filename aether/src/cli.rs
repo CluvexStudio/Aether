@@ -49,6 +49,7 @@ flag beats a variable.
   aether --wg --thorough --noize gfw       classic wireguard on a strict network
   aether --gool --wiw-outer 162.159.192.1:2408 --wiw-inner 188.114.96.1:2408
   aether --mim                             two masque hops, for a different exit
+  aether --h3 --handshake-via DE           exit from Germany at full speed
 
 Connection:
   --bind <addr>            local SOCKS5 listen address (default 127.0.0.1:1819)
@@ -150,6 +151,16 @@ Obfuscation:
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
   --h3, --quic             use HTTP/3 (QUIC), without asking
+  --handshake-via <CC|url> make the HTTP/3 handshake through a helper abroad,
+                           then move the connection over to this line: the
+                           exit stays where the helper is, and the traffic
+                           goes direct at full speed. A two-letter region such
+                           as DE starts psiphon there; a socks5:// or http://
+                           URL uses that proxy. The helper has to reach the
+                           Cloudflare node this line reaches (from Iran, DE
+                           does). --exit-loc defaults to the region. It moves
+                           the outer hop of --gool and --mim too, so their
+                           exit follows. Not with --h2 or -6
   --opener <what>          what goes ahead of every HTTP/3 handshake. Some
                            networks, Iran's among them, cut a UDP flow they do
                            not recognise after a dozen packets, and let one
@@ -499,6 +510,7 @@ Environment variables:
   AETHER_SCAN                      --scan
   AETHER_NOIZE                     --noize
   AETHER_MASQUE_HTTP2              --h2 (1), or --h3 (0)
+  AETHER_HANDSHAKE_VIA             --handshake-via
   AETHER_OPENER                    --opener
   AETHER_QUIC_V2                   0 for --no-quic-v2
   AETHER_MASQUE_H2_PEER            --h2-peer
@@ -718,6 +730,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--h2" | "--http2" => set("AETHER_MASQUE_HTTP2", "1"),
             "--h3" | "--quic" => set("AETHER_MASQUE_HTTP2", "0"),
+            "--handshake-via" => set("AETHER_HANDSHAKE_VIA", next_value!()),
             "--opener" => set("AETHER_OPENER", next_value!()),
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
