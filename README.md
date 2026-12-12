@@ -17,8 +17,10 @@ Unlike traditional VPN clients, Aether is built for environments where Deep Pack
 
 - Automatic endpoint discovery, with end-to-end data-plane validation so a gateway is only trusted once it actually passes traffic, not just once it answers the handshake
 - MASQUE (HTTP/3 & HTTP/2), with optional TLS ClientHello fragmentation on HTTP/2
+- HTTP/3 flows that open like a call, with a STUN request, so networks that cut off UDP they do not recognise let the tunnel through
+- A foreign exit at full speed (`--handshake-via DE`): the handshake goes through a helper abroad, then the connection moves to your own line
 - WireGuard support
-- WireGuard over MASQUE (`--gool`), a WireGuard tunnel inside a MASQUE one for a different exit address
+- WireGuard over MASQUE (`--gool`), a WireGuard tunnel inside a MASQUE one that exits abroad through a public NAT64
 - Nested WireGuard mode (`--gool-classic`), with both hops discovered by the scan or given by hand
 - Nested MASQUE mode (`--mim`), a masque tunnel inside another one for a different exit address
 - Traffic obfuscation
@@ -205,7 +207,7 @@ A MASQUE tunnel carried inside another MASQUE tunnel. The inner hop is dialled f
 
 ### WireGuard over MASQUE (`--gool`)
 
-A WireGuard tunnel carried inside a MASQUE tunnel. Your network sees only the MASQUE hop; the WireGuard hop is dialled from inside it, so Cloudflare sees the MASQUE edge instead of your address and hands the WireGuard tunnel a different exit IP. The MASQUE hop is found by the scan or named with `--peer`; the WireGuard hop is the endpoint its key names, on port 2408, unless `--gool-peer` names another.
+A WireGuard tunnel carried inside a MASQUE tunnel. Your network sees only the MASQUE hop; the WireGuard hop is dialled from inside it through a public NAT64, so Cloudflare sees the NAT64's address instead of yours and puts the exit in the NAT64's country: the Netherlands, Britain, Finland or the United States. `--nat64 GB` picks one, and `--nat64 off` dials directly instead. The MASQUE hop is found by the scan or named with `--peer`; the WireGuard hop is the endpoint its key names, on port 2408, unless `--gool-peer` names another.
 
 ```bash
 ./target/release/aether --gool

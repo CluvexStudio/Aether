@@ -67,8 +67,9 @@ share the tunnel with your network; nothing authenticates the callers.
 MASQUE is the default because it looks like ordinary HTTPS traffic and Cloudflare
 treats it as the primary protocol. Use WireGuard when UDP QUIC is throttled but
 plain UDP still passes. `--gool` adds a second hop: your network sees only the
-MASQUE tunnel, and the WireGuard hop inside it is dialled from inside WARP, so
-Cloudflare gives it a different exit than your own address would get.
+MASQUE tunnel, and the WireGuard hop inside it is dialled from inside WARP through
+a public NAT64, so it comes out in that NAT64's country (see
+[Leaving from another country](#leaving-from-another-country)).
 `--gool-classic` nests WireGuard in WireGuard instead. Both cost latency, so reach
 for them last.
 
@@ -85,8 +86,9 @@ aether --masque --h2
 `--mim` runs a second MASQUE tunnel inside the first one, the way `--gool` runs a
 WireGuard one inside it. The outer hop is dialled from your network; the inner
 hop is dialled from inside it, so Cloudflare sees the outer edge's address rather
-than yours and gives the inner tunnel a different exit. Use it when a single
-tunnel keeps coming out in the country you are trying to leave.
+than yours and gives the inner tunnel a different exit address. The addresses WARP
+hands out carry your country too, so the country stays the same unless the outer
+hop already leaves from elsewhere, with `--handshake-via`.
 
 Both hops use the same carrier: HTTP/3 inside HTTP/3 by default, or HTTP/2 inside
 HTTP/2 with `--h2`. The inner hop gets its own identity file, named
@@ -105,19 +107,72 @@ hops must be different addresses. It costs a second registration and one more
 round trip than a single tunnel, so reach for it when you need the exit address
 changed.
 
-### QUIC v2 opener
+### Openers
 
-Some networks block QUIC v1 on every port while letting QUIC v2 through, because
-their filter only learned to recognise v1. Before each HTTP/3 handshake Aether
-sends one opener packet that carries the QUIC v2 version number but is otherwise a
-plain long-header Initial. The filter sees a v2 flow and lets it pass; the
-Cloudflare edge does not speak v2 and answers with a Version Negotiation pointing
-back to v1; Aether then runs the ordinary v1 handshake on that same socket, which
-the filter now treats as an allowed flow. On an open network this only adds one
-short round trip. Combine it with a non-443 port (the scan already tries 443, 500,
-1701, 4500, 4443, 8443 and 8095) where 443 is the one being blocked. Turn it off
-with `--no-quic-v2` or `AETHER_QUIC_V2=0`. It does not apply to `--h2`, which is
-TCP.
+What goes out first on a UDP flow decides how some networks treat the rest of it.
+Aether opens every HTTP/3 flow with two things, ahead of the noise and the
+handshake:
+
+- A STUN request, as a call starts with. Some networks, Iran's among them, drop
+  what you send on a UDP flow they do not recognise after a dozen or so packets.
+  The handshake still goes through, so the tunnel comes up and then carries
+  nothing. A flow that starts with STUN is let through whole. Such a network also
+  forgets a flow that has been silent for half a minute, so Aether sends the
+  request again before it speaks after a pause.
+- A packet with the QUIC v2 version number, for networks that block QUIC v1 and
+  never learned v2. The gateway does not speak v2 and answers with a Version
+  Negotiation pointing back to v1; Aether then runs the ordinary v1 handshake on
+  that same socket, which the filter now treats as an allowed flow. On an open
+  network this adds one short round trip.
+
+`--opener` (`AETHER_OPENER`) chooses: `auto`, the default, sends both, and a scan
+also tries some gateways without the STUN request, for networks that block calls;
+when only those answer, the run moves to that opener and keeps it for the next
+start. `stun` and `quic-v2` send that one alone, and `off` sends neither.
+`--no-quic-v2` (`AETHER_QUIC_V2=0`) leaves the QUIC v2 packet out of `auto`. None
+of this applies to `--h2`, which is TCP.
+
+### Leaving from another country
+
+Cloudflare tags a WARP session with the country of the address its handshake came
+from, and the tag stays for the life of the connection. `--handshake-via` uses
+that: the HTTP/3 handshake goes through a helper abroad, and once it is done the
+same QUIC connection moves to this line. The traffic then goes direct at full
+speed while the exit stays in the helper's country.
+
+```sh
+aether --h3 --handshake-via DE
+aether --h3 --handshake-via socks5://127.0.0.1:1080
+```
+
+A two-letter region starts psiphon there and keeps it for the reconnects of the
+run; a `socks5://` or `http://` URL uses that proxy instead. The helper carries
+only the handshake, a few kilobytes, over an HTTP/2 tunnel of its own. It has to
+reach the Cloudflare node this line reaches, or the connection has nowhere to move
+to: from Iran, which lands on FRA, `DE` does. `--exit-loc` defaults to the region,
+so a session that came out anywhere else is refused rather than used, and the next
+try starts another psiphon. The move needs HTTP/3, because TCP cannot change its
+address, and an IPv4 gateway, so it does not combine with `--h2` or `-6`. It
+applies to the outer hop of `--gool` and `--mim` as well, whose inner hop then
+leaves from the same country. When the tunnel psiphon would start through carries
+no data, psiphon starts straight from this line.
+
+`--gool` has a way of its own that needs no helper. It dials its WireGuard hop
+through a public NAT64, so Cloudflare sees that NAT64's address and puts the exit
+in its country: the Netherlands, Britain, Finland or the United States. Aether
+leaves out the ones that do not answer, spreads users between the nearby ones, and
+dials directly only when none is left, which brings the exit back to your own
+country. `--nat64` or `--exit-loc` picks the country:
+
+```sh
+aether --gool
+aether --gool --nat64 GB
+aether --gool --exit-loc '!IR'
+```
+
+`--nat64` takes a list of countries, of `/96` prefixes of your own, or of both, and
+gool then goes through those alone. `--nat64 off` always dials directly. With
+`--handshake-via` gool dials directly unless you name a NAT64.
 
 ## Finding an endpoint
 
@@ -125,7 +180,8 @@ Cloudflare answers on many edge addresses and a filtered network usually blocks
 some of them, so Aether does not ship a single fixed address. It sweeps the
 documented ranges, verifies candidates, and keeps the one that carries real
 traffic. A handshake alone is not enough: a candidate has to pass an end-to-end
-data check before the proxy starts serving.
+data check before the proxy starts serving. Without a team, the gateways measured
+to serve WARP go first, on every MASQUE port.
 
 | Mode | Behaviour |
 | --- | --- |
@@ -286,14 +342,21 @@ and more than one point format. It always sends psk_key_exchange_modes with TLS
 1.3, a key share of its own for each group, and its own order of the extensions.
 
 The MASQUE handshakes, on both carriers, put `www.cloudflare.com` in their
-ClientHello as the server name; `--masque-sni <name>` puts another one there, such
-as `consumer-masque.cloudflareclient.com`, the one the WARP client sends. Only the
-TLS name changes: the HTTP host, the `:authority` of the CONNECT request, stays
-`cloudflareaccess.com`. The name goes into every MASQUE handshake: the scans and
-checks of gateways, the tunnel, and both hops of MASQUE-in-MASQUE. With `--ech` it is
-the name inside the encrypted ClientHello, and the one in the clear is the config's
-public name. A value that is no domain name, an IP address among them, stops the
-core as it starts.
+ClientHello as the server name unless `--masque-sni` says otherwise. It takes one
+name, such as `consumer-masque.cloudflareclient.com`, the one the WARP client sends,
+to send that name and no other; a comma-separated list of names to choose among; or
+`auto`, the default: `www.cloudflare.com` first and a few other names after it. With
+more than one name, a gateway scan tries about one gateway in four with another
+name, or with another [opener](#openers). When only those gateways answer, the run
+moves to what they answered and writes it to the last-connection file, so the next
+start begins with it. Only the TLS name changes: the HTTP host, the `:authority` of
+the CONNECT request, stays `cloudflareaccess.com`. The name goes into every MASQUE
+handshake: the scans and checks of gateways, the tunnel, and both hops of
+MASQUE-in-MASQUE.
+With `--ech` it is the name inside the encrypted ClientHello, and the one in the
+clear is the config's public name. A value that is no domain name, an IP address
+among them, a list with an empty entry, or `auto` inside a list, stops the core as
+it starts.
 
 `--ech auto` fetches an Encrypted Client Hello config and hides the server name
 altogether, when the network permits it, on the MASQUE handshakes, on both
@@ -386,9 +449,12 @@ bank.ir
 aether --routes /etc/aether/routes.conf
 ```
 
-Rules apply to TCP and UDP. Per-application rules are deliberately not here: in
-tun mode the traffic has already lost its application identity by the time it
-reaches Aether, so that split belongs to the platform client.
+Rules apply to TCP and UDP, and on every proxy Aether serves: the main one, and
+those of Tor and Psiphon. The one exception is the proxy `--tor-reverse` dials the
+tunnel through, which carries that tunnel and nothing else. Per-application rules
+are deliberately not here: in tun mode the traffic has already lost its
+application identity by the time it reaches Aether, so that split belongs to the
+platform client.
 
 ### Name rules behind a tun
 
@@ -736,8 +802,11 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_REPROVISION` | replace an identity Cloudflare refused |
 | `AETHER_QUICK_RECONNECT` | reuse the saved endpoint |
 | `AETHER_MASQUE_HTTP2`, `AETHER_MASQUE_H2_PEER` | HTTP/2 carrier; `--h3` sets it to `0` |
-| `AETHER_QUIC_V2` | `0` turns off the QUIC v2 opener (on by default) |
-| `AETHER_MASQUE_SNI` | server name of the MASQUE ClientHello (default `www.cloudflare.com`); the HTTP host stays |
+| `AETHER_HANDSHAKE_VIA` | `--handshake-via`: a region, where psiphon is started, or a proxy URL for the HTTP/3 handshake |
+| `AETHER_OPENER` | what opens a UDP flow: `auto`, `stun`, `quic-v2` or `off` |
+| `AETHER_QUIC_V2` | `0` leaves the QUIC v2 packet out of the opener |
+| `AETHER_NAT64` | how `gool` reaches its WireGuard hop: `auto`, `off`, countries or `/96` prefixes |
+| `AETHER_MASQUE_SNI` | server names of the MASQUE ClientHello: one name, a comma list, or `auto` (default: `www.cloudflare.com`, then a few others); the HTTP host stays `cloudflareaccess.com` |
 | `AETHER_ECH` | `auto` or a base64 config, for MASQUE and the WARP API |
 | `AETHER_ECH_DNS` | resolver `--ech auto` asks (`udp://`, `tcp://` or `https://`) |
 | `AETHER_ECH_DOMAIN` | domain whose ECH config `--ech auto` takes |

@@ -32,6 +32,7 @@ Run `./aether help` (or `--help`) to see the full list — every flag, every env
 -4 / -6 / --dual          scan IPv4 only / IPv6 only / both
 --peer <ip:port>          force a peer and skip scanning
 --gool-peer <ip:port>     the WireGuard endpoint gool dials inside its MASQUE tunnel
+--nat64 <spec>            how gool reaches that endpoint: auto, off, a country such as GB, or your own /96 prefixes
 --wiw-outer <ip:port>     force the outer hop of the classic gool (the one your network sees)
 --wiw-inner <ip:port>     force the inner hop of the classic gool (reached through the outer)
 --masque / --wg / --gool / --gool-classic  choose the transport
@@ -39,6 +40,8 @@ Run `./aether help` (or `--help`) to see the full list — every flag, every env
 --turbo/--balanced/--thorough/--stealth/--ironclad  shortcuts for --scan
 --noize <profile>         obfuscation profile
 --h2, --http2             use HTTP/2 instead of HTTP/3 for MASQUE
+--handshake-via <CC|url>  make the HTTP/3 handshake abroad, then move the connection here: a foreign exit at full speed
+--opener <what>           what opens an HTTP/3 flow: auto (default), stun, quic-v2 or off
 --fragment                fragment the TLS ClientHello (MASQUE over HTTP/2, and the WARP API calls)
 --quick-reconnect         skip the prompt, always reuse the last working gateway
 --no-quick-reconnect      skip the prompt, always scan fresh
@@ -62,9 +65,11 @@ A classic tunnel, lean and very fast. It has the least overhead, so when it work
 
 When you pick this one, Aether asks which gool you want: gool over MASQUE (the default) or the classic gool.
 
-**gool over MASQUE** (`--gool`) runs a WireGuard session inside a MASQUE tunnel. Your network sees only the MASQUE connection, which looks like ordinary web traffic. The WireGuard session inside it is dialled from inside WARP, so Cloudflare sees the MASQUE edge rather than your address and gives you a different exit address. It is a little slower than a single tunnel, so reach for it when you need that other exit.
+**gool over MASQUE** (`--gool`) runs a WireGuard session inside a MASQUE tunnel. Your network sees only the MASQUE connection, which looks like ordinary web traffic. The WireGuard session inside it is dialled from inside WARP through a public NAT64, so Cloudflare sees the NAT64's address rather than yours and puts your exit in the NAT64's country. It is a little slower than a single tunnel, so reach for it when you need an exit abroad.
 
 It has only one hop to find: the MASQUE gateway, which it scans for the way MASQUE does, or which you name with `--peer`. The WireGuard hop inside is not scanned for. It is the endpoint gool's own key names, on port 2408, and `--gool-peer` picks another. That key lives in its own file next to the MASQUE one (`aether-masque-gool.toml`): `--register gool` makes the keys gool needs, and if this one is missing, gool registers it from inside the tunnel the first time it connects.
+
+Cloudflare places a WARP exit in the country of the address that dials it, and the addresses WARP hands out carry your country too, so a WireGuard hop dialled straight from inside WARP comes out where you are. That is why gool goes through a NAT64: it writes the endpoint's IPv4 address into the NAT64's IPv6 prefix and sends the WireGuard packets there over the MASQUE tunnel's IPv6, and the NAT64 passes them on from its own IPv4 address. Aether knows public NAT64s in the Netherlands, Britain, Finland and the United States. It leaves out the ones that do not answer, spreads users between the nearby ones, and dials directly only when none is left, which brings the exit back to your own country. `--nat64 GB` uses only the British one, `--nat64 NL,FI` the Dutch and the Finnish, and `--nat64` followed by prefixes the NAT64s you name yourself; with any of them gool never dials directly. `--exit-loc '!IR'` keeps all of them and refuses any exit in Iran, the direct fallback's included. `--nat64 off` always dials directly.
 
 **The classic gool** (`--gool-classic`) wraps one WireGuard session inside another WireGuard session. That means two layers of encryption stacked on top of each other. This is a little slower, but when a single layer is not enough for clean passage it can make the difference. If plain WireGuard connects but is not stable, try this mode.
 
@@ -133,6 +138,8 @@ The rule of thumb is simple:
 
 - **Try h3 first** (the default). If it connected and was stable, you are done.
 - **If the network blocks or throttles UDP or QUIC** — meaning h3 does not connect at all or keeps dropping — switch to h2. Some networks deliberately throttle UDP so QUIC does not work; in that case h2, which runs on TCP, slips through the restriction.
+
+There is a third case, common in Iran: the tunnel comes up and then carries nothing. The network lets out only a dozen or so packets of a UDP flow it does not recognise. Aether handles it on its own by opening every h3 flow the way a call starts, with a STUN request, which such a network lets through. If yours blocks calls instead, the scan notices and goes without it; `--opener quic-v2` says so from the start.
 
 To turn on h2, all you need is to set the following variable before running (or pass `--h2`):
 
@@ -232,14 +239,17 @@ Every prompt has a variable equivalent. If you set a variable beforehand, Aether
 ### Forcing the endpoint and the config path
 
 - `AETHER_PEER` or `AETHER_WG_PEER` (`--peer`, `--wg-peer`) — if you want to give a fixed address yourself and bypass the scan. On gool, `--peer` names the MASQUE gateway; on the classic gool, either one names the outer hop.
-- `AETHER_GOOL_INNER` (`--gool-peer`) — the WireGuard endpoint gool dials inside its MASQUE tunnel, written as `ip:port`. By default it is the one gool's key names, on port 2408.
+- `AETHER_GOOL_INNER` (`--gool-peer`) — the WireGuard endpoint gool dials inside its MASQUE tunnel, written as `ip:port`. By default it is the one gool's key names, or `162.159.192.1` when that one lies outside WARP's ranges, on port 2408. An IPv4 endpoint goes through the NAT64 like the default one; an IPv6 one is dialled as given.
+- `AETHER_NAT64` (`--nat64`) — how gool reaches its WireGuard endpoint. `auto`, the default, goes through a public NAT64 whose country `--exit-loc` accepts and dials directly only when none answers or `--handshake-via` is given. `off` always dials directly. Anything else is a list separated by commas: countries, such as `GB`, and NAT64 prefixes, each a `/96`, such as `2a00:1098:2b::1:0:0/96`. gool uses only those and never dials directly.
 - `AETHER_WIW_OUTER_PEER` and `AETHER_WIW_INNER_PEER` (`--wiw-outer`, `--wiw-inner`) — the two hops of the classic gool, one setting each, written as `ip:port`. Setting either selects the classic gool. The port is required. Set one and the scan looks for the other; set both and there is no scan. An address you set this way is retried on reconnect rather than replaced by a scanned one.
 - `AETHER_WIW_PEERS` (`--wiw-peers`) — both hops of the classic gool in one value, `outer,inner`. Set it to `auto` (or pass `--wiw-scan`) to always scan and never be asked.
 - `AETHER_CONFIG` (`--config`) — the path of the base config file. Default `aether.toml`.
 - `AETHER_WG_CONFIG` and `AETHER_MASQUE_CONFIG` (`--wg-config`, `--masque-config`) — the config path specific to each protocol.
 - `AETHER_WG_ENDPOINT_COOLDOWN_SECS` — how long an endpoint is excluded from rescans once its tunnel ended twice in a row, each time within five minutes of starting; a tunnel that stayed up longer does not count. Default `300`.
 - `AETHER_TLS_GROUPS` (`--tls-groups`) — override the TLS key-share groups advertised in the handshake. Default mimics Chrome (`P-256:X25519:P-384`).
-- `AETHER_MASQUE_SNI` (`--masque-sni`) — the server name the MASQUE handshakes (HTTP/3 and HTTP/2) put in their ClientHello. Default `www.cloudflare.com`; the WARP client sends `consumer-masque.cloudflareclient.com`. Only the TLS name changes; the HTTP host (`:authority`) stays `cloudflareaccess.com`.
+- `AETHER_HANDSHAKE_VIA` (`--handshake-via`) — a two-letter region, such as `DE`, or a `socks5://` or `http://` proxy. The HTTP/3 handshake goes through a helper there and the connection then moves to your own line, so the exit stays abroad while the traffic goes direct. A region starts Psiphon for the handshake.
+- `AETHER_OPENER` (`--opener`) — what opens an HTTP/3 flow. `auto`, the default, sends a STUN request and then a QUIC v2 packet; `stun` and `quic-v2` send that one alone, `off` neither.
+- `AETHER_MASQUE_SNI` (`--masque-sni`) — the server names the MASQUE handshakes (HTTP/3 and HTTP/2) put in their ClientHello: one name to always send it, a comma-separated list to pick from, or `auto`, the default: `www.cloudflare.com` first, then a few other names. A scan tries about one gateway in four with another name of the list, or with another opener; when only those gateways answer, the run moves to what they answered and keeps it in the last-connection file for the next start. The WARP client sends `consumer-masque.cloudflareclient.com`. Only the TLS name changes; the HTTP host (`:authority`) stays `cloudflareaccess.com`.
 
 ## Practical examples
 
@@ -273,6 +283,18 @@ AETHER_PROTOCOL=gool AETHER_SOCKS=127.0.0.1:1080 ./target/release/aether
 
 ```
 ./target/release/aether --gool --peer 162.159.196.1:443
+```
+
+### gool with its exit in the country you choose
+
+```
+./target/release/aether --gool --nat64 GB
+```
+
+### An exit in Germany, with the traffic going direct
+
+```
+./target/release/aether --h3 --handshake-via DE
 ```
 
 ### The classic gool on addresses a friend told you about, with no scan at all
