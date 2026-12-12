@@ -275,13 +275,15 @@ impl WgTunnel {
             let mut transient_errors = 0u32;
 
             loop {
-                while let Some(front) = pending_inbound.front() {
-                    match inbound_tx.try_send(front.clone()) {
-                        Ok(()) => {
-                            pending_inbound.pop_front();
+                while !pending_inbound.is_empty() {
+                    match inbound_tx.try_reserve() {
+                        Ok(permit) => {
+                            if let Some(pkt) = pending_inbound.pop_front() {
+                                permit.send(pkt);
+                            }
                         }
-                        Err(mpsc::error::TrySendError::Full(_)) => break,
-                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        Err(mpsc::error::TrySendError::Full(())) => break,
+                        Err(mpsc::error::TrySendError::Closed(())) => return,
                     }
                 }
                 pending_in_r.store(pending_inbound.len(), Ordering::Relaxed);
