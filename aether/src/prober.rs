@@ -353,11 +353,17 @@ pub const MASQUE_GATEWAYS_V4: &[&str] = &[
 ];
 
 pub const MASQUE_VERIFIED_GATEWAYS: &[&str] = &[
-    "162.159.199.1",
-    "162.159.199.2",
     "162.159.198.2",
+    "162.159.199.2",
     "162.159.198.1",
+    "162.159.199.1",
 ];
+
+const MASQUE_H3_SPARES: usize = 64;
+
+const MASQUE_H3_ENOUGH: usize = 2;
+
+const MASQUE_H3_LAST_LOOK: Duration = Duration::from_secs(1);
 
 pub const MASQUE_ALT_PORTS: &[u16] = &[1701, 8095, 500, 4500];
 
@@ -612,10 +618,14 @@ pub async fn hunt_best_gateway_avoiding(
             return Err(AetherError::NoCleanEndpoint);
         }
     }
-    let candidates = leave_out(
-        build_candidates(&st, &probe.ports, effective_ip, zero_trust_mode()),
-        avoid,
-    );
+    let team = zero_trust_mode();
+    let mut candidates = build_candidates(&st, &probe.ports, effective_ip, team);
+    if !team && !crate::masque_h2::enabled() {
+        candidates = keep_h3_gateways(candidates);
+        st.target_successes = st.target_successes.min(MASQUE_H3_ENOUGH);
+        st.quiet_after_first = st.quiet_after_first.min(MASQUE_H3_LAST_LOOK);
+    }
+    let candidates = leave_out(candidates, avoid);
     if !avoid.is_empty() {
         log::info!(
             "[*] leaving {} gateway(s) out of this scan for now",
@@ -808,10 +818,75 @@ async fn verify_one(
     }
 }
 
+fn verified_gateway(ip: &IpAddr) -> bool {
+    MASQUE_VERIFIED_GATEWAYS
+        .iter()
+        .any(|gateway| gateway.parse() == Ok(*ip))
+}
+
+fn keep_h3_gateways(candidates: Vec<(IpAddr, u16)>) -> Vec<(IpAddr, u16)> {
+    let (verified, others): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|(ip, _)| verified_gateway(ip));
+    let (ipv6, mut spares): (Vec<_>, Vec<_>) = others.into_iter().partition(|(ip, _)| ip.is_ipv6());
+    let mut kept = across_ports(verified);
+    kept.extend(ipv6);
+    let primary = kept.first().map(|(_, port)| *port);
+    spares.retain(|(_, port)| Some(*port) == primary);
+    let mut rng = rand::rng();
+    while spares.len() > MASQUE_H3_SPARES {
+        spares.swap_remove(rng.random_range(0..spares.len()));
+    }
+    kept.extend(spares);
+    kept
+}
+
+fn across_ports(candidates: Vec<(IpAddr, u16)>) -> Vec<(IpAddr, u16)> {
+    let mut gateways: Vec<IpAddr> = Vec::new();
+    let mut listed: Vec<u16> = Vec::new();
+    for (ip, port) in &candidates {
+        if !gateways.contains(ip) {
+            gateways.push(*ip);
+        }
+        if !listed.contains(port) {
+            listed.push(*port);
+        }
+    }
+    let half = listed.len().div_ceil(2);
+    let ports: Vec<u16> = (0..half)
+        .flat_map(|at| [listed.get(at), listed.get(at + half)])
+        .flatten()
+        .copied()
+        .collect();
+
+    let mut spread: Vec<(IpAddr, u16)> = Vec::new();
+    let diagonal =
+        (0..candidates.len()).map(|at| (gateways[at % gateways.len()], ports[at % ports.len()]));
+    for candidate in diagonal.chain(candidates.iter().copied()) {
+        if !spread.contains(&candidate) {
+            spread.push(candidate);
+        }
+    }
+    spread
+}
+
 fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec<(IpAddr, u16)> {
     let primary = ports.first().copied().unwrap_or(443);
     let mut out: Vec<(IpAddr, u16)> = Vec::new();
     let mut seen: HashSet<(IpAddr, u16)> = HashSet::new();
+
+    if ip.want_v4() && !team {
+        for &port in ports {
+            for gateway in MASQUE_VERIFIED_GATEWAYS {
+                let Ok(address) = gateway.parse::<IpAddr>() else {
+                    continue;
+                };
+                if seen.insert((address, port)) {
+                    out.push((address, port));
+                }
+            }
+        }
+    }
 
     // Regular WARP's IPv4 scan is its gateways alone; a team's is the seeds, then the ranges.
     let (v4_seeds, ranges) = if team {
@@ -1064,14 +1139,23 @@ mod tests {
 
     #[test]
     fn without_a_team_the_ipv4_scan_tries_the_masque_gateways_alone_on_every_port() {
-        // In every mode: the gateways on the first port, in their order, then each of them on the
-        // other ports, and no other IPv4 address.
-        let gateways: Vec<IpAddr> = MASQUE_GATEWAYS_V4
+        // In every mode: the verified gateways on every port, then the others on the first port,
+        // in their order, then each of them on the other ports, and no other IPv4 address.
+        let verified: Vec<IpAddr> = MASQUE_VERIFIED_GATEWAYS
             .iter()
             .map(|gateway| gateway.parse().expect("an address"))
             .collect();
+        let gateways: Vec<IpAddr> = MASQUE_GATEWAYS_V4
+            .iter()
+            .map(|gateway| gateway.parse().expect("an address"))
+            .filter(|gateway| !verified.contains(gateway))
+            .collect();
         let (first, others) = MASQUE_PORTS.split_first().expect("a port");
-        let mut expected: Vec<(IpAddr, u16)> = gateways.iter().map(|ip| (*ip, *first)).collect();
+        let mut expected: Vec<(IpAddr, u16)> = MASQUE_PORTS
+            .iter()
+            .flat_map(|port| verified.iter().map(move |ip| (*ip, *port)))
+            .collect();
+        expected.extend(gateways.iter().map(|ip| (*ip, *first)));
         for ip in &gateways {
             for &port in others {
                 expected.push((*ip, port));

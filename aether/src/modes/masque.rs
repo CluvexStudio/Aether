@@ -263,6 +263,7 @@ pub(crate) async fn run_masque(
                             log::warn!(
                                 "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
                             );
+                            strikes.forgive();
                             tokio::time::sleep(masque_reconnect_delay()).await;
                             continue;
                         }
@@ -343,6 +344,10 @@ impl GatewayStrikes {
         let peer = self.current.take()?;
         self.resting.insert(peer.ip(), now + rest);
         Some(peer)
+    }
+
+    fn forgive(&mut self) {
+        self.resting.clear();
     }
 
     fn left_out(&mut self, now: Instant) -> HashSet<IpAddr> {
