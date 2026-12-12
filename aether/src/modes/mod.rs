@@ -88,6 +88,7 @@ fn tunnel_mtu(asked: Option<usize>, h2: bool) -> usize {
 pub(crate) struct Listeners {
     pub(crate) socks: tokio::net::TcpListener,
     http: Option<tokio::net::TcpListener>,
+    tun: Option<crate::tun::TunRuntime>,
     broken: tokio::sync::mpsc::UnboundedSender<AetherError>,
 }
 
@@ -99,8 +100,37 @@ impl Listeners {
         Ok(Self {
             socks: socks::bind_listener("socks5", listen, "--bind").await?,
             http: bind_http_proxy().await?,
+            tun: crate::tun::TunRuntime::open_from_env()?,
             broken,
         })
+    }
+
+    pub(crate) fn tun_enabled(&self) -> bool {
+        self.tun.is_some()
+    }
+
+    pub(crate) fn tun(&self) -> Option<&crate::tun::TunRuntime> {
+        self.tun.as_ref()
+    }
+
+    pub(crate) fn attach_tun(
+        &self,
+        outbound_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        inbound_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tunnel_v4: Option<Ipv4Addr>,
+        tunnel_v6: Option<std::net::Ipv6Addr>,
+    ) -> (
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+        Option<crate::tun::TunAttachGuard>,
+    ) {
+        match &self.tun {
+            Some(rt) => {
+                let (ns_out, ns_in, guard) = rt.attach(outbound_tx, inbound_rx, tunnel_v4, tunnel_v6);
+                (ns_out, ns_in, Some(guard))
+            }
+            None => (outbound_tx, inbound_rx, None),
+        }
     }
 
     pub(crate) fn into_socks(self) -> tokio::net::TcpListener {
@@ -315,6 +345,7 @@ mod tests {
                     .await
                     .unwrap(),
             ),
+            tun: None,
             broken,
         };
         let socks_at = listeners.socks.local_addr().unwrap();
@@ -350,6 +381,7 @@ mod tests {
                     .await
                     .unwrap(),
             ),
+            tun: None,
             broken,
         };
         let socks_at = listeners.socks.local_addr().unwrap();
