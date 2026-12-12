@@ -545,6 +545,16 @@ pub fn tcp_buf_for_concurrency(
     base_rx: usize,
     base_tx: usize,
 ) -> (usize, usize) {
+    // UltraLow (<= 64 KiB base RX, e.g. iOS 15 MiB Jetsam / OpenWrt) scales down further
+    // so 64+ sockets cannot exhaust the tight RAM ceiling.
+    if base_rx <= 64 * 1024 {
+        let (cap_rx, cap_tx) = match active_tcp {
+            0..=16 => (base_rx, base_tx),
+            17..=64 => (32 * 1024, 16 * 1024),
+            _ => (16 * 1024, 8 * 1024),
+        };
+        return (base_rx.min(cap_rx), base_tx.min(cap_tx));
+    }
     let min_rx = 32 * 1024;
     let min_tx = 16 * 1024;
     let (cap_rx, cap_tx) = match active_tcp {
@@ -608,5 +618,20 @@ mod tests {
             total += r + t;
         }
         assert!(total < 48 * 1024 * 1024, "expected < 48 MiB, got {total}");
+
+        // UltraLow tier (64 KiB/32 KiB base) must scale down to stay safely inside iOS 15 MiB Jetsam.
+        assert_eq!(tcp_buf_for_concurrency(8, 64 * 1024, 32 * 1024), (64 * 1024, 32 * 1024));
+        assert_eq!(tcp_buf_for_concurrency(32, 64 * 1024, 32 * 1024), (32 * 1024, 16 * 1024));
+        assert_eq!(tcp_buf_for_concurrency(100, 64 * 1024, 32 * 1024), (16 * 1024, 8 * 1024));
+        let ultra_total: usize = (0..128)
+            .map(|i| {
+                let (r, t) = tcp_buf_for_concurrency(i, 64 * 1024, 32 * 1024);
+                r + t
+            })
+            .sum();
+        assert!(
+            ultra_total < 6 * 1024 * 1024,
+            "UltraLow 128 sockets must stay < 6 MiB, got {ultra_total}"
+        );
     }
 }
