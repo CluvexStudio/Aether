@@ -1,6 +1,6 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
 
 use super::{
     count_tunnel_end, env_value, exit_policy_guard, masque_tunnel_mtu, noize_config, spread_hops,
@@ -14,8 +14,7 @@ use crate::prompt::{select_ip_version, select_scan_mode_str, WIW_MANUAL_TIP};
 use crate::provision::provision_gool;
 use crate::relay::{join_outcome, spawn_udp_forwarder, TaskGuard};
 use crate::{
-    account, config, exitloc, handoff, masque_h2, nat64, netstack, prober, quic, socks, upstream,
-    wireguard,
+    account, config, exitloc, masque_h2, nat64, netstack, prober, quic, socks, upstream, wireguard,
 };
 
 pub(crate) async fn run_gool(
@@ -243,93 +242,22 @@ fn gool_inner_peers(identity: &account::Identity) -> Result<Vec<SocketAddr>> {
     Ok(peers)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InnerRoute {
-    edge: SocketAddr,
-    dial: SocketAddr,
-    nat64: Option<nat64::Prefix>,
-}
-
-impl std::fmt::Display for InnerRoute {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.nat64 {
-            Some(prefix) => write!(f, "{} through the NAT64 {prefix}", self.edge),
-            None => write!(f, "{}", self.edge),
-        }
-    }
-}
-
-const NAT64_ANSWER_WAIT: Duration = Duration::from_secs(4);
-
-async fn nat64_answers(outer: &netstack::StackHandle, prefix: &nat64::Prefix) -> bool {
-    let through = IpAddr::V6(prefix.embed(Ipv4Addr::new(1, 1, 1, 1)));
-    let dialled = outer.open_tcp(SocketAddr::new(through, 443));
-    matches!(
-        tokio::time::timeout(NAT64_ANSWER_WAIT, dialled).await,
-        Ok(Ok(_))
-    )
-}
-
 async fn gool_inner_routes(
     outer: &netstack::StackHandle,
     identity: &account::Identity,
     policy: Option<&exitloc::Policy>,
-) -> Result<Vec<InnerRoute>> {
+) -> Result<Vec<nat64::Route>> {
     let edges = gool_inner_peers(identity)?;
-    let setting = match nat64::setting()? {
-        nat64::Setting::Auto if handoff::via().is_some() => nat64::Setting::Off,
-        given => given,
-    };
-    let mut prefixes = nat64::prefixes(&setting, policy, &identity.device_id);
-    let auto = setting == nat64::Setting::Auto;
-    if auto && edges.iter().any(SocketAddr::is_ipv4) {
-        if prefixes.is_empty() {
-            log::warn!(
-                "[-] gool knows no NAT64 in a country --exit-loc accepts, so it dials its wireguard hop directly; --handshake-via can reach other countries"
-            );
-        } else {
-            let answers = prefixes.iter().map(|prefix| nat64_answers(outer, prefix));
-            let mut answers = futures::future::join_all(answers).await.into_iter();
-            prefixes.retain(|prefix| {
-                let answered = answers.next().unwrap_or(false);
-                if !answered {
-                    log::info!("[-] the NAT64 {prefix} does not answer, leaving it out");
-                }
-                answered
-            });
-            if prefixes.is_empty() {
-                log::warn!("[-] no NAT64 answers, {DIRECT_INNER_HOP}");
-            }
-        }
-    }
-    Ok(plan_routes(edges, &prefixes, auto))
-}
-
-fn plan_routes(
-    edges: Vec<SocketAddr>,
-    prefixes: &[nat64::Prefix],
-    fall_back: bool,
-) -> Vec<InnerRoute> {
-    let mut routes = Vec::new();
-    let first_v4 = edges.iter().find_map(|edge| match edge.ip() {
-        IpAddr::V4(ip) => Some((*edge, ip)),
-        IpAddr::V6(_) => None,
-    });
-    if let Some((edge, ip)) = first_v4 {
-        routes.extend(prefixes.iter().map(|prefix| InnerRoute {
-            edge,
-            dial: SocketAddr::new(IpAddr::V6(prefix.embed(ip)), edge.port()),
-            nat64: Some(*prefix),
-        }));
-    }
-    if routes.is_empty() || fall_back {
-        routes.extend(edges.into_iter().map(|edge| InnerRoute {
-            edge,
-            dial: edge,
-            nat64: None,
-        }));
-    }
-    routes
+    nat64::resolve_inner_routes(
+        outer,
+        edges,
+        policy,
+        &identity.device_id,
+        "gool",
+        "wireguard",
+        None,
+    )
+    .await
 }
 
 async fn gool_inner_identity(
@@ -364,7 +292,7 @@ const DIRECT_INNER_HOP: &str =
     "so gool dials its wireguard hop directly and comes out where you connect from";
 
 struct InnerHop {
-    route: InnerRoute,
+    route: nat64::Route,
     stack: netstack::StackHandle,
     exit: TunnelExit,
     _forwarder: TaskGuard,
