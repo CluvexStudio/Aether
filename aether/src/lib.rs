@@ -80,6 +80,20 @@ fn harden_process_dumpable() {
             let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let zero = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `setrlimit(RLIMIT_CORE, &zero)` disables core dumps with a valid stack struct.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) };
+        #[cfg(not(test))]
+        {
+            // SAFETY: `ptrace(PT_DENY_ATTACH, 0, null, 0)` is a standard macOS anti-attach call.
+            let _ = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
+        }
+    }
 }
 
 pub async fn run_with(args: Vec<String>) -> Result<()> {
