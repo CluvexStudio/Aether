@@ -97,13 +97,36 @@ where
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TeamCredentials {
     pub team: String,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub token: Option<String>,
     pub email: Option<String>,
+}
+
+impl std::fmt::Debug for TeamCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamCredentials")
+            .field("team", &self.team)
+            .field("client_id", &self.client_id.as_ref().map(|_| "<set>"))
+            .field("client_secret", &self.client_secret.as_ref().map(|_| "<redacted>"))
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("email", &self.email.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl Drop for TeamCredentials {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.client_secret {
+            crate::account::zeroize_string(s);
+        }
+        if let Some(ref mut t) = self.token {
+            crate::account::zeroize_string(t);
+        }
+    }
 }
 
 impl TeamCredentials {
@@ -113,7 +136,10 @@ impl TeamCredentials {
         })?;
         Ok(Self {
             team,
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         })
     }
 

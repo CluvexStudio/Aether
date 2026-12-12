@@ -298,6 +298,12 @@ struct CachedToken {
     token: String,
 }
 
+impl Drop for CachedToken {
+    fn drop(&mut self) {
+        crate::account::zeroize_string(&mut self.token);
+    }
+}
+
 static TOKEN_CACHE: tokio::sync::Mutex<Option<CachedToken>> = tokio::sync::Mutex::const_new(None);
 
 pub async fn resolve_token(settings: &TeamSettings) -> Result<String> {

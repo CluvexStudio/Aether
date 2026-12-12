@@ -177,13 +177,18 @@ impl std::fmt::Debug for Identity {
     }
 }
 
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe {
             std::ptr::write_volatile(b, 0);
         }
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn zeroize_string(s: &mut String) {
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
 }
 
 impl Drop for Identity {

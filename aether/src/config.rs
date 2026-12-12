@@ -38,7 +38,7 @@ fn remedy(path: &str, moved: Option<&Path>) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PersistedIdentity {
     pub device_id: String,
     pub access_token: String,
@@ -60,6 +60,28 @@ pub struct PersistedIdentity {
     pub gateway_proxy: String,
     #[serde(default)]
     pub assigned_endpoint: String,
+}
+
+impl std::fmt::Debug for PersistedIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedIdentity")
+            .field("device_id", &self.device_id)
+            .field("access_token", &"<redacted>")
+            .field("key_pem", &"<redacted>")
+            .field("wg_private_key", &"<redacted>")
+            .field("ipv4", &self.ipv4)
+            .field("ipv6", &self.ipv6)
+            .field("organization", &self.organization)
+            .finish()
+    }
+}
+
+impl Drop for PersistedIdentity {
+    fn drop(&mut self) {
+        crate::account::zeroize_string(&mut self.access_token);
+        crate::account::zeroize_string(&mut self.key_pem);
+        crate::account::zeroize_string(&mut self.wg_private_key);
+    }
 }
 
 impl From<&Identity> for PersistedIdentity {
@@ -109,7 +131,7 @@ fn decode_fixed<const N: usize>(field: &str, value: &str) -> Result<[u8; N]> {
 impl TryFrom<PersistedIdentity> for Identity {
     type Error = AetherError;
 
-    fn try_from(p: PersistedIdentity) -> Result<Self> {
+    fn try_from(mut p: PersistedIdentity) -> Result<Self> {
         let wg_private_key = decode_fixed::<32>("wg_private_key", &p.wg_private_key)?;
         let wg_peer_public_key = decode_fixed::<32>("wg_peer_public_key", &p.wg_peer_public_key)?;
 
@@ -120,19 +142,19 @@ impl TryFrom<PersistedIdentity> for Identity {
         };
 
         Ok(Identity {
-            device_id: p.device_id,
-            access_token: p.access_token,
-            cert_pem: p.cert_pem.into_bytes(),
-            key_pem: p.key_pem.into_bytes(),
+            device_id: std::mem::take(&mut p.device_id),
+            access_token: std::mem::take(&mut p.access_token),
+            cert_pem: std::mem::take(&mut p.cert_pem).into_bytes(),
+            key_pem: std::mem::take(&mut p.key_pem).into_bytes(),
             cert_issued_at: p.cert_issued_at,
-            ipv4: p.ipv4,
-            ipv6: p.ipv6,
+            ipv4: std::mem::take(&mut p.ipv4),
+            ipv6: std::mem::take(&mut p.ipv6),
             wg_private_key,
             wg_peer_public_key,
             client_id,
-            organization: p.organization,
-            gateway_proxy: p.gateway_proxy,
-            assigned_endpoint: p.assigned_endpoint,
+            organization: std::mem::take(&mut p.organization),
+            gateway_proxy: std::mem::take(&mut p.gateway_proxy),
+            assigned_endpoint: std::mem::take(&mut p.assigned_endpoint),
             refused: false,
         })
     }

@@ -221,7 +221,7 @@ fn search_dirs() -> Vec<PathBuf> {
 
     if let Ok(path) = crate::settings::var("PATH") {
         for entry in std::env::split_paths(&path) {
-            if !entry.as_os_str().is_empty() {
+            if !entry.as_os_str().is_empty() && entry.is_absolute() {
                 push(entry, &mut dirs, &mut seen);
             }
         }
@@ -594,6 +594,9 @@ fn read_cache(state: &Path) -> Option<Cached> {
 }
 
 fn write_cache(state: &Path, cached: &Cached) {
+    if crate::settings::flag("AETHER_EPHEMERAL") {
+        return;
+    }
     let Ok(body) = serde_json::to_string_pretty(cached) else {
         return;
     };
@@ -964,6 +967,9 @@ pub fn recall(state: &Path) -> Option<String> {
 }
 
 pub fn remember(state: &Path, transport: &str) {
+    if crate::settings::flag("AETHER_EPHEMERAL") {
+        return;
+    }
     let _ = std::fs::write(state.join(WORKED_FILE), transport);
 }
 

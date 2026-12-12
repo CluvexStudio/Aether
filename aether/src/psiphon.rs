@@ -131,7 +131,9 @@ fn search_dirs() -> Vec<PathBuf> {
 
     // Never search untrusted relative CWD directories before PATH.
     if let Ok(path) = crate::settings::var("PATH") {
-        dirs.extend(std::env::split_paths(&path));
+        dirs.extend(
+            std::env::split_paths(&path).filter(|p| !p.as_os_str().is_empty() && p.is_absolute()),
+        );
     }
 
     dirs
