@@ -292,7 +292,7 @@ fn bind_hint(error: &std::io::Error, flag: &str) -> String {
 /// be one the caller holds beyond this serving (lent to it): it stays bound when the serving ends.
 pub async fn serve<L: Borrow<TcpListener>>(listener: L, stack: StackHandle) -> Result<()> {
     let listen = listener.borrow().local_addr()?;
-    log::info!("[+] socks5 server listening on {listen}");
+    log::info!("[+] socks5 server listening on {listen} (also accepts http proxy)");
     warn_if_world_reachable("socks5", listen);
 
     accept_clients(listener, "socks5", client_limit(), move |sock, peer| {
@@ -589,7 +589,18 @@ fn failed_while_queued(code: i32) -> bool {
     }
 }
 
+async fn peek_is_http_proxy(sock: &TcpStream) -> Result<bool> {
+    let mut first = [0u8; 1];
+    let n = tokio::time::timeout(HANDSHAKE_TIMEOUT, sock.peek(&mut first))
+        .await
+        .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
+    Ok(n > 0 && first[0] != VER && first[0].is_ascii_uppercase())
+}
+
 async fn handle_client(mut sock: TcpStream, stack: StackHandle) -> Result<()> {
+    if peek_is_http_proxy(&sock).await? {
+        return Box::pin(handle_http_client(sock, stack)).await;
+    }
     let (cmd, target, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_request(&mut sock))
         .await
         .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
@@ -990,7 +1001,7 @@ async fn admit(mut sock: TcpStream, target: &Target, port: u16) -> Result<Option
         }
     }
 
-    match decide_route(routes(), target, named.as_deref(), port) {
+    match decide_route(&routes(), target, named.as_deref(), port) {
         Action::Block => {
             log::debug!("[route] block tcp {target}:{port}");
             if !replied {
@@ -1191,6 +1202,10 @@ where
     Fut: Future<Output = std::io::Result<S>> + Send + 'static,
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    if peek_is_http_proxy(&sock).await? {
+        return Box::pin(handle_http_through(sock, count, connect)).await;
+    }
+
     let (cmd, target, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_request(&mut sock))
         .await
         .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
@@ -3848,5 +3863,45 @@ mod sniff_route_tests {
         let mut buf = [0u8; 4];
         server.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"GET ");
+    }
+
+    #[tokio::test]
+    async fn shared_socks_port_serves_both_socks5_and_http_proxy() {
+        let _guard = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_ROUTE_BLOCK", "blocked.example");
+
+        let (to_stack, stack_in) = tokio::sync::mpsc::channel(16);
+        let (stack_out, _from_stack) = tokio::sync::mpsc::channel(16);
+        let stack = crate::netstack::spawn("172.16.0.2", "", 1280, stack_in, stack_out).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = serve(listener, stack).await;
+        });
+
+        // 1) SOCKS5 client on the shared port gets a valid SOCKS5 greeting reply (0x05 0x00).
+        let mut s5 = TcpStream::connect(addr).await.unwrap();
+        s5.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut s5_resp = [0u8; 2];
+        s5.read_exact(&mut s5_resp).await.unwrap();
+        assert_eq!(s5_resp, [0x05, 0x00]);
+        drop(s5);
+
+        // 2) HTTP CONNECT on the SAME port is dispatched to the HTTP proxy handler (403 on blocked host).
+        let mut http = TcpStream::connect(addr).await.unwrap();
+        http.write_all(b"CONNECT blocked.example:443 HTTP/1.1\r\nHost: blocked.example:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut hbuf = vec![0u8; 256];
+        let n = http.read(&mut hbuf).await.unwrap();
+        let reply = String::from_utf8_lossy(&hbuf[..n]);
+        assert!(
+            reply.starts_with("HTTP/1.1 403 Forbidden"),
+            "unexpected HTTP reply on shared port: {reply:?}"
+        );
+
+        server.abort();
+        drop(to_stack);
+        crate::settings::remove("AETHER_ROUTE_BLOCK");
     }
 }
