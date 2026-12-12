@@ -354,6 +354,7 @@ struct CompiledBucket {
 impl CompiledBucket {
     fn compile(matchers: Vec<Matcher>) -> Self {
         let mut bucket = CompiledBucket::default();
+        let mut suffixes: Vec<String> = Vec::new();
         let mut regexes: Vec<String> = Vec::new();
         let mut v4_raw: Vec<(u32, u32)> = Vec::new();
         let mut v6_raw: Vec<(u128, u128)> = Vec::new();
@@ -364,7 +365,7 @@ impl CompiledBucket {
             match m {
                 Matcher::DomainSuffix(s) => {
                     bucket.has_domains = true;
-                    bucket.suffix_trie.insert(&s);
+                    suffixes.push(s);
                 }
                 Matcher::DomainFull(f) => {
                     bucket.has_domains = true;
@@ -407,6 +408,14 @@ impl CompiledBucket {
                 }
                 Matcher::Proto(p) => bucket.protos |= p.bit(),
             }
+        }
+
+        // Pre-sort suffixes in reverse-label order so each trie node appends at the end (O(N log N)
+        // instead of O(N^2) Vec::insert shifting on 50k+ domain lists).
+        suffixes.sort_unstable_by(|a, b| a.rsplit('.').cmp(b.rsplit('.')));
+        suffixes.dedup();
+        for s in &suffixes {
+            bucket.suffix_trie.insert(s);
         }
 
         if !regexes.is_empty() {
