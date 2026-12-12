@@ -1,5 +1,5 @@
 use parking_lot::Mutex as StdMutex;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -740,6 +740,14 @@ pub fn wg_prefixes_v4() -> Vec<&'static str> {
 
 pub fn wg_prefixes_v6() -> Vec<&'static str> {
     crate::prober::prioritize(WG_PREFIXES_V6, WG_ZT_PREFIXES_V6)
+}
+
+pub(crate) fn known_endpoint(ip: IpAddr) -> bool {
+    WG_PREFIXES_V4
+        .iter()
+        .chain(WG_PREFIXES_V6)
+        .filter_map(|range| range.parse::<ipnet::IpNet>().ok())
+        .any(|range| range.contains(&ip))
 }
 
 pub fn wg_seeds_v4() -> Vec<&'static str> {

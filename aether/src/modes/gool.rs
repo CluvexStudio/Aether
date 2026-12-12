@@ -225,14 +225,18 @@ fn gool_inner_peers(identity: &account::Identity) -> Result<Vec<SocketAddr>> {
     if let Some(value) = env_value("AETHER_GOOL_INNER") {
         return Ok(vec![parse_endpoint(&value)?]);
     }
+    let assigned = identity.assigned_endpoint.trim().parse::<IpAddr>();
+    let (known, unknown): (Vec<IpAddr>, Vec<IpAddr>) = assigned
+        .into_iter()
+        .partition(|ip| wireguard::known_endpoint(*ip));
+    let seeds = wireguard::wg_seeds_v4()
+        .into_iter()
+        .filter_map(|host| host.parse().ok());
     let mut peers: Vec<SocketAddr> = Vec::new();
-    let named = std::iter::once(identity.assigned_endpoint.trim()).chain(wireguard::wg_seeds_v4());
-    for host in named {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            let peer = SocketAddr::new(ip, WG_EXAMPLE_PORT);
-            if !peers.contains(&peer) {
-                peers.push(peer);
-            }
+    for ip in known.into_iter().chain(seeds).chain(unknown) {
+        let peer = SocketAddr::new(ip, WG_EXAMPLE_PORT);
+        if !peers.contains(&peer) {
+            peers.push(peer);
         }
     }
     Ok(peers)
