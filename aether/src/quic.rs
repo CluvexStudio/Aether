@@ -76,6 +76,10 @@ pub struct TunnelConfig {
     pub ech_config_list: Option<Vec<u8>>,
     pub noize: NoizeConfig,
     pub local_ipv4: Ipv4Addr,
+    /// The identity's IPv6 address in the tunnel; only a tunnel that carries
+    /// traffic of its own, such as the one a handshake abroad starts through,
+    /// needs it. Empty when there is none.
+    pub local_ipv6: String,
     pub quiet: bool,
     pub max_datagram: usize,
     pub opener: Opener,

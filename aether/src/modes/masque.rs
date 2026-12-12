@@ -489,6 +489,7 @@ pub(crate) async fn establish_masque(
         ))
     } else {
         let cfg = quic::TunnelConfig {
+            local_ipv6: identity.ipv6.clone(),
             peer,
             sni,
             authority: quic::default_authority().to_string(),

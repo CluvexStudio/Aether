@@ -145,6 +145,20 @@ aether --h3 --handshake-via DE
 aether --h3 --handshake-via socks5://127.0.0.1:1080
 ```
 
+`nat64` needs no helper at all. The handshake tunnel is dialled over IPv6 through
+a public NAT64, which runs inside a short-lived tunnel from this line, so it works
+on a line without IPv6. `nat64` alone tries the German ones first, then the
+Netherlands, Finland and Britain; `nat64:NL,GB` or a `/96` prefix narrows it. The
+node rule below still holds: a NAT64 whose node differs from the one this line
+reaches brings the handshake up and then fails to move, and the next try starts
+with another NAT64. These are free services run by volunteers, and only the few
+kilobytes of the handshake go through them.
+
+```sh
+aether --h3 --handshake-via nat64
+aether --h3 --handshake-via nat64:DE
+```
+
 A two-letter region starts psiphon there and keeps it for the reconnects of the
 run; a `socks5://` or `http://` URL uses that proxy instead. The helper carries
 only the handshake, a few kilobytes, over an HTTP/2 tunnel of its own. It has to
@@ -802,7 +816,7 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_REPROVISION` | replace an identity Cloudflare refused |
 | `AETHER_QUICK_RECONNECT` | reuse the saved endpoint |
 | `AETHER_MASQUE_HTTP2`, `AETHER_MASQUE_H2_PEER` | HTTP/2 carrier; `--h3` sets it to `0` |
-| `AETHER_HANDSHAKE_VIA` | `--handshake-via`: a region, where psiphon is started, or a proxy URL for the HTTP/3 handshake |
+| `AETHER_HANDSHAKE_VIA` | `--handshake-via`: a region, where psiphon is started, a proxy URL, or `nat64[:list]` for the HTTP/3 handshake |
 | `AETHER_OPENER` | what opens a UDP flow: `auto`, `stun`, `quic-v2` or `off` |
 | `AETHER_QUIC_V2` | `0` leaves the QUIC v2 packet out of the opener |
 | `AETHER_NAT64` | how `gool` reaches its WireGuard hop: `auto`, `off`, countries or `/96` prefixes |
