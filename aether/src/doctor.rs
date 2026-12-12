@@ -956,16 +956,6 @@ pub async fn run_diagnostics(with_dpi: bool) -> DoctorReport {
 
     let (local_v4, local_v6) = local_egress_ips();
     let has_v6_local = local_v6.is_some();
-    let nat64_prefix = if has_v6_local {
-        detect_nat64_prefix_str(Duration::from_millis(1200)).await
-    } else {
-        None
-    };
-    let egress = EgressCheck {
-        ipv4_local: local_v4.map(|ip| ip.to_string()),
-        ipv6_local: local_v6.map(|ip| ip.to_string()),
-        nat64_prefix,
-    };
 
     let bind_str = crate::settings::var("AETHER_SOCKS")
         .ok()
@@ -975,7 +965,25 @@ pub async fn run_diagnostics(with_dpi: bool) -> DoctorReport {
     let bind = check_bind(&bind_str);
     let helpers = check_helpers();
 
-    let (trace, captive_portal, tcp443, tcp199_4443, tcp8095, udp198_4443, udp199_4443, v6_probes) = tokio::join!(
+    let (
+        nat64_prefix,
+        trace,
+        captive_portal,
+        tcp443,
+        tcp199_4443,
+        tcp8095,
+        udp198_4443,
+        udp199_4443,
+        v6_probes,
+        dpi,
+    ) = tokio::join!(
+        async move {
+            if has_v6_local {
+                detect_nat64_prefix_str(Duration::from_millis(1200)).await
+            } else {
+                None
+            }
+        },
         probe_cloudflare_trace(),
         probe_captive_portal(PROBE_TIMEOUT),
         probe_tcp(
@@ -1015,14 +1023,21 @@ pub async fn run_diagnostics(with_dpi: bool) -> DoctorReport {
             );
             vec![tcp443_v6, udp443_v6]
         },
+        async move {
+            if with_dpi {
+                Some(Box::pin(run_dpi_profile()).await)
+            } else {
+                None
+            }
+        },
     );
+    let egress = EgressCheck {
+        ipv4_local: local_v4.map(|ip| ip.to_string()),
+        ipv6_local: local_v6.map(|ip| ip.to_string()),
+        nat64_prefix,
+    };
     let mut probes = vec![tcp443, tcp199_4443, tcp8095, udp198_4443, udp199_4443];
     probes.extend(v6_probes);
-    let dpi = if with_dpi {
-        Some(run_dpi_profile().await)
-    } else {
-        None
-    };
     let recommendations = build_recommendations(
         &egress,
         &bind,
@@ -1185,7 +1200,7 @@ impl DoctorReport {
 }
 
 pub async fn run_cli(json: bool, dpi: bool) -> Result<()> {
-    let report = run_diagnostics(dpi).await;
+    let report = Box::pin(run_diagnostics(dpi)).await;
     if json {
         let s = serde_json::to_string_pretty(&report)
             .map_err(|e| crate::error::AetherError::Other(format!("doctor json error: {e}")))?;
