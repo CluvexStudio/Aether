@@ -433,7 +433,64 @@ struct BootstrapH2 {
     inbound_rx: mpsc::Receiver<Vec<u8>>,
     ctrl_tx: mpsc::Sender<Control>,
     task: tokio::task::JoinHandle<Result<()>>,
+    assigned_v4: Option<Ipv4Addr>,
+    assigned_v6: Option<Ipv6Addr>,
     _helper: Option<OobEphemeralHelper>,
+}
+
+struct OobDirectPath {
+    sock: Arc<UdpSocket>,
+    local: SocketAddr,
+    reader: OobReaderSlot,
+    draining: Option<(OobReaderSlot, Instant)>,
+}
+
+impl OobDirectPath {
+    async fn migrate(
+        &mut self,
+        conn: &mut quiche::Connection,
+        cfg: &TunnelConfig,
+        sid: u64,
+        net_tx: &mpsc::Sender<(SocketAddr, Vec<u8>)>,
+        enc_buf: &mut Vec<u8>,
+    ) -> Result<SocketAddr> {
+        let new_sock = bind_direct_udp(cfg.peer).await?;
+        let new_detour = crate::upstream::attach_detour(&new_sock, cfg.peer).await?;
+        let new_local = new_sock.local_addr()?;
+        let new_sock = Arc::new(new_sock);
+        if cfg.noize.is_enabled() && crate::upstream::configured().is_none() {
+            crate::noize::pre_handshake(&new_sock, cfg.peer, &cfg.noize).await;
+        }
+        let new_reader = OobReaderSlot {
+            handle: spawn_direct_reader(new_sock.clone(), new_local, net_tx.clone()),
+            _detour: new_detour,
+        };
+        let prev_reader = std::mem::replace(&mut self.reader, new_reader);
+        self.draining = Some((prev_reader, Instant::now() + Duration::from_secs(2)));
+        self.sock = new_sock;
+        self.local = new_local;
+        if conn.is_established() {
+            let _ = conn.send_ack_eliciting();
+            let max_dgram = conn
+                .dgram_max_writable_len()
+                .unwrap_or_else(|| cfg.max_datagram.clamp(1200, quic::MAX_DATAGRAM_SIZE).saturating_sub(64));
+            let padded = build_padded_dns_probe(cfg.local_ipv4, jittered_pad_target(max_dgram));
+            if encode_ip_datagram_into(sid, &padded, enc_buf).is_ok() {
+                let _ = conn.dgram_send(enc_buf);
+            }
+        }
+        Ok(new_local)
+    }
+
+    fn expire_draining(&mut self) {
+        if self
+            .draining
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+        {
+            self.draining = None;
+        }
+    }
 }
 
 impl BootstrapH2 {
@@ -614,6 +671,40 @@ async fn open_ephemeral_region_proxy(
     ))
 }
 
+pub(crate) fn bootstrap_h2_candidates(
+    quic_peer: SocketAddr,
+    preferred: SocketAddr,
+    explicit_override: bool,
+) -> Vec<SocketAddr> {
+    let mut candidates = Vec::with_capacity(5);
+    if matches!(preferred.port(), 4443 | 8095 | 8443) || explicit_override {
+        candidates.push(preferred);
+    }
+    for port in [8095u16, 4443, 8443] {
+        let same_ip = SocketAddr::new(quic_peer.ip(), port);
+        if !candidates.contains(&same_ip) {
+            candidates.push(same_ip);
+        }
+    }
+    let v4_fallback: SocketAddr = "162.159.199.2:8095".parse().expect("static edge");
+    let v6_fallback: SocketAddr = "[2606:4700:103::2]:8095".parse().expect("static edge v6");
+    let (same_fallback, cross_fallback) = if quic_peer.is_ipv6() {
+        (v6_fallback, v4_fallback)
+    } else {
+        (v4_fallback, v6_fallback)
+    };
+    if !candidates.contains(&same_fallback) {
+        candidates.push(same_fallback);
+    }
+    // Cross-family fallback lets an IPv6 QUIC peer bootstrap over IPv4 H2 (or vice versa)
+    // when TCP is blocked on one IP family while UDP direct path works on the other.
+    if !explicit_override && !quic_peer.ip().is_loopback() && !candidates.contains(&cross_fallback)
+    {
+        candidates.push(cross_fallback);
+    }
+    candidates
+}
+
 async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
     let (bootstrap_upstream, helper) = if let Some(raw_proxy) = oob_proxy() {
         (Some(crate::upstream::Upstream::parse(&raw_proxy)?), None)
@@ -625,26 +716,8 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
     };
 
     let preferred = oob_h2_peer(cfg.peer);
-    let mut candidates = Vec::with_capacity(4);
-    if matches!(preferred.port(), 4443 | 8095 | 8443)
-        || crate::settings::var("AETHER_OOB_H2_PEER").is_ok()
-    {
-        candidates.push(preferred);
-    }
-    for port in [8095u16, 4443, 8443] {
-        let same_ip = SocketAddr::new(cfg.peer.ip(), port);
-        if !candidates.contains(&same_ip) {
-            candidates.push(same_ip);
-        }
-    }
-    let alt_fallback: SocketAddr = if cfg.peer.is_ipv6() {
-        "[2606:4700:103::2]:8095".parse().expect("static edge v6")
-    } else {
-        "162.159.199.2:8095".parse().expect("static edge")
-    };
-    if !candidates.contains(&alt_fallback) {
-        candidates.push(alt_fallback);
-    }
+    let explicit_override = crate::settings::var("AETHER_OOB_H2_PEER").is_ok();
+    let candidates = bootstrap_h2_candidates(cfg.peer, preferred, explicit_override);
 
     let startup_budget = if bootstrap_upstream.is_some() {
         Duration::from_secs(12)
@@ -655,6 +728,7 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
     for (idx, h2_peer) in candidates.into_iter().enumerate() {
         let (chans, internals) = quic::channels();
         let (ready_tx, ready_rx) = oneshot::channel();
+        let (h2_addr_tx, mut h2_addr_rx) = mpsc::channel::<AssignedAddr>(8);
         let h2_cfg = H2TunnelConfig {
             peer: h2_peer,
             sni: cfg.sni.clone(),
@@ -674,20 +748,30 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig) -> Result<BootstrapH2> {
                 Some(u) => {
                     crate::upstream::through(
                         u,
-                        masque_h2::run(h2_cfg, internals, None, Some(ready_tx)),
+                        masque_h2::run(h2_cfg, internals, Some(h2_addr_tx), Some(ready_tx)),
                     )
                     .await
                 }
-                None => masque_h2::run(h2_cfg, internals, None, Some(ready_tx)).await,
+                None => masque_h2::run(h2_cfg, internals, Some(h2_addr_tx), Some(ready_tx)).await,
             }
         });
         match tokio::time::timeout(startup_budget, ready_rx).await {
             Ok(Ok(())) => {
+                let mut assigned_v4 = None;
+                let mut assigned_v6 = None;
+                while let Ok(a) = h2_addr_rx.try_recv() {
+                    match a.ip {
+                        IpAddr::V4(v4) => assigned_v4 = Some(v4),
+                        IpAddr::V6(v6) => assigned_v6 = Some(v6),
+                    }
+                }
                 return Ok(BootstrapH2 {
                     outbound_tx: chans.outbound_tx,
                     inbound_rx: chans.inbound_rx,
                     ctrl_tx: chans.ctrl_tx,
                     task,
+                    assigned_v4,
+                    assigned_v6,
                     _helper: helper,
                 });
             }
@@ -907,9 +991,14 @@ async fn run_with_bootstrap(
     let quiet = cfg.quiet;
     let inner_port: u16 = 40_000 + (rand::rng().random::<u16>() % 20_000);
     let logical_local = match peer_ip {
-        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(cfg.local_ipv4, inner_port)),
+        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(
+            h2.assigned_v4.unwrap_or(cfg.local_ipv4),
+            inner_port,
+        )),
         IpAddr::V6(_) => {
-            let local_v6: Ipv6Addr = "2606:4700:110::2".parse().expect("static local v6");
+            let local_v6 = h2
+                .assigned_v6
+                .unwrap_or_else(|| "2606:4700:110::2".parse().expect("static local v6"));
             SocketAddr::V6(SocketAddrV6::new(local_v6, inner_port, 0, 0))
         }
     };
@@ -1124,6 +1213,9 @@ async fn run_with_bootstrap(
     let direct_detour = crate::upstream::attach_detour(&direct_sock, peer).await?;
     let active_local = direct_sock.local_addr()?;
     let direct_sock = Arc::new(direct_sock);
+    if cfg.noize.is_enabled() && crate::upstream::configured().is_none() {
+        crate::noize::pre_handshake(&direct_sock, peer, &cfg.noize).await;
+    }
 
     let max_dgram = conn
         .dgram_max_writable_len()
@@ -1265,9 +1357,14 @@ async fn run_with_bootstrap(
     let (net_tx, mut net_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(
         crate::sysprofile::channel_capacity().max(1024),
     );
-    let active_reader = OobReaderSlot {
-        handle: spawn_direct_reader(direct_sock.clone(), active_local, net_tx),
-        _detour: direct_detour,
+    let mut direct_path = OobDirectPath {
+        reader: OobReaderSlot {
+            handle: spawn_direct_reader(direct_sock.clone(), active_local, net_tx.clone()),
+            _detour: direct_detour,
+        },
+        sock: direct_sock,
+        local: active_local,
+        draining: None,
     };
 
     let mut pending_outbound: VecDeque<Vec<u8>> = VecDeque::new();
@@ -1278,6 +1375,7 @@ async fn run_with_bootstrap(
     let mut outbound_open = true;
 
     let res = loop {
+        direct_path.expire_draining();
         let conn_timeout = conn.timeout();
         let aux_timeout = if !pending_inbound.is_empty() || !pending_outbound.is_empty() {
             Some(BACKPRESSURE_WAKE)
@@ -1305,7 +1403,19 @@ async fn run_with_bootstrap(
                         ctrl_open = false;
                         let _ = conn.close(true, 0x00, b"bye");
                     }
-                    Some(Control::Migrate) => {}
+                    Some(Control::Migrate) => {
+                        if conn.is_established() {
+                            match direct_path.migrate(&mut conn, &cfg, sid, &net_tx, &mut enc_buf).await {
+                                Ok(new_local) => {
+                                    quic::log_or_debug(
+                                        quiet,
+                                        format!("[oob-h2] migrated direct udp socket -> {new_local}"),
+                                    );
+                                }
+                                Err(e) => log::warn!("[oob-h2] migration failed: {e}"),
+                            }
+                        }
+                    }
                 }
             }
             pkt = outbound_rx.recv(), if outbound_open && pending_outbound.len() < MAX_PENDING_OUTBOUND => {
@@ -1374,7 +1484,14 @@ async fn run_with_bootstrap(
             &mut dgram_buf,
         );
 
-        if let Err(e) = flush_direct(&mut conn, &direct_sock, active_local, &mut tx_out_buf).await {
+        if let Err(e) = flush_direct(
+            &mut conn,
+            &direct_path.sock,
+            direct_path.local,
+            &mut tx_out_buf,
+        )
+        .await
+        {
             break Err(e);
         }
 
@@ -1383,7 +1500,7 @@ async fn run_with_bootstrap(
         }
     };
 
-    drop(active_reader);
+    drop(direct_path);
     res
 }
 
@@ -1481,8 +1598,10 @@ mod tests {
         let dpi_addr = dpi_sock.local_addr().expect("dpi addr");
         let long_headers_on_direct = Arc::new(AtomicUsize::new(0));
         let short_headers_on_direct = Arc::new(AtomicUsize::new(0));
+        let direct_ports = Arc::new(Mutex::new(std::collections::HashSet::<u16>::new()));
         let lh_clone = long_headers_on_direct.clone();
         let sh_clone = short_headers_on_direct.clone();
+        let dp_clone = direct_ports.clone();
 
         let dpi_back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("dpi back"));
         let dpi_task = tokio::spawn(async move {
@@ -1502,6 +1621,7 @@ mod tests {
                             continue;
                         }
                         sh_clone.fetch_add(1, Ordering::Relaxed);
+                        dp_clone.lock().insert(from.port());
                         client_slot = Some(from);
                         let _ = dpi_back.send_to(&fbuf[..n], server_addr).await;
                     }
@@ -1653,6 +1773,8 @@ mod tests {
             inbound_rx: h2_in_rx,
             ctrl_tx: h2_ctrl_tx,
             task: h2_sim_task,
+            assigned_v4: None,
+            assigned_v6: None,
             _helper: None,
         };
 
@@ -1714,6 +1836,34 @@ mod tests {
             .expect("echo timeout")
             .expect("echo packet");
         assert_eq!(echoed, sample_ip);
+
+        // Trigger Control::Migrate and verify passive UDP port hop succeeds with data flowing.
+        chans
+            .ctrl_tx
+            .send(Control::Migrate)
+            .await
+            .expect("send migrate");
+        let sample_ip_2 = masque::build_dns_probe_packet(Ipv4Addr::new(172, 16, 0, 2));
+        chans
+            .outbound_tx
+            .send(sample_ip_2.clone())
+            .await
+            .expect("send post-migrate ip");
+        let got_post_migrate = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(pkt) = inbound.recv().await {
+                if pkt == sample_ip_2 {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("post-migrate echo timeout");
+        assert!(got_post_migrate, "data must continue flowing after Control::Migrate");
+        assert!(
+            direct_ports.lock().len() >= 2,
+            "Control::Migrate must hop to a fresh local UDP port"
+        );
 
         let _ = chans.ctrl_tx.send(Control::Close).await;
         client_task.abort();
@@ -1921,6 +2071,8 @@ mod tests {
                 inbound_rx: h2_in_rx,
                 ctrl_tx: h2_ctrl_tx,
                 task: h2_task,
+                assigned_v4: None,
+                assigned_v6: None,
                 _helper: None,
             },
             Duration::from_millis(450),
@@ -2112,5 +2264,35 @@ mod tests {
         assert!(breaker.pending_wait(now).is_some());
         breaker.record_success();
         assert!(breaker.pending_wait(now).is_none());
+    }
+
+    #[test]
+    fn bootstrap_h2_candidates_include_cross_family_fallback_unless_explicit() {
+        let v6_peer: SocketAddr = "[2606:4700:103::1]:4443".parse().unwrap();
+        let cands = bootstrap_h2_candidates(v6_peer, v6_peer, false);
+        assert!(cands.iter().any(|a| a.is_ipv6()));
+        assert_eq!(
+            cands.last().copied(),
+            Some("162.159.199.2:8095".parse().unwrap()),
+            "v6 peer must append v4 cross-family H2 fallback"
+        );
+
+        let v4_peer: SocketAddr = "162.159.199.1:4443".parse().unwrap();
+        let cands_v4 = bootstrap_h2_candidates(v4_peer, v4_peer, false);
+        assert_eq!(
+            cands_v4.last().copied(),
+            Some("[2606:4700:103::2]:8095".parse().unwrap()),
+            "v4 peer must append v6 cross-family H2 fallback"
+        );
+
+        // Explicit --oob-h2-peer override or loopback must NOT silently jump IP families.
+        let explicit = bootstrap_h2_candidates(v6_peer, v4_peer, true);
+        assert_eq!(explicit[0], v4_peer);
+        let lo: SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        assert!(
+            bootstrap_h2_candidates(lo, lo, false)
+                .iter()
+                .all(SocketAddr::is_ipv4)
+        );
     }
 }
