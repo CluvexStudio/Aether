@@ -1155,7 +1155,7 @@ where
 
                 let connect = connect.clone();
                 let answers_tx = answers_tx.clone();
-                tokio::spawn(async move {
+                crate::context::spawn(async move {
                     let _permit = permit;
                     let exchange = async {
                         let stream = connect(resolver.ip().to_string(), resolver.port()).await?;

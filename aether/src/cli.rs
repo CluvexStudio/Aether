@@ -596,6 +596,7 @@ pub fn parse_and_apply() -> crate::error::Result<Parsed> {
 
 pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     let mut i = 0;
+    let mut dump_config = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -741,6 +742,29 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--api-address" => set("AETHER_API_ADDRESS", next_value!()),
             "--api-sni" => set("AETHER_API_SNI", next_value!()),
             "--api-host" => set("AETHER_API_HOST", next_value!()),
+            "--config-json" => set("AETHER_CONFIG_JSON_FILE", next_value!()),
+            "--data-dir" => set("AETHER_CONFIG_DIR", next_value!()),
+            "--validate-config" => {
+                let path = next_value!();
+                let parsed = crate::schema::AetherConfig::parse_file(path)?;
+                let issues = parsed.validate();
+                let report = serde_json::json!({
+                    "ok": issues.is_empty(),
+                    "schema_version": crate::schema::SCHEMA_VERSION,
+                    "issues": issues,
+                });
+                println!("{report}");
+                if !issues.is_empty() {
+                    return Err(crate::error::AetherError::Other(format!(
+                        "config validation failed with {} issue(s)",
+                        issues.len()
+                    )));
+                }
+                return Ok(Parsed::Done);
+            }
+            "--dump-config" => {
+                dump_config = true;
+            }
 
             "--team" | "--organization" => set("AETHER_TEAM", next_value!()),
             "--access-id" => set("AETHER_ACCESS_CLIENT_ID", next_value!()),
@@ -781,6 +805,22 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
         }
 
         i += 1;
+    }
+
+    if dump_config {
+        if let Ok(path) = crate::settings::var("AETHER_CONFIG_JSON_FILE") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let parsed = crate::schema::AetherConfig::parse_file(trimmed)?;
+                let _ = parsed.apply_to_current(false);
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::schema::dump_active_redacted_json())
+                .unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(Parsed::Done);
     }
 
     Ok(Parsed::Run)

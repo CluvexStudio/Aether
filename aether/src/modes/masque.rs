@@ -399,7 +399,7 @@ pub(crate) async fn establish_masque(
 
     let (addr_tx, mut addr_rx) = tokio::sync::mpsc::channel::<quic::AssignedAddr>(8);
     let bridge_stack = stack.clone();
-    let bridge_task = tokio::spawn(async move {
+    let bridge_task = crate::context::spawn(async move {
         while let Some(a) = addr_rx.recv().await {
             let res = match a.ip {
                 IpAddr::V4(v4) => bridge_stack.set_addrs(Some((v4, a.prefix)), None).await,
@@ -429,7 +429,7 @@ pub(crate) async fn establish_masque(
             ech_config_list: ech,
         };
         log::info!("[+] [{label}] MASQUE transport: HTTP/2 (TCP) to {peer} (inner mtu {mtu})");
-        tokio::spawn(masque_h2::run(
+        crate::context::spawn(masque_h2::run(
             h2cfg,
             internals,
             Some(addr_tx),
@@ -454,7 +454,7 @@ pub(crate) async fn establish_masque(
             "[+] [{label}] MASQUE transport: HTTP/3 (QUIC) to {peer} (inner mtu {mtu}, datagram {})",
             cfg.datagram_budget()
         );
-        tokio::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
+        crate::context::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
     };
     guard.push(tunnel_task.abort_handle());
 
