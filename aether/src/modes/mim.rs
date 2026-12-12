@@ -286,7 +286,7 @@ pub(crate) async fn run_mim(
     }
 
     let mut outer_peer = pinned.outer;
-    let inner_peer = pinned.inner;
+    let mut inner_peer = pinned.inner;
     let mut consecutive_fails: u32 = 0;
     let mut scan_settings: Option<(String, prober::IpScan)> = None;
     let mut cooldown = crate::watchdog::PeerCooldown::from_env();

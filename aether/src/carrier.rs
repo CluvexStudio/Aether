@@ -611,6 +611,8 @@ mod tests {
         let counter = attempts.clone();
         let inner_dropped = std::sync::Arc::new(AtomicBool::new(false));
         let drop_ref = inner_dropped.clone();
+        let steady_ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let steady_tx = steady_ready.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let policy = SupervisorPolicy {
             initial_backoff: Duration::from_millis(5),
@@ -626,13 +628,15 @@ mod tests {
             move || {
                 let c = counter.clone();
                 let d = drop_ref.clone();
+                let ready = steady_tx.clone();
                 async move {
                     let n = c.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
                     if n < 2 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                         Err(AetherError::Other("recoverable".into()))
                     } else {
                         let _flag = DropFlag(d);
+                        ready.notify_one();
                         std::future::pending::<Result<()>>().await
                     }
                 }
@@ -641,7 +645,9 @@ mod tests {
             &mut guard,
         );
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::timeout(Duration::from_secs(2), steady_ready.notified())
+            .await
+            .expect("supervised child must reach steady state after budget reset");
         assert!(attempts.load(Ordering::SeqCst) >= 3);
         assert!(rx.try_recv().is_err());
         assert!(!inner_dropped.load(Ordering::SeqCst));

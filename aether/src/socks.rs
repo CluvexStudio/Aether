@@ -950,7 +950,7 @@ async fn admit(mut sock: TcpStream, target: &Target, port: u16) -> Result<Option
         }
     }
 
-    match decide_route(routes(), target, named.as_deref(), port) {
+    match decide_route(&routes(), target, named.as_deref(), port) {
         Action::Block => {
             log::debug!("[route] block tcp {target}:{port}");
             if !replied {
