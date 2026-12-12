@@ -543,7 +543,7 @@ fn spawn_with_limits(
         tcp_limits,
     };
 
-    tokio::spawn(run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx));
+    crate::context::spawn(run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx));
 
     Ok(StackHandle { cmd_tx })
 }

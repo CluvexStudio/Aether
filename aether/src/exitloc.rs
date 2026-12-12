@@ -167,6 +167,7 @@ pub async fn report(stack: &StackHandle, what: &str) -> Option<Exit> {
     match trace_through(stack).await {
         Ok((body, rtt)) => {
             let exit = parse_exit(&body, rtt);
+            crate::context::set_exit_colo(exit.colo.clone());
             log::info!("[+] {what} exit: {}", exit.describe());
             Some(exit)
         }
@@ -195,6 +196,7 @@ pub async fn report_through_socks(proxy: SocketAddr, what: &str) -> Option<Exit>
         .ok()?;
 
     let exit = parse_exit(&body, started.elapsed());
+    crate::context::set_exit_colo(exit.colo.clone());
     log::info!("[+] {what} exit: {}", exit.describe());
     Some(exit)
 }
@@ -237,7 +239,7 @@ pub async fn settle(stack: &StackHandle, policy: &Option<Policy>, what: &str) ->
     let Some(policy) = policy else {
         let stack = stack.clone();
         let what = what.to_string();
-        tokio::spawn(async move {
+        crate::context::spawn(async move {
             report(&stack, &what).await;
         });
         return Ok(());
