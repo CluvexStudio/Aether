@@ -233,7 +233,8 @@ fn stage_fragment_config(stage: u8, ech: bool, base: FragmentConfig) -> Fragment
         1 if ech => FragmentConfig::tls_record_byte1(),
         1 => FragmentConfig::tcp_header_sni(),
         2 => FragmentConfig::tcp_header_only(2),
-        _ => FragmentConfig::tcp_oob_byte1(),
+        3 => FragmentConfig::tcp_oob_byte1(),
+        _ => FragmentConfig::tls_record_byte1(),
     }
 }
 
@@ -262,7 +263,7 @@ async fn connect_tls(
     let is_local = cfg.peer.ip().is_loopback();
     let allow_oob = crate::upstream::configured().is_none() && !is_local;
     let use_sticky = !is_local && ech.is_none() && !fragment.enabled;
-    let max_stage: u8 = if allow_oob && ech.is_none() { 3 } else { 2 };
+    let max_stage: u8 = if allow_oob && ech.is_none() { 4 } else { 2 };
     let initial_stage = if use_sticky {
         LEARNED_FRAGMENT_STAGE.load(Ordering::Relaxed).min(max_stage)
     } else {
