@@ -908,7 +908,10 @@ async fn run(
                 .poll_delay(Instant::now(), &s.sockets)
                 .map(|d| std::time::Duration::from_micros(d.total_micros()));
 
-            if s.tcp_conns.is_empty() && s.udp_conns.is_empty() {
+            let has_pending_work = !s.tcp_conns.is_empty()
+                || s.pmtu_probe_at.is_some()
+                || s.udp_conns.values().any(|u| !u.pending_tx.is_empty());
+            if !has_pending_work {
                 polled
             } else {
                 Some(polled.map_or(MAX_IDLE_TICK, |d| d.min(MAX_IDLE_TICK)))
