@@ -1034,12 +1034,19 @@ where
         .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
 
     if cmd == CMD_UDP_ASSOCIATE {
-        return handle_udp_over_connector(sock, connect, target).await;
+        return handle_udp_over_connector(sock, connect, target, port).await;
     }
 
     if cmd != CMD_CONNECT {
         let _ = reply(&mut sock, REP_NOT_SUPPORTED).await;
         return Err(AetherError::from(SocksError::NotCarried));
+    }
+
+    if let Target::Domain(ref name) = target {
+        if name.eq_ignore_ascii_case(UOT_V2_MAGIC) || name.eq_ignore_ascii_case(UOT_V1_MAGIC) {
+            let _ = reply(&mut sock, REP_NOT_SUPPORTED).await;
+            return Err(AetherError::from(SocksError::NotCarried));
+        }
     }
 
     let host = match &target {
@@ -1098,6 +1105,7 @@ async fn handle_udp_over_connector<F, Fut, S>(
     mut sock: TcpStream,
     connect: F,
     requested: Target,
+    requested_port: u16,
 ) -> Result<()>
 where
     F: Fn(String, u16) -> Fut + Clone + Send + Sync + 'static,
@@ -1106,7 +1114,7 @@ where
 {
     let control_peer = sock.peer_addr()?;
     let expected_ip = expected_udp_source(control_peer, &requested);
-    let bind_ip = sock.local_addr()?.ip();
+    let bind_ip = relay_bind_ip(sock.local_addr()?.ip(), sock.local_addr()?.ip());
 
     let relay = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
     let relay_addr = relay.local_addr()?;
@@ -1115,9 +1123,16 @@ where
     let (answers_tx, mut answers_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
     let in_flight = Arc::new(Semaphore::new(DNS_MAX_IN_FLIGHT));
 
-    let mut client: Option<SocketAddr> = None;
+    let mut client: Option<SocketAddr> = if requested_port != 0 {
+        Some(SocketAddr::new(expected_ip, requested_port))
+    } else {
+        None
+    };
     let mut refused: u64 = 0;
     let mut dropped_udp: u64 = 0;
+    let mut last_udp = tokio::time::Instant::now();
+    let idle_sleep = tokio::time::sleep_until(last_udp + UOT_IDLE_TIMEOUT);
+    tokio::pin!(idle_sleep);
     let mut cbuf = vec![0u8; 65535];
     let mut reply_buf = Vec::with_capacity(2048);
     let mut ctrl = [0u8; 256];
@@ -1126,7 +1141,7 @@ where
         tokio::select! {
             r = relay.recv_from(&mut cbuf) => {
                 let (n, from) = match r { Ok(v) => v, Err(_) => break };
-                if !udp_source_allowed(expected_ip, client, from) {
+                if !udp_source_allowed_with_pin(expected_ip, requested_port, client, from) {
                     refused += 1;
                     if refused == 1 || refused.is_multiple_of(64) {
                         log::warn!(
@@ -1136,7 +1151,8 @@ where
                     }
                     continue;
                 }
-                if client.is_none() {
+                last_udp = tokio::time::Instant::now();
+                if client != Some(from) {
                     log::debug!("udp relay {relay_addr} latched to client {from}");
                     client = Some(from);
                 }
@@ -1193,10 +1209,18 @@ where
 
             maybe = answers_rx.recv() => {
                 let Some((src, answer)) = maybe else { break };
+                last_udp = tokio::time::Instant::now();
                 if let Some(c) = client {
                     build_udp_reply_into(src, &answer, &mut reply_buf);
                     let _ = relay.send_to(&reply_buf, c).await;
                 }
+            }
+
+            _ = &mut idle_sleep => {
+                if last_udp.elapsed() >= UOT_IDLE_TIMEOUT {
+                    break;
+                }
+                idle_sleep.as_mut().reset(last_udp + UOT_IDLE_TIMEOUT);
             }
 
             r = sock.read(&mut ctrl) => {
