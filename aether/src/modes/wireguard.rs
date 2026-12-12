@@ -411,6 +411,9 @@ pub(crate) async fn run_wireguard(
                         match hunt_wg_peer(&identity, &candidates, &mode_str, ip, &excluded).await {
                             Ok(v) => v,
                             Err(e) => {
+                                if crate::watchdog::wait_if_network_offline(None).await {
+                                    continue;
+                                }
                                 log::warn!("[-] no usable WireGuard endpoint found: {e}; rescanning shortly");
                                 tokio::time::sleep(wg_reconnect_delay()).await;
                                 continue;
@@ -450,6 +453,10 @@ pub(crate) async fn run_wireguard(
         {
             Ok(()) => log::warn!("[-] WireGuard tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] WireGuard tunnel ended: {e}; reconnecting"),
+        }
+        crate::control::inc_reconnects();
+        if crate::watchdog::wait_if_network_offline(Some(peer.ip())).await {
+            continue;
         }
         consecutive_fails_on_peer = count_tunnel_end(consecutive_fails_on_peer, started.elapsed());
 

@@ -2,10 +2,11 @@ pub mod account;
 pub mod aethernoize;
 pub mod api;
 pub mod bridges;
-mod carrier;
+pub mod carrier;
 pub mod cli;
 pub mod config;
 pub mod consts;
+pub mod control;
 pub mod dns;
 pub mod egress;
 pub mod error;
@@ -35,6 +36,7 @@ pub mod tls;
 pub mod tor;
 pub mod tunnelping;
 pub mod upstream;
+pub mod watchdog;
 pub mod wg_prober;
 pub mod wireguard;
 pub mod zerotrust;
@@ -42,7 +44,8 @@ pub mod zerotrust;
 use std::net::SocketAddr;
 
 use crate::carrier::{
-    carrier_upstream, until_core_end, watch_chain, CARRYING_THE_TUNNEL, INSIDE_THE_TUNNEL,
+    carrier_upstream, supervise_chain, until_core_end, watch_chain, SupervisorPolicy,
+    CARRYING_THE_TUNNEL, INSIDE_THE_TUNNEL,
 };
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::{mim_endpoints_from_env, wiw_endpoints_from_env};
@@ -72,6 +75,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
     }
+    control::apply_profile_from_env()?;
 
     let level = crate::settings::var("AETHER_LOG_LEVEL")
         .ok()
@@ -90,6 +94,9 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     egress::init()?;
     stats::init();
     let mut reporter = TaskGuard::new();
+    if let Some(task) = control::bind_and_spawn_from_env().await? {
+        reporter.push(task);
+    }
     if let Some(task) = stats::spawn_reporter() {
         reporter.push(task);
     }
@@ -174,11 +181,11 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         tor::Mode::Chain => {
             let through = held;
             let state = tor::state_dir(&base_config);
-            let chain = tokio::spawn(tor::run_chain(through, state));
-            watch_chain(
+            supervise_chain(
                 "tor",
                 INSIDE_THE_TUNNEL,
-                chain,
+                SupervisorPolicy::default(),
+                move || tor::run_chain(through, state.clone()),
                 core_end.clone(),
                 &mut tor_and_psiphon,
             );
@@ -209,11 +216,11 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         psiphon::Mode::Chain => {
             let through = held;
             let state = psiphon::state_dir(&base_config);
-            let chain = tokio::spawn(psiphon::run_chain(through, state));
-            watch_chain(
+            supervise_chain(
                 "psiphon",
                 INSIDE_THE_TUNNEL,
-                chain,
+                SupervisorPolicy::default(),
+                move || psiphon::run_chain(through, state.clone()),
                 core_end.clone(),
                 &mut tor_and_psiphon,
             );

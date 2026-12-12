@@ -285,24 +285,20 @@ pub(crate) async fn run_mim(
     }
 
     let mut outer_peer = pinned.outer;
-    let mut inner_peer = pinned.inner;
+    let inner_peer = pinned.inner;
     let mut consecutive_fails: u32 = 0;
     let mut scan_settings: Option<(String, prober::IpScan)> = None;
+    let mut cooldown = crate::watchdog::PeerCooldown::from_env();
+    let mut backoff = crate::watchdog::ReconnectBackoff::new(masque_reconnect_delay());
     const MAX_CONSECUTIVE_FAILS: u32 = 2;
 
     loop {
         if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
             if pinned.outer.is_none() {
                 if let Some(peer) = outer_peer.take() {
+                    cooldown.ban(peer.ip());
                     log::warn!(
-                        "[-] outer edge {peer} failed {consecutive_fails} times in a row; rescanning"
-                    );
-                }
-            }
-            if pinned.inner.is_none() {
-                if let Some(peer) = inner_peer.take() {
-                    log::warn!(
-                        "[-] inner edge {peer} failed {consecutive_fails} times in a row; trying another"
+                        "[-] outer edge {peer} failed {consecutive_fails} times in a row; blacklisting and rescanning"
                     );
                 }
             }
@@ -321,13 +317,15 @@ pub(crate) async fn run_mim(
                     }
                 };
 
-                let avoid: HashSet<IpAddr> =
-                    pinned.inner.map(|peer| peer.ip()).into_iter().collect();
+                let mut avoid: HashSet<IpAddr> = cooldown.active_set();
+                if let Some(peer) = pinned.inner {
+                    avoid.insert(peer.ip());
+                }
                 match hunt_masque_peer(&primary, &mode_str, ip, &avoid).await {
                     Ok(peer) => peer,
                     Err(e) => {
                         log::warn!("[-] no usable MASQUE gateway found: {e}; rescanning shortly");
-                        tokio::time::sleep(masque_reconnect_delay()).await;
+                        tokio::time::sleep(backoff.next_delay()).await;
                         continue;
                     }
                 }
@@ -363,9 +361,14 @@ pub(crate) async fn run_mim(
             Ok(()) => log::warn!("[-] masque-in-masque tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] masque-in-masque tunnel ended: {e}; reconnecting"),
         }
-        consecutive_fails = count_tunnel_end(consecutive_fails, started.elapsed());
+        let lasted = started.elapsed();
+        consecutive_fails = count_tunnel_end(consecutive_fails, lasted);
+        crate::control::inc_reconnects();
+        if consecutive_fails == 0 {
+            backoff.reset();
+        }
 
-        tokio::time::sleep(masque_reconnect_delay()).await;
+        tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 

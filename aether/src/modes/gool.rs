@@ -42,6 +42,8 @@ pub(crate) async fn run_gool(
     let mut consecutive_fails: u32 = 0;
     const MAX_CONSECUTIVE_FAILS: u32 = 2;
     let mut scan_settings: Option<(String, prober::IpScan)> = None;
+    let mut cooldown = crate::watchdog::PeerCooldown::from_env();
+    let mut backoff = crate::watchdog::ReconnectBackoff::new(wg_reconnect_delay());
 
     loop {
         if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
@@ -49,6 +51,7 @@ pub(crate) async fn run_gool(
 
             if pinned.outer.is_none() {
                 if let Some(peer) = outer_peer.take() {
+                    cooldown.ban(peer.ip());
                     log::warn!(
                         "[-] outer endpoint {peer} failed {consecutive_fails} times in a row; blacklisting and rescanning"
                     );
@@ -58,6 +61,7 @@ pub(crate) async fn run_gool(
 
             if pinned.inner.is_none() {
                 if let Some(peer) = inner_peer.take() {
+                    cooldown.ban(peer.ip());
                     log::warn!(
                         "[-] inner endpoint {peer} failed {consecutive_fails} times in a row; blacklisting and rescanning"
                     );
@@ -79,11 +83,13 @@ pub(crate) async fn run_gool(
             (known_outer, known_inner) => {
                 let wanted =
                     usize::from(known_outer.is_none()) + usize::from(known_inner.is_none());
-                let avoid: HashSet<IpAddr> = known_outer
-                    .into_iter()
-                    .chain(known_inner)
-                    .map(|peer| peer.ip())
-                    .collect();
+                let mut avoid: HashSet<IpAddr> = cooldown.active_set();
+                avoid.extend(
+                    known_outer
+                        .into_iter()
+                        .chain(known_inner)
+                        .map(|peer| peer.ip()),
+                );
 
                 let (mode_str, ip) = match &scan_settings {
                     Some(settings) => settings.clone(),
@@ -98,7 +104,7 @@ pub(crate) async fn run_gool(
                     Ok(found) => found,
                     Err(e) => {
                         log::warn!("[-] no usable WARP endpoint found: {e}; rescanning shortly");
-                        tokio::time::sleep(wg_reconnect_delay()).await;
+                        tokio::time::sleep(backoff.next_delay()).await;
                         continue;
                     }
                 };
@@ -120,7 +126,7 @@ pub(crate) async fn run_gool(
                         );
                         outer_peer = pinned.outer;
                         inner_peer = pinned.inner;
-                        tokio::time::sleep(wg_reconnect_delay()).await;
+                        tokio::time::sleep(backoff.next_delay()).await;
                         continue;
                     }
                 }
@@ -145,8 +151,12 @@ pub(crate) async fn run_gool(
             Err(e) => log::warn!("[-] gool tunnel ended: {e}; reconnecting"),
         }
         consecutive_fails = count_tunnel_end(consecutive_fails, started.elapsed());
+        crate::control::inc_reconnects();
+        if consecutive_fails == 0 {
+            backoff.reset();
+        }
 
-        tokio::time::sleep(wg_reconnect_delay()).await;
+        tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 

@@ -55,16 +55,44 @@ pub(crate) fn masque_startup_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+fn filter_masque_ports(ports: Vec<u16>, avoid_ports: &HashSet<u16>) -> Vec<u16> {
+    if avoid_ports.is_empty() {
+        return ports;
+    }
+    let filtered: Vec<u16> = ports
+        .iter()
+        .copied()
+        .filter(|p| !avoid_ports.contains(p))
+        .collect();
+    if filtered.is_empty() {
+        ports
+    } else {
+        filtered
+    }
+}
+
 pub(crate) async fn hunt_masque_peer(
     identity: &account::Identity,
     mode_str: &str,
     ip: prober::IpScan,
     avoid: &HashSet<IpAddr>,
 ) -> Result<SocketAddr> {
+    let no_ports = HashSet::new();
+    hunt_masque_peer_avoiding_ports(identity, mode_str, ip, avoid, &no_ports).await
+}
+
+async fn hunt_masque_peer_avoiding_ports(
+    identity: &account::Identity,
+    mode_str: &str,
+    ip: prober::IpScan,
+    avoid: &HashSet<IpAddr>,
+    avoid_ports: &HashSet<u16>,
+) -> Result<SocketAddr> {
     log::info!(
         "[*] hunting for a working MASQUE gateway (deep connect-ip + data-plane verification)"
     );
     let mode = prober::ScanMode::parse(mode_str);
+    let ports = filter_masque_ports(prober::MASQUE_PORTS.to_vec(), avoid_ports);
     let probe = prober::MasqueProbe {
         sni: quic::masque_sni()?,
         authority: quic::default_authority().to_string(),
@@ -73,7 +101,7 @@ pub(crate) async fn hunt_masque_peer(
         key_pem: std::sync::Arc::from(identity.key_pem.clone()),
         ech_config_list: tls::session_ech().map(std::sync::Arc::from),
         noize: noize_config(),
-        ports: prober::MASQUE_PORTS.to_vec(),
+        ports,
         ip,
         local_ipv4: parse_local_v4(&identity.ipv4),
     };
@@ -209,11 +237,19 @@ pub(crate) async fn run_masque(
 
     loop {
         if forced.is_none() {
-            if let Some(peer) = strikes.give_up(Instant::now(), MASQUE_GATEWAY_REST) {
+            let now = Instant::now();
+            if let Some(peer) = strikes.give_up(now, MASQUE_GATEWAY_REST) {
                 log::warn!(
                     "[-] gateway {peer} failed {MASQUE_GATEWAY_STRIKES} times in a row; leaving it out of the scans for {:?}",
                     MASQUE_GATEWAY_REST
                 );
+                if strikes.left_out_ports(now).contains(&peer.port()) {
+                    log::warn!(
+                        "[-] destination port {} hit {MASQUE_PORT_STRIKES} gateway failures; cooling it down for {:?}",
+                        peer.port(),
+                        MASQUE_PORT_REST
+                    );
+                }
                 last_good_peer = None;
             }
         }
@@ -250,23 +286,30 @@ pub(crate) async fn run_masque(
                             return Err(AetherError::from(TunnelError::BadPeer(p.to_string())))
                         }
                     },
-                    None => match hunt_masque_peer(
-                        &identity,
-                        &mode_str,
-                        ip,
-                        &strikes.left_out(Instant::now()),
-                    )
-                    .await
-                    {
-                        Ok(peer) => peer,
-                        Err(e) => {
-                            log::warn!(
-                                "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
-                            );
-                            tokio::time::sleep(masque_reconnect_delay()).await;
-                            continue;
+                    None => {
+                        let now = Instant::now();
+                        match hunt_masque_peer_avoiding_ports(
+                            &identity,
+                            &mode_str,
+                            ip,
+                            &strikes.left_out(now),
+                            &strikes.left_out_ports(now),
+                        )
+                        .await
+                        {
+                            Ok(peer) => peer,
+                            Err(e) => {
+                                if crate::watchdog::wait_if_network_offline(None).await {
+                                    continue;
+                                }
+                                log::warn!(
+                                    "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
+                                );
+                                tokio::time::sleep(masque_reconnect_delay()).await;
+                                continue;
+                            }
                         }
-                    },
+                    }
                 },
             }
         };
@@ -302,11 +345,15 @@ pub(crate) async fn run_masque(
                 .await
             }
         };
-        strikes.ended(started.elapsed());
+        crate::control::inc_reconnects();
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] MASQUE tunnel ended: {e}; reconnecting"),
         }
+        if crate::watchdog::wait_if_network_offline(Some(peer.ip())).await {
+            continue;
+        }
+        strikes.ended(started.elapsed());
 
         tokio::time::sleep(masque_reconnect_delay()).await;
     }
@@ -316,11 +363,17 @@ const MASQUE_GATEWAY_STRIKES: u32 = 2;
 
 const MASQUE_GATEWAY_REST: std::time::Duration = std::time::Duration::from_secs(300);
 
+const MASQUE_PORT_STRIKES: u32 = 2;
+
+const MASQUE_PORT_REST: std::time::Duration = std::time::Duration::from_secs(120);
+
 #[derive(Debug, Default)]
 struct GatewayStrikes {
     current: Option<SocketAddr>,
     in_a_row: u32,
     resting: HashMap<IpAddr, Instant>,
+    port_strikes: HashMap<u16, u32>,
+    resting_ports: HashMap<u16, Instant>,
 }
 
 impl GatewayStrikes {
@@ -333,6 +386,12 @@ impl GatewayStrikes {
 
     fn ended(&mut self, lasted: std::time::Duration) {
         self.in_a_row = count_tunnel_end(self.in_a_row, lasted);
+        if self.in_a_row == 0 {
+            if let Some(peer) = self.current {
+                self.port_strikes.remove(&peer.port());
+                self.resting_ports.remove(&peer.port());
+            }
+        }
     }
 
     fn give_up(&mut self, now: Instant, rest: std::time::Duration) -> Option<SocketAddr> {
@@ -342,12 +401,24 @@ impl GatewayStrikes {
         self.in_a_row = 0;
         let peer = self.current.take()?;
         self.resting.insert(peer.ip(), now + rest);
+        let strikes = self.port_strikes.entry(peer.port()).or_insert(0);
+        *strikes = strikes.saturating_add(1);
+        if *strikes >= MASQUE_PORT_STRIKES {
+            *strikes = 0;
+            self.resting_ports
+                .insert(peer.port(), now + MASQUE_PORT_REST);
+        }
         Some(peer)
     }
 
     fn left_out(&mut self, now: Instant) -> HashSet<IpAddr> {
         self.resting.retain(|_, until| *until > now);
         self.resting.keys().copied().collect()
+    }
+
+    fn left_out_ports(&mut self, now: Instant) -> HashSet<u16> {
+        self.resting_ports.retain(|_, until| *until > now);
+        self.resting_ports.keys().copied().collect()
     }
 }
 
@@ -604,6 +675,36 @@ mod tests {
         strikes.using(gateway);
         strikes.ended(SOON);
         assert_eq!(strikes.give_up(now, rest), Some(gateway));
+    }
+
+    #[test]
+    fn repeated_gateway_failures_on_same_port_cool_down_port_without_starving_scans() {
+        let gw1: SocketAddr = "162.159.198.1:8095".parse().unwrap();
+        let gw2: SocketAddr = "162.159.198.2:8095".parse().unwrap();
+        let now = Instant::now();
+        let rest = std::time::Duration::from_secs(300);
+        let mut strikes = GatewayStrikes::default();
+
+        // First gateway fails twice on 8095 -> IP rests, port still has only 1 strike.
+        for _ in 0..2 {
+            strikes.using(gw1);
+            strikes.ended(SOON);
+        }
+        assert_eq!(strikes.give_up(now, rest), Some(gw1));
+        assert!(strikes.left_out_ports(now).is_empty());
+
+        // Second gateway also fails twice on 8095 -> port 8095 cools down for 120s.
+        for _ in 0..2 {
+            strikes.using(gw2);
+            strikes.ended(SOON);
+        }
+        assert_eq!(strikes.give_up(now, rest), Some(gw2));
+        let cooled = strikes.left_out_ports(now);
+        assert!(cooled.contains(&8095));
+        assert_eq!(filter_masque_ports(vec![8095, 8854, 4443], &cooled), vec![8854, 4443]);
+        // Never starve a single-port configuration.
+        assert_eq!(filter_masque_ports(vec![8095], &cooled), vec![8095]);
+        assert!(strikes.left_out_ports(now + MASQUE_PORT_REST).is_empty());
     }
 
     type Reached = tokio::task::JoinHandle<(Option<String>, String)>;
