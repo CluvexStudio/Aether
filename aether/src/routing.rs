@@ -93,7 +93,7 @@ impl Matcher {
             Matcher::Ports(lo, hi) => port >= *lo && port <= *hi,
             Matcher::Private => match host {
                 Host::Ip(ip) => is_private(ip),
-                Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+                Host::Domain(name) => lookup_domain(name).eq_ignore_ascii_case("localhost"),
             },
             Matcher::Net(net) => match host {
                 Host::Ip(ip) => net.contains(&ip),
@@ -101,25 +101,31 @@ impl Matcher {
             },
             Matcher::DomainSuffix(suffix) => match host {
                 Host::Domain(name) => {
-                    let name = name.to_lowercase();
+                    let name = lookup_domain(name).to_lowercase();
                     name == *suffix || name.ends_with(&format!(".{suffix}"))
                 }
                 Host::Ip(_) => false,
             },
             Matcher::DomainFull(full) => match host {
-                Host::Domain(name) => name.eq_ignore_ascii_case(full),
+                Host::Domain(name) => lookup_domain(name).eq_ignore_ascii_case(full),
                 Host::Ip(_) => false,
             },
             Matcher::DomainKeyword(needle) => match host {
-                Host::Domain(name) => name.to_lowercase().contains(needle),
+                Host::Domain(name) => lookup_domain(name).to_lowercase().contains(needle),
                 Host::Ip(_) => false,
             },
             Matcher::DomainRegex(pattern) => match host {
-                Host::Domain(name) => pattern.is_match(name),
+                Host::Domain(name) => pattern.is_match(lookup_domain(name)),
                 Host::Ip(_) => false,
             },
         }
     }
+}
+
+/// A name as a resolver returns it may carry the root's trailing dot, which does not make it a
+/// different name (RFC 1034, 3.1); a rule is written without it.
+fn lookup_domain(name: &str) -> &str {
+    name.trim_end_matches('.')
 }
 
 fn normalize_domain(value: &str) -> Option<String> {
@@ -250,9 +256,36 @@ impl RuleSet {
 }
 
 fn parse_list(raw: &str) -> Vec<Matcher> {
-    raw.split(['\n', ',', ';'])
-        .filter_map(Matcher::parse)
-        .collect()
+    let mut out = Vec::new();
+    for segment in raw.split(['\n', ';']) {
+        let mut rest = segment.trim();
+        while !rest.is_empty() {
+            if is_regexp_entry(rest) {
+                // A regexp owns the rest of its line: commas are ordinary regexp syntax there,
+                // as in `{2,4}` or a literal comma. Put each regexp on a line of its own.
+                out.extend(Matcher::parse(rest));
+                break;
+            }
+            match rest.split_once(',') {
+                Some((head, tail)) => {
+                    out.extend(Matcher::parse(head));
+                    rest = tail.trim();
+                }
+                None => {
+                    out.extend(Matcher::parse(rest));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_regexp_entry(entry: &str) -> bool {
+    entry.split_once(':').is_some_and(|(kind, _)| {
+        let kind = kind.trim();
+        kind.eq_ignore_ascii_case("regexp") || kind.eq_ignore_ascii_case("regex")
+    })
 }
 
 fn push_list(target: &mut String, extra: &str) {
