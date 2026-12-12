@@ -316,12 +316,64 @@ impl Drop for UdpSender {
     }
 }
 
+const STALL_NUDGE_THRESHOLD: u32 = 3;
+
+struct StallState {
+    rx_mark: std::sync::atomic::AtomicU64,
+    streak: std::sync::atomic::AtomicU32,
+    nudge: tokio::sync::Notify,
+}
+
 #[derive(Clone)]
 pub struct StackHandle {
     cmd_tx: mpsc::Sender<Cmd>,
+    has_v4: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    has_v6: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stall: std::sync::Arc<StallState>,
 }
 
 impl StackHandle {
+    pub fn has_v4(&self) -> bool {
+        self.has_v4.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn has_v6(&self) -> bool {
+        self.has_v6.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn rx_packets(&self) -> u64 {
+        self.rx_packets.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn report_connect_stall(&self) {
+        let cur_rx = self.rx_packets();
+        let prev_rx = self
+            .stall
+            .rx_mark
+            .swap(cur_rx, std::sync::atomic::Ordering::Relaxed);
+        if cur_rx != prev_rx {
+            self.stall
+                .streak
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let streak = self
+            .stall
+            .streak
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        if streak >= STALL_NUDGE_THRESHOLD {
+            self.stall
+                .streak
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            self.stall.nudge.notify_one();
+        }
+    }
+
+    pub fn notified_stall(&self) -> tokio::sync::futures::Notified<'_> {
+        self.stall.nudge.notified()
+    }
     pub async fn open_tcp(&self, dst: SocketAddr) -> Result<TcpConn> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.cmd_tx
@@ -351,6 +403,10 @@ impl StackHandle {
         v4: Option<(Ipv4Addr, u8)>,
         v6: Option<(Ipv6Addr, u8)>,
     ) -> Result<()> {
+        self.has_v4
+            .store(v4.is_some(), std::sync::atomic::Ordering::Relaxed);
+        self.has_v6
+            .store(v6.is_some(), std::sync::atomic::Ordering::Relaxed);
         self.cmd_tx
             .send(Cmd::SetAddrs { v4, v6 })
             .await
@@ -531,6 +587,7 @@ fn spawn_with_limits(
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let (data_in_tx, data_in_rx) = mpsc::channel(app_queue());
 
+    let rx_packets = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let stack = NetStack {
         iface,
         device,
@@ -543,9 +600,26 @@ fn spawn_with_limits(
         tcp_limits,
     };
 
-    tokio::spawn(run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx));
+    tokio::spawn(run(
+        stack,
+        cmd_rx,
+        data_in_rx,
+        inbound_rx,
+        outbound_tx,
+        std::sync::Arc::clone(&rx_packets),
+    ));
 
-    Ok(StackHandle { cmd_tx })
+    Ok(StackHandle {
+        cmd_tx,
+        has_v4: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v4.is_some())),
+        has_v6: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(v6.is_some())),
+        rx_packets,
+        stall: std::sync::Arc::new(StallState {
+            rx_mark: std::sync::atomic::AtomicU64::new(0),
+            streak: std::sync::atomic::AtomicU32::new(0),
+            nudge: tokio::sync::Notify::new(),
+        }),
+    })
 }
 
 fn alloc_port(p: &mut u16) -> u16 {
@@ -560,6 +634,7 @@ async fn run(
     mut data_in_rx: mpsc::Receiver<DataIn>,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
+    rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<()> {
     let mut deferred: VecDeque<DataIn> = VecDeque::new();
     let mut tx_dropped: usize = 0;
@@ -615,13 +690,20 @@ async fn run(
                 match maybe {
                     Some(pkt) => {
                         s.device.rx.push_back(pkt);
+                        let mut ingested: u64 = 1;
                         let mut n = 0;
                         while n < MAX_INGEST_PER_TICK {
                             match inbound_rx.try_recv() {
-                                Ok(p) => { s.device.rx.push_back(p); n += 1; }
+                                Ok(p) => {
+                                    s.device.rx.push_back(p);
+                                    ingested += 1;
+                                    n += 1;
+                                }
                                 Err(_) => break,
                             }
                         }
+                        rx_packets
+                            .fetch_add(ingested, std::sync::atomic::Ordering::Relaxed);
                     }
                     None => return Ok(()),
                 }

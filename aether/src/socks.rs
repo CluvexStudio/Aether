@@ -112,10 +112,21 @@ pub fn set_gateway_proxy(address: &str) {
     }
 }
 
-static ROUTES: std::sync::OnceLock<RuleSet> = std::sync::OnceLock::new();
+static ROUTES: std::sync::OnceLock<parking_lot::RwLock<Arc<RuleSet>>> =
+    std::sync::OnceLock::new();
 
-fn routes() -> &'static RuleSet {
-    ROUTES.get_or_init(RuleSet::from_env)
+fn routes() -> Arc<RuleSet> {
+    ROUTES
+        .get_or_init(|| parking_lot::RwLock::new(Arc::new(RuleSet::from_env())))
+        .read()
+        .clone()
+}
+
+pub fn reload_routes() {
+    let fresh = Arc::new(RuleSet::from_env());
+    if let Some(lock) = ROUTES.get() {
+        *lock.write() = fresh;
+    }
 }
 
 pub(crate) fn routes_given() -> bool {
@@ -359,8 +370,17 @@ where
                     }
                 };
                 enable_keepalive(&sock);
+                struct ConnGuard;
+                impl Drop for ConnGuard {
+                    fn drop(&mut self) {
+                        crate::control::dec_active_conns();
+                    }
+                }
+                crate::control::inc_active_conns();
+                let conn_guard = ConnGuard;
                 let client = serve_one(sock, peer);
                 clients.spawn(async move {
+                    let _conn_guard = conn_guard;
                     client.await;
                     drop(permit);
                 });
@@ -930,7 +950,7 @@ async fn admit(mut sock: TcpStream, target: &Target, port: u16) -> Result<Option
         }
     }
 
-    match decide_route(routes(), target, named.as_deref(), port) {
+    match decide_route(&routes(), target, named.as_deref(), port) {
         Action::Block => {
             log::debug!("[route] block tcp {target}:{port}");
             if !replied {
@@ -1006,21 +1026,29 @@ async fn handle_connect(
             }
         }
         None => {
+            let t_dns = std::time::Instant::now();
             let ip = match resolve(&stack, target).await {
                 Ok(ip) => ip,
                 Err(e) => {
+                    if t_dns.elapsed() >= Duration::from_millis(800) {
+                        stack.report_connect_stall();
+                    }
                     refuse(&mut sock, replied, REP_GENERAL).await;
                     return Err(e);
                 }
             };
 
             let dst = SocketAddr::new(ip, port);
+            let t_tcp = std::time::Instant::now();
             match stack.open_tcp(dst).await {
                 Ok(c) => {
                     let (sender, from_stack) = c.into_split();
                     (sender, from_stack, Vec::new())
                 }
                 Err(e) => {
+                    if t_tcp.elapsed() >= Duration::from_millis(800) {
+                        stack.report_connect_stall();
+                    }
                     refuse(&mut sock, replied, REP_GENERAL).await;
                     return Err(e);
                 }
@@ -1733,7 +1761,29 @@ async fn handle_udp_associate(
                             continue;
                         }
                         Action::Direct => {
-                            send_udp_direct(&direct_relay, &dst, dst_port, &payload.1, control_peer.ip()).await;
+                            let outside = match &dst {
+                                Target::Ip(ip) => Some(SocketAddr::new(*ip, dst_port)),
+                                Target::Domain(name) => {
+                                    tokio::net::lookup_host((name.as_str(), dst_port))
+                                        .await
+                                        .ok()
+                                        .and_then(|mut found| found.next())
+                                }
+                            };
+                            match outside {
+                                Some(addr) if !direct_target_allowed(control_peer.ip(), addr.ip()) => {
+                                    log::debug!(
+                                        "[route] direct udp to {addr} refused: only local clients may reach this machine's loopback"
+                                    );
+                                }
+                                Some(addr) => {
+                                    log::trace!("[route] direct udp {dst}:{dst_port}");
+                                    if direct_relay.send_to(&payload.1, addr).await.is_ok() {
+                                        crate::control::add_udp_up(1);
+                                    }
+                                }
+                                None => log::debug!("[route] direct udp {dst} did not resolve"),
+                            }
                             continue;
                         }
                         Action::Proxy => {}
@@ -1748,7 +1798,9 @@ async fn handle_udp_associate(
                             }
                         }
                     };
-                    let _ = sender.send_to(dst, payload.1).await;
+                    if sender.send_to(dst, payload.1).await.is_ok() {
+                        crate::control::add_udp_up(1);
+                    }
                 }
             }
 
@@ -1756,7 +1808,9 @@ async fn handle_udp_associate(
                 let (src, data) = match maybe { Some(v) => v, None => break };
                 if let Some(c) = client {
                     let pkt = build_udp_reply(src, &data);
-                    let _ = relay.send_to(&pkt, c).await;
+                    if relay.send_to(&pkt, c).await.is_ok() {
+                        crate::control::add_udp_down(1);
+                    }
                 }
             }
 
@@ -1764,7 +1818,9 @@ async fn handle_udp_associate(
                 let (n, from) = match r { Ok(v) => v, Err(_) => continue };
                 if let Some(c) = client {
                     let pkt = build_udp_reply(from, &dbuf[..n]);
-                    let _ = relay.send_to(&pkt, c).await;
+                    if relay.send_to(&pkt, c).await.is_ok() {
+                        crate::control::add_udp_down(1);
+                    }
                 }
             }
 
@@ -3028,8 +3084,26 @@ async fn open_tunneled(stack: &StackHandle, target: Target, port: u16) -> Result
         }
     }
 
-    let ip = resolve(stack, target).await?;
-    let conn = stack.open_tcp(SocketAddr::new(ip, port)).await?;
+    let t_dns = std::time::Instant::now();
+    let ip = match resolve(stack, target).await {
+        Ok(ip) => ip,
+        Err(e) => {
+            if t_dns.elapsed() >= Duration::from_millis(800) {
+                stack.report_connect_stall();
+            }
+            return Err(e);
+        }
+    };
+    let t_tcp = std::time::Instant::now();
+    let conn = match stack.open_tcp(SocketAddr::new(ip, port)).await {
+        Ok(c) => c,
+        Err(e) => {
+            if t_tcp.elapsed() >= Duration::from_millis(800) {
+                stack.report_connect_stall();
+            }
+            return Err(e);
+        }
+    };
     let (sender, from_stack) = conn.into_split();
     Ok((sender, from_stack, Vec::new()))
 }
