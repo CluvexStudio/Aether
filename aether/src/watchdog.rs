@@ -12,6 +12,9 @@ const FAST_PROBE_RETRY_SECS: u64 = 1;
 const DEFAULT_PROBE_MAX_FAILS: u32 = 3;
 const DEFAULT_BACKOFF_MAX_SECS: u64 = 15;
 const DEFAULT_COOLDOWN_SECS: u64 = 300;
+const SIZE_PROBE_MAX_PAYLOAD_BYTES: usize = 1120;
+const SIZE_PROBE_MIN_PAYLOAD_BYTES: usize = 512;
+const SIZE_PROBE_ACTIVE_RX_THRESHOLD: u64 = 20;
 const WAN_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 const OFFLINE_ROUTE_POLL: Duration = Duration::from_secs(1);
 const OFFLINE_WAN_POLL: Duration = Duration::from_secs(3);
@@ -169,12 +172,26 @@ fn probe_server(stack: &StackHandle) -> SocketAddr {
     }
 }
 
-async fn probe_dataplane_once(stack: &StackHandle, server: SocketAddr, timeout: Duration) -> bool {
+pub(crate) fn size_probe_payload_len(mtu: usize, is_v6: bool) -> Option<usize> {
+    // Keep inner IP+UDP headers (48B IPv6 / 28B IPv4) plus 48B headroom safely under MTU.
+    let overhead = if is_v6 { 96 } else { 76 };
+    let len = mtu
+        .saturating_sub(overhead)
+        .min(SIZE_PROBE_MAX_PAYLOAD_BYTES);
+    (len >= SIZE_PROBE_MIN_PAYLOAD_BYTES).then_some(len)
+}
+
+async fn probe_dataplane_query(
+    stack: &StackHandle,
+    server: SocketAddr,
+    query: Vec<u8>,
+    txid: u16,
+    timeout: Duration,
+) -> bool {
     let Ok(udp) = stack.open_udp().await else {
         return false;
     };
     let (sender, mut rx) = udp.into_split();
-    let (query, txid) = crate::dns::build_query("cloudflare.com", 1);
     let ok = tokio::time::timeout(timeout, async {
         if sender.send_to(server, query).await.is_err() {
             return false;
@@ -196,6 +213,21 @@ async fn probe_dataplane_once(stack: &StackHandle, server: SocketAddr, timeout: 
     ok
 }
 
+async fn probe_dataplane_once(stack: &StackHandle, server: SocketAddr, timeout: Duration) -> bool {
+    let (query, txid) = crate::dns::build_query("cloudflare.com", 1);
+    Box::pin(probe_dataplane_query(stack, server, query, txid, timeout)).await
+}
+
+async fn probe_dataplane_sized(
+    stack: &StackHandle,
+    server: SocketAddr,
+    payload_len: usize,
+    timeout: Duration,
+) -> bool {
+    let (query, txid) = crate::dns::build_padded_query("cloudflare.com", 1, payload_len);
+    Box::pin(probe_dataplane_query(stack, server, query, txid, timeout)).await
+}
+
 pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
     let Some(interval) = probe_interval() else {
         return std::future::pending().await;
@@ -204,44 +236,141 @@ pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
     let idle_timeout = Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS);
     let fast_timeout = Duration::from_secs(FAST_PROBE_TIMEOUT_SECS);
     let mut consecutive_fails: u32 = 0;
+    let mut consecutive_size_fails: u32 = 0;
     let mut last_rx = stack.rx_packets();
+    let mut last_large_rx = stack.rx_large_packets();
 
     loop {
-        let wait = if consecutive_fails > 0 {
+        let wait = if consecutive_fails > 0 || consecutive_size_fails > 0 {
             Duration::from_secs(FAST_PROBE_RETRY_SECS).min(interval)
         } else {
             interval
         };
         let nudged = tokio::select! {
             _ = tokio::time::sleep(wait) => false,
-            _ = stack.notified_stall(), if consecutive_fails == 0 => true,
+            _ = stack.notified_stall(), if consecutive_fails == 0 && consecutive_size_fails == 0 => true,
         };
 
         let now_rx = stack.rx_packets();
-        if nudged {
-            last_rx = now_rx;
-            log::debug!("[watchdog] connect stall detected; running immediate data-plane probe");
-        } else if now_rx > last_rx {
-            last_rx = now_rx;
-            consecutive_fails = 0;
-            continue;
+        let now_large_rx = stack.rx_large_packets();
+        if now_large_rx > last_large_rx {
+            consecutive_size_fails = 0;
         }
 
         let server = probe_server(stack);
-        let timeout = if nudged || consecutive_fails > 0 {
+        let timeout = if nudged || consecutive_fails > 0 || consecutive_size_fails > 0 {
             fast_timeout
         } else {
             idle_timeout
         };
+
+        if consecutive_size_fails > 0 {
+            if let Some(payload_len) = size_probe_payload_len(stack.mtu(), server.is_ipv6()) {
+                if probe_dataplane_sized(stack, server, payload_len, timeout).await
+                    || stack.rx_large_packets() > last_large_rx
+                {
+                    last_rx = stack.rx_packets();
+                    last_large_rx = stack.rx_large_packets();
+                    consecutive_fails = 0;
+                    consecutive_size_fails = 0;
+                } else {
+                    consecutive_size_fails = consecutive_size_fails.saturating_add(1);
+                    log::debug!(
+                        "[watchdog] {payload_len}B size probe to {server} missed ({consecutive_size_fails}/{max_fails})"
+                    );
+                    if consecutive_size_fails >= max_fails {
+                        log::warn!(
+                            "[-] data-plane size-throttling / PMTU blackhole detected ({consecutive_size_fails} consecutive {payload_len}B probe misses to {server}); reconnecting"
+                        );
+                        return AetherError::Other(format!(
+                            "data-plane size-throttling / PMTU blackhole detected after {consecutive_size_fails} missed {payload_len}B probes"
+                        ));
+                    }
+                }
+                continue;
+            }
+            consecutive_size_fails = 0;
+        }
+
+        if nudged {
+            // Multiple client connects stalled with zero RX or zero large-packet RX progress;
+            // anchor markers to now and verify immediately rather than sleeping a full cycle.
+            last_rx = now_rx;
+            last_large_rx = now_large_rx;
+            log::debug!("[watchdog] connect stall detected; running immediate data-plane probe");
+        } else if now_rx > last_rx {
+            let rx_delta = now_rx.saturating_sub(last_rx);
+            last_rx = now_rx;
+            consecutive_fails = 0;
+            if now_large_rx > last_large_rx {
+                last_large_rx = now_large_rx;
+                continue;
+            }
+            // Active small-packet traffic with zero large packets across the interval may indicate
+            // DPI size-throttling (or a pure upload); verify with one EDNS0-padded DNS probe.
+            if rx_delta >= SIZE_PROBE_ACTIVE_RX_THRESHOLD {
+                if let Some(payload_len) = size_probe_payload_len(stack.mtu(), server.is_ipv6()) {
+                    if probe_dataplane_sized(stack, server, payload_len, fast_timeout).await
+                        || stack.rx_large_packets() > last_large_rx
+                    {
+                        last_rx = stack.rx_packets();
+                        last_large_rx = stack.rx_large_packets();
+                        consecutive_size_fails = 0;
+                    } else {
+                        consecutive_size_fails = 1;
+                        log::debug!(
+                            "[watchdog] {payload_len}B size probe to {server} missed (1/{max_fails}) while small RX flowed"
+                        );
+                        if consecutive_size_fails >= max_fails {
+                            log::warn!(
+                                "[-] data-plane size-throttling / PMTU blackhole detected ({consecutive_size_fails} consecutive {payload_len}B probe misses to {server}); reconnecting"
+                            );
+                            return AetherError::Other(format!(
+                                "data-plane size-throttling / PMTU blackhole detected after {consecutive_size_fails} missed {payload_len}B probes"
+                            ));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         if probe_dataplane_once(stack, server, timeout).await {
             last_rx = stack.rx_packets();
             consecutive_fails = 0;
+            if nudged && stack.rx_large_packets() == last_large_rx {
+                if let Some(payload_len) = size_probe_payload_len(stack.mtu(), server.is_ipv6()) {
+                    if probe_dataplane_sized(stack, server, payload_len, fast_timeout).await
+                        || stack.rx_large_packets() > last_large_rx
+                    {
+                        last_rx = stack.rx_packets();
+                        last_large_rx = stack.rx_large_packets();
+                        consecutive_size_fails = 0;
+                    } else {
+                        consecutive_size_fails = 1;
+                        log::debug!(
+                            "[watchdog] small probe succeeded but {payload_len}B size probe to {server} missed (1/{max_fails})"
+                        );
+                        if consecutive_size_fails >= max_fails {
+                            log::warn!(
+                                "[-] data-plane size-throttling / PMTU blackhole detected ({consecutive_size_fails} consecutive {payload_len}B probe misses to {server}); reconnecting"
+                            );
+                            return AetherError::Other(format!(
+                                "data-plane size-throttling / PMTU blackhole detected after {consecutive_size_fails} missed {payload_len}B probes"
+                            ));
+                        }
+                    }
+                }
+            } else {
+                last_large_rx = stack.rx_large_packets();
+            }
         } else {
             let after_rx = stack.rx_packets();
             if after_rx > last_rx {
                 // Live user traffic arrived during the probe window; do not treat a single
                 // dropped UDP DNS probe as a tunnel blackhole.
                 last_rx = after_rx;
+                last_large_rx = stack.rx_large_packets();
                 consecutive_fails = 0;
                 continue;
             }
@@ -902,5 +1031,194 @@ mod tests {
         )
         .expect("511 portal");
         assert!(auth.contains("511"));
+    }
+
+    #[test]
+    fn size_probe_payload_len_respects_mtu_bounds() {
+        assert_eq!(size_probe_payload_len(1350, false), Some(1120));
+        assert_eq!(size_probe_payload_len(1280, true), Some(1120));
+        assert_eq!(size_probe_payload_len(1150, false), Some(1074));
+        assert_eq!(size_probe_payload_len(576, false), None);
+    }
+
+    fn test_ipv4_checksum(hdr: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        let mut i = 0;
+        while i + 1 < hdr.len() {
+            sum += u16::from_be_bytes([hdr[i], hdr[i + 1]]) as u32;
+            i += 2;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn test_build_ipv4_udp(
+        src: std::net::Ipv4Addr,
+        sp: u16,
+        dst: std::net::Ipv4Addr,
+        dp: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = (8 + payload.len()) as u16;
+        let total_len = 20 + udp_len;
+        let mut pkt = vec![0u8; total_len as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[6] = 0x40;
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        let csum = test_ipv4_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+        pkt[20..22].copy_from_slice(&sp.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dp.to_be_bytes());
+        pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[28..].copy_from_slice(payload);
+        pkt
+    }
+
+    fn test_parse_ipv4_udp(
+        pkt: &[u8],
+    ) -> Option<(std::net::Ipv4Addr, u16, std::net::Ipv4Addr, u16, &[u8])> {
+        if pkt.len() < 28 || (pkt[0] >> 4) != 4 || pkt[9] != 17 {
+            return None;
+        }
+        let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl + 8 {
+            return None;
+        }
+        let src = std::net::Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+        let dst = std::net::Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+        let sp = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+        let dp = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+        let udp_len = u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]) as usize;
+        if udp_len < 8 || pkt.len() < ihl + udp_len {
+            return None;
+        }
+        Some((src, sp, dst, dp, &pkt[ihl + 8..ihl + udp_len]))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dataplane_watchdog_detects_size_throttling_while_small_probes_pass() {
+        let _guard = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_HEALTH_PROBE_SECS", "60");
+        crate::settings::set("AETHER_HEALTH_PROBE_FAILS", "2");
+
+        let (to_stack, stack_in) = tokio::sync::mpsc::channel(32);
+        let (stack_out, mut from_stack) = tokio::sync::mpsc::channel(32);
+        let stack = crate::netstack::spawn("172.16.0.2", "", 1280, stack_in, stack_out).unwrap();
+
+        // Simulate DPI that lets small packets (< 400B) pass cleanly while dropping large packets.
+        let reply_tx = to_stack.clone();
+        let dpi_mock = tokio::spawn(async move {
+            while let Some(pkt) = from_stack.recv().await {
+                if pkt.len() >= 400 {
+                    continue; // Size-based DPI blackhole!
+                }
+                if let Some((src, sp, dst, dp, payload)) = test_parse_ipv4_udp(&pkt) {
+                    if dp == 53 && payload.len() >= 12 {
+                        let mut resp = payload[..12].to_vec();
+                        resp[2] = 0x81;
+                        resp[3] = 0x80;
+                        let ip = test_build_ipv4_udp(dst, dp, src, sp, &resp);
+                        let _ = reply_tx.send(ip).await;
+                    }
+                }
+            }
+        });
+
+        // Feed tiny RX packets while reporting connect stalls (large RX stays at 0).
+        let nudger_stack = stack.clone();
+        let tiny_tx = to_stack.clone();
+        let nudger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            for _ in 0..4 {
+                let tiny = test_build_ipv4_udp(
+                    std::net::Ipv4Addr::new(1, 1, 1, 1),
+                    53,
+                    std::net::Ipv4Addr::new(172, 16, 0, 2),
+                    55555,
+                    &[0u8; 16],
+                );
+                let _ = tiny_tx.send(tiny).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                nudger_stack.report_connect_stall();
+            }
+        });
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(14), watch_dataplane(&stack))
+            .await
+            .expect("watchdog must detect size-throttling while small packets still pass");
+        nudger.abort();
+        dpi_mock.abort();
+        drop(to_stack);
+        assert!(
+            err.to_string().contains("size-throttling"),
+            "unexpected error: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(12));
+
+        crate::settings::remove("AETHER_HEALTH_PROBE_SECS");
+        crate::settings::remove("AETHER_HEALTH_PROBE_FAILS");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dataplane_watchdog_size_probe_passes_on_healthy_upload_without_false_positive() {
+        let _guard = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_HEALTH_PROBE_SECS", "3");
+        crate::settings::set("AETHER_HEALTH_PROBE_FAILS", "2");
+
+        let (to_stack, stack_in) = tokio::sync::mpsc::channel(64);
+        let (stack_out, mut from_stack) = tokio::sync::mpsc::channel(64);
+        let stack = crate::netstack::spawn("172.16.0.2", "", 1280, stack_in, stack_out).unwrap();
+
+        let large_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let large_seen_c = large_seen.clone();
+        let reply_tx = to_stack.clone();
+        let healthy_mock = tokio::spawn(async move {
+            while let Some(pkt) = from_stack.recv().await {
+                if pkt.len() >= 1000 {
+                    large_seen_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some((src, sp, dst, dp, payload)) = test_parse_ipv4_udp(&pkt) {
+                    if dp == 53 && payload.len() >= 12 {
+                        let mut resp = payload[..12].to_vec();
+                        resp[2] = 0x81;
+                        resp[3] = 0x80;
+                        let ip = test_build_ipv4_udp(dst, dp, src, sp, &resp);
+                        let _ = reply_tx.send(ip).await;
+                    }
+                }
+            }
+        });
+
+        // Simulate pure upload (25 tiny ACKs, 0 large RX packets) before the 3s probe tick.
+        for _ in 0..25 {
+            let ack = test_build_ipv4_udp(
+                std::net::Ipv4Addr::new(1, 1, 1, 1),
+                443,
+                std::net::Ipv4Addr::new(172, 16, 0, 2),
+                55555,
+                &[0u8; 16],
+            );
+            let _ = to_stack.send(ack).await;
+        }
+
+        // Watchdog must probe with an EDNS0-padded packet, receive the reply, and stay alive.
+        let res = tokio::time::timeout(Duration::from_secs(5), watch_dataplane(&stack)).await;
+        healthy_mock.abort();
+        drop(to_stack);
+        assert!(res.is_err(), "healthy tunnel must not trigger reconnect");
+        assert!(
+            large_seen.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "expected at least one large EDNS0 probe on small-only active traffic"
+        );
+
+        crate::settings::remove("AETHER_HEALTH_PROBE_SECS");
+        crate::settings::remove("AETHER_HEALTH_PROBE_FAILS");
     }
 }

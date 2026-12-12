@@ -510,6 +510,31 @@ pub(crate) fn build_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
     (q, id)
 }
 
+/// Build a standard DNS query padded with an RFC 6891/7830 EDNS0 Padding OPT record so the
+/// resulting UDP payload length equals `target_len` (when `target_len` is large enough to hold
+/// the base query plus the 15-byte minimum OPT+Padding header).
+pub(crate) fn build_padded_query(name: &str, qtype: u16, target_len: usize) -> (Vec<u8>, u16) {
+    let (mut q, id) = build_query(name, qtype);
+    const MIN_OPT_PADDING_OVERHEAD: usize = 15;
+    if target_len < q.len() + MIN_OPT_PADDING_OVERHEAD {
+        return (q, id);
+    }
+    let pad_bytes = target_len - q.len() - MIN_OPT_PADDING_OVERHEAD;
+    let rdlen = (4 + pad_bytes) as u16;
+    // Set ARCOUNT = 1 for the EDNS0 OPT pseudo-RR.
+    q[10] = 0x00;
+    q[11] = 0x01;
+    q.push(0x00); // root owner name
+    q.extend_from_slice(&41u16.to_be_bytes()); // TYPE = OPT
+    q.extend_from_slice(&1232u16.to_be_bytes()); // UDP payload size
+    q.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // extended RCODE + flags
+    q.extend_from_slice(&rdlen.to_be_bytes());
+    q.extend_from_slice(&12u16.to_be_bytes()); // RFC 7830 Padding option code
+    q.extend_from_slice(&(pad_bytes as u16).to_be_bytes());
+    q.resize(q.len() + pad_bytes, 0);
+    (q, id)
+}
+
 fn parse_https_ech(msg: &[u8]) -> Option<Vec<u8>> {
     if msg.len() < 12 {
         return None;
@@ -1146,5 +1171,18 @@ mod tests {
             assert_eq!(asked.host, format!("doh.example.test:{}", server.port()));
             assert_eq!(asked.path, "/dns-query");
         }
+    }
+
+    #[test]
+    fn build_padded_query_emits_valid_edns0_padding_exact_size() {
+        let (mut pkt, id) = build_padded_query("cloudflare.com", 1, 1120);
+        assert_eq!(pkt.len(), 1120);
+        assert_eq!(u16::from_be_bytes([pkt[0], pkt[1]]), id);
+        assert_eq!(u16::from_be_bytes([pkt[10], pkt[11]]), 1); // ARCOUNT = 1
+        pkt[2] |= 0x80; // set QR bit to validate question wire format via response_matches
+        assert!(response_matches(&pkt, id, "cloudflare.com", 1));
+        // Short target falls back cleanly to unpadded query without panicking.
+        let (small, _) = build_padded_query("cloudflare.com", 1, 20);
+        assert_eq!(small.len(), 32);
     }
 }
