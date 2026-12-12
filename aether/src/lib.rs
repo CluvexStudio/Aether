@@ -14,6 +14,7 @@ pub mod ffi;
 pub mod fragment;
 pub mod https;
 pub mod lastconn;
+pub mod logging;
 pub mod masque;
 pub mod masque_h2;
 mod modes;
@@ -73,18 +74,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
 
-    let level = crate::settings::var("AETHER_LOG_LEVEL")
-        .ok()
-        .map(|v| v.trim().to_lowercase())
-        .filter(|v| matches!(v.as_str(), "error" | "warn" | "info" | "debug" | "trace"))
-        .unwrap_or_else(|| "info".to_string());
-    let default_filter = format!("info,aether={level}");
-    let _ =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter))
-            .format_timestamp_millis()
-            .try_init();
-
-    log::info!("Aether v{}", env!("CARGO_PKG_VERSION"));
+    let _log_guard = logging::init();
     sysprofile::log_summary();
     sysprofile::raise_fd_limit();
     egress::init()?;

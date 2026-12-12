@@ -29,6 +29,14 @@ pub enum CliError {
     UnknownRegistration(String),
     #[error("--tor-reverse and --psiphon-reverse both want to carry the registration; pick one")]
     TwoRegistrationCarriers,
+    #[error("--log-format takes text or json, not '{0}'")]
+    UnknownLogFormat(String),
+    #[error("--log-redact takes off, safe, or strict, not '{0}'")]
+    UnknownLogRedact(String),
+    #[error("--log-max-mb expects an integer in 1..=1024, not '{0}'")]
+    InvalidLogMaxMb(String),
+    #[error("--log-max-files expects an integer in 0..=50, not '{0}'")]
+    InvalidLogMaxFiles(String),
 }
 
 const USAGE: &str = "\
@@ -420,6 +428,11 @@ Advanced:
                            info: connection stages, validation, reconnects, retries
                            debug: adds per-tunnel internals useful for troubleshooting
                            trace: everything, including per-packet noise
+  --log-format <fmt>       text (default) or json (UTC RFC3339 + structured k=v fields)
+  --log-file <path>        also write logs to a size-rotated file (ignored under --ephemeral)
+  --log-max-mb <1..1024>   rotate --log-file after this many MiB (default 10)
+  --log-max-files <0..50>  number of rotated log files to retain (default 5)
+  --log-redact <mode>      off (secrets only, default) | safe (mask device/IPv6/exit) | strict (+destinations)
   --verbose                shortcut for --log-level debug (RUST_LOG overrides both)
 
   -v, --version            show version and exit
@@ -543,6 +556,11 @@ Environment variables:
   AETHER_API_HOST                  --api-host
   AETHER_PERF_PROFILE              --perf
   AETHER_LOG_LEVEL                 --log-level
+  AETHER_LOG_FORMAT                --log-format (text or json)
+  AETHER_LOG_FILE                  --log-file
+  AETHER_LOG_MAX_MB                --log-max-mb
+  AETHER_LOG_MAX_FILES             --log-max-files
+  AETHER_LOG_REDACT                --log-redact (off | safe | strict)
 
   AETHER_ROUTE_SNIFF               0 to stop reading the server name from the
                                    first bytes of a connection (on by default,
@@ -773,6 +791,42 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--insecure" => set("AETHER_INSECURE", "1"),
             "--perf" => set("AETHER_PERF_PROFILE", next_value!()),
             "--log-level" => set("AETHER_LOG_LEVEL", next_value!()),
+            "--log-format" => {
+                let raw = next_value!();
+                let fmt = raw.trim();
+                if !fmt.eq_ignore_ascii_case("text") && !fmt.eq_ignore_ascii_case("json") {
+                    return Err(CliError::UnknownLogFormat(raw.clone()).into());
+                }
+                set("AETHER_LOG_FORMAT", fmt);
+            }
+            "--log-file" => set("AETHER_LOG_FILE", next_value!()),
+            "--log-max-mb" => {
+                let raw = next_value!();
+                let parsed = raw
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|v| (1..=1024).contains(v));
+                if parsed.is_none() {
+                    return Err(CliError::InvalidLogMaxMb(raw.clone()).into());
+                }
+                set("AETHER_LOG_MAX_MB", raw.trim());
+            }
+            "--log-max-files" => {
+                let raw = next_value!();
+                let parsed = raw.trim().parse::<usize>().ok().filter(|v| *v <= 50);
+                if parsed.is_none() {
+                    return Err(CliError::InvalidLogMaxFiles(raw.clone()).into());
+                }
+                set("AETHER_LOG_MAX_FILES", raw.trim());
+            }
+            "--log-redact" => {
+                let raw = next_value!();
+                let Some(mode) = crate::logging::RedactMode::parse(raw) else {
+                    return Err(CliError::UnknownLogRedact(raw.clone()).into());
+                };
+                set("AETHER_LOG_REDACT", mode.as_str());
+            }
             "--verbose" => set("AETHER_LOG_LEVEL", "debug"),
 
             other => {
