@@ -885,6 +885,9 @@ async fn start_in(
         );
     }
 
+    crate::config::verify_elevated_exec_safe(&exe).map_err(|e| {
+        crate::error::AetherError::Other(format!("unsafe psiphon binary '{}': {e}", exe.display()))
+    })?;
     let mut command = Command::new(&exe);
     command
         .args(client_arguments(&config_path, state, entries.as_deref()))

@@ -1105,6 +1105,8 @@ mod tests {
     #[tokio::test]
     async fn a_doh_lookup_reads_the_key_over_http2_or_http1() {
         let _setting = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_TLS_VERIFY_API", "0");
         const LOOKUP: EchLookup = EchLookup {
             dns_flag: "--doh-server-test-dns",
             dns_variable: "AETHER_DOH_SERVER_TEST_DNS",
@@ -1129,11 +1131,14 @@ mod tests {
             assert_eq!(asked.server_name, None);
             assert_eq!(asked.host, server.to_string());
         }
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
     }
 
     #[tokio::test]
     async fn a_doh_lookup_goes_to_its_address_with_its_server_name() {
         let _setting = crate::upstream::hold_setting().await;
+        let _tls = crate::tls::hold_options().await;
+        crate::settings::set("AETHER_TLS_VERIFY_API", "0");
         const LOOKUP: EchLookup = EchLookup {
             dns_flag: "--doh-front-test-dns",
             dns_variable: "AETHER_DOH_FRONT_TEST_DNS",
@@ -1159,5 +1164,6 @@ mod tests {
             assert_eq!(asked.host, format!("doh.example.test:{}", server.port()));
             assert_eq!(asked.path, "/dns-query");
         }
+        crate::settings::remove("AETHER_TLS_VERIFY_API");
     }
 }
