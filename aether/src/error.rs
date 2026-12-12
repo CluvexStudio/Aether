@@ -75,6 +75,9 @@ pub enum AetherError {
     Egress(#[from] crate::egress::EgressError),
 
     #[error(transparent)]
+    Opener(#[from] crate::opener::OpenerError),
+
+    #[error(transparent)]
     Bridge(#[from] crate::bridges::BridgeError),
 
     #[error(transparent)]

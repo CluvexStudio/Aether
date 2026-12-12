@@ -8,6 +8,7 @@ use rand::RngExt;
 
 use crate::error::{AetherError, Result};
 use crate::noize::NoizeConfig;
+use crate::opener::Opener;
 use crate::quic;
 
 pub const MASQUE_DOCUMENTED_CIDRS_V4: &[&str] = &["162.159.197.0/24", "162.159.198.0/24"];
@@ -577,21 +578,49 @@ struct Strategy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Guise {
     pub sni: String,
+    pub opener: Opener,
 }
 
 impl Guise {
     pub fn adopt(&self) {
         crate::sni::adopt(&self.sni);
+        if !crate::masque_h2::enabled() {
+            crate::opener::adopt(self.opener);
+        }
     }
 
     pub fn apart_from(&self, lead: &Self) -> Option<String> {
-        (self.sni != lead.sni).then(|| format!("the server name {}", self.sni))
+        if self.sni != lead.sni {
+            Some(format!("the server name {}", self.sni))
+        } else if self.opener != lead.opener {
+            Some(format!("the {} opener", self.opener))
+        } else {
+            None
+        }
     }
 }
 
 pub fn guises() -> Result<Vec<Guise>> {
     let names = crate::sni::candidates()?;
-    Ok(names.into_iter().map(|sni| Guise { sni }).collect())
+    let openers = if crate::masque_h2::enabled() {
+        vec![Opener::NONE]
+    } else {
+        crate::opener::candidates()?
+    };
+    let guise = |sni: &str, opener: Opener| Guise {
+        sni: sni.to_string(),
+        opener,
+    };
+    let other_openers = openers[1..].iter().map(|opener| guise(&names[0], *opener));
+    let mut guises = vec![guise(&names[0], openers[0])];
+    if names.len() == 1 {
+        guises.extend(other_openers.clone());
+    }
+    for name in &names[1..] {
+        guises.extend(other_openers.clone());
+        guises.push(guise(name, openers[0]));
+    }
+    Ok(guises)
 }
 
 const ALWAYS_THE_LEAD: usize = 8;
@@ -665,7 +694,7 @@ pub async fn hunt_best_gateway_avoiding(
     }
 
     log::info!(
-        "[*] scan mode={} ip={} candidates={} ports={:?} concurrency={} per_probe={:?} budget={:?} sni={}",
+        "[*] scan mode={} ip={} candidates={} ports={:?} concurrency={} per_probe={:?} budget={:?} sni={} opener={}",
         mode.label(),
         effective_ip.label(),
         candidates.len(),
@@ -674,6 +703,7 @@ pub async fn hunt_best_gateway_avoiding(
         st.per_probe_timeout,
         st.overall_deadline,
         listed(probe.guises.iter().map(|guise| guise.sni.clone())),
+        listed(probe.guises.iter().map(|guise| guise.opener.to_string())),
     );
 
     let ironclad = mode == ScanMode::Ironclad;
@@ -819,7 +849,7 @@ async fn verify_one(
     timeout: Duration,
     ironclad: bool,
 ) -> Option<ProbeResult> {
-    let Guise { sni } = probe.guises[guise].clone();
+    let Guise { sni, opener } = probe.guises[guise].clone();
     let answered = |rtt| ProbeResult {
         ip,
         port,
@@ -830,6 +860,7 @@ async fn verify_one(
         let params = crate::tunnelping::MasquePingParams {
             peer: SocketAddr::new(ip, port),
             sni,
+            opener,
             authority: probe.authority.clone(),
             path: probe.path.clone(),
             cert_pem: probe.cert_pem.to_vec(),
@@ -881,6 +912,7 @@ async fn verify_one(
     let vp = quic::VerifyParams {
         peer: SocketAddr::new(ip, port),
         sni,
+        opener,
         authority: probe.authority.clone(),
         path: probe.path.clone(),
         cert_pem: probe.cert_pem.to_vec(),
@@ -1601,6 +1633,7 @@ mod tests {
         let probe = |ech: Option<Vec<u8>>| MasqueProbe {
             guises: Arc::from([Guise {
                 sni: crate::consts::CONNECT_SNI.to_string(),
+                opener: Opener::NONE,
             }]),
             authority: quic::default_authority().to_string(),
             path: quic::default_path().to_string(),

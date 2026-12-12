@@ -20,6 +20,8 @@ pub struct LastConnection {
     pub recent: Vec<String>,
     #[serde(default)]
     pub sni: String,
+    #[serde(default)]
+    pub opener: String,
 }
 
 pub fn load(path: &str) -> Option<LastConnection> {
@@ -29,10 +31,17 @@ pub fn load(path: &str) -> Option<LastConnection> {
 
 pub fn save(path: &str, peer: &str, profile: &str, carrier: &str) {
     let previous = load(path).unwrap_or_default();
-    save_masque(path, peer, profile, carrier, &previous.sni);
+    save_masque(
+        path,
+        peer,
+        profile,
+        carrier,
+        &previous.sni,
+        &previous.opener,
+    );
 }
 
-pub fn save_masque(path: &str, peer: &str, profile: &str, carrier: &str, sni: &str) {
+pub fn save_masque(path: &str, peer: &str, profile: &str, carrier: &str, sni: &str, opener: &str) {
     let previous = load(path);
     let carried_over = previous
         .as_ref()
@@ -53,6 +62,7 @@ pub fn save_masque(path: &str, peer: &str, profile: &str, carrier: &str, sni: &s
         carrier: carrier.to_string(),
         recent,
         sni: sni.to_string(),
+        opener: opener.to_string(),
     };
 
     match toml::to_string_pretty(&conn) {
@@ -149,6 +159,7 @@ mod tests {
             carrier: CARRIER_MASQUE_H3.to_string(),
             recent: vec!["1.1.1.1:1701".to_string()],
             sni: String::new(),
+            opener: String::new(),
         };
         assert!(usable_peers(&cached, CARRIER_MASQUE_H2).is_empty());
         assert_eq!(usable_peers(&cached, CARRIER_MASQUE_H3).len(), 1);
@@ -162,6 +173,7 @@ mod tests {
             carrier: String::new(),
             recent: vec!["1.1.1.1:443".to_string(), "1.1.1.1:443".to_string()],
             sni: String::new(),
+            opener: String::new(),
         };
         assert_eq!(
             usable_peers(&cached, CARRIER_MASQUE_H3),

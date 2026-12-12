@@ -1129,6 +1129,7 @@ pub(crate) async fn hold_options() -> OptionsHeld {
         crate::settings::remove(variable);
     }
     crate::sni::forget();
+    crate::opener::forget();
     OptionsHeld { _held: held }
 }
 

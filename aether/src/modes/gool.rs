@@ -285,7 +285,7 @@ pub(crate) async fn run_gool_tunnel(
             h2,
             mtu: masque_tunnel_mtu(),
             datagram: quic::MAX_DATAGRAM_SIZE,
-            version_bait: true,
+            outer: true,
             startup: masque_startup_timeout(),
             label: "outer",
         },

@@ -150,9 +150,15 @@ Obfuscation:
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
   --h3, --quic             use HTTP/3 (QUIC), without asking
-  --no-quic-v2             do not send the QUIC v2 version-negotiation opener
-                           (it is on by default; it opens a path for HTTP/3 on
-                           networks that block QUIC v1 but let QUIC v2 through)
+  --opener <what>          what goes ahead of every HTTP/3 handshake. Some
+                           networks, Iran's among them, cut a UDP flow they do
+                           not recognise after a dozen packets, and let one
+                           through that starts like a call. stun sends a STUN
+                           request first, quic-v2 a QUIC v2 packet the gateway
+                           answers, off nothing. auto (default) sends both, and
+                           a scan also tries some gateways without the STUN
+                           request and keeps to what answers
+  --no-quic-v2             leave the QUIC v2 packet out of auto
   --h2-peer <ip:port>      override the peer used for the HTTP/2 transport
   --no-data-check          skip the end-to-end data-plane validation
   --validate-secs <n>      seconds to wait for data-plane validation (default 10)
@@ -179,9 +185,10 @@ TLS:
                            send it, a comma list to pick from, or auto (default:
                            www.cloudflare.com first, then a few more names of
                            Cloudflare's own). A scan tries about one gateway in
-                           four with another name of the list; when only those
-                           answer, the run moves to that and keeps it for the
-                           next start. The WARP client sends
+                           four with another name of the list, or with another
+                           opener; when only those answer, the run moves to
+                           that and keeps it for the next start. The WARP
+                           client sends
                            consumer-masque.cloudflareclient.com; the HTTP host,
                            the :authority of the CONNECT request, stays
                            cloudflareaccess.com. With --ech it is the name
@@ -492,7 +499,8 @@ Environment variables:
   AETHER_SCAN                      --scan
   AETHER_NOIZE                     --noize
   AETHER_MASQUE_HTTP2              --h2 (1), or --h3 (0)
-  AETHER_QUIC_V2                   0 for --no-quic-v2 (the opener is on by default)
+  AETHER_OPENER                    --opener
+  AETHER_QUIC_V2                   0 for --no-quic-v2
   AETHER_MASQUE_H2_PEER            --h2-peer
   AETHER_MASQUE_NO_DATA_CHECK      --no-data-check, MASQUE side
   AETHER_WG_NO_DATA_CHECK          --no-data-check, WireGuard side
@@ -710,6 +718,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--h2" | "--http2" => set("AETHER_MASQUE_HTTP2", "1"),
             "--h3" | "--quic" => set("AETHER_MASQUE_HTTP2", "0"),
+            "--opener" => set("AETHER_OPENER", next_value!()),
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
             "--masque-sni" => set("AETHER_MASQUE_SNI", next_value!()),

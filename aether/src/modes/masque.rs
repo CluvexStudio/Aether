@@ -8,6 +8,7 @@ use super::{
 };
 use crate::error::{AetherError, Result};
 use crate::modes::gool::run_gool_tunnel;
+use crate::opener::Opener;
 use crate::prompt::{select_ip_version, select_scan_mode_str, want_quick_reconnect};
 use crate::relay::TaskGuard;
 use crate::{
@@ -107,9 +108,9 @@ pub(crate) async fn quick_verify_masque_peer(
     ech: Option<Vec<u8>>,
     noize: noize::NoizeConfig,
 ) -> bool {
-    let sni = match crate::sni::current() {
-        Ok(sni) => sni,
-        Err(e) => {
+    let (sni, opener) = match (crate::sni::current(), crate::opener::current()) {
+        (Ok(sni), Ok(opener)) => (sni, opener),
+        (Err(e), _) | (_, Err(e)) => {
             log::warn!("[-] {e}");
             return false;
         }
@@ -125,6 +126,7 @@ pub(crate) async fn quick_verify_masque_peer(
         noize,
         timeout: std::time::Duration::from_secs(5),
         local_ipv4: parse_local_v4(&identity.ipv4),
+        opener,
     };
 
     if masque_h2::enabled() {
@@ -166,6 +168,7 @@ pub(crate) async fn run_masque(
     if forced.is_none() {
         if let Some(cached) = lastconn::load(&lastconn_path) {
             crate::sni::adopt(&cached.sni);
+            crate::opener::adopt_named(&cached.opener);
         }
         if let Some(assigned) = team_endpoint() {
             log::info!("[*] verifying the endpoint the organization assigned: {assigned}");
@@ -224,6 +227,7 @@ pub(crate) async fn run_masque(
                 );
                 last_good_peer = None;
                 crate::sni::forget();
+                crate::opener::forget();
             }
         }
 
@@ -291,6 +295,7 @@ pub(crate) async fn run_masque(
                 &profile,
                 masque_carrier(),
                 &crate::sni::current()?,
+                &crate::opener::current()?.to_string(),
             );
         }
 
@@ -314,6 +319,9 @@ pub(crate) async fn run_masque(
             }
         };
         strikes.ended(started.elapsed());
+        if forced.is_some() {
+            reconsider_opener(&ended, started.elapsed());
+        }
         match ended {
             Ok(()) => log::warn!("[-] MASQUE tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] MASQUE tunnel ended: {e}; reconnecting"),
@@ -321,6 +329,30 @@ pub(crate) async fn run_masque(
 
         tokio::time::sleep(masque_reconnect_delay()).await;
     }
+}
+
+pub(crate) fn reconsider_opener(ended: &Result<()>, lasted: std::time::Duration) {
+    if masque_h2::enabled() {
+        return;
+    }
+    if never_came_up(ended) {
+        if let Some(opener) = crate::opener::turn() {
+            log::info!("[*] the next try goes behind the {opener} opener");
+        }
+    } else if count_tunnel_end(0, lasted) > 0 {
+        crate::opener::forget();
+    }
+}
+
+fn never_came_up(ended: &Result<()>) -> bool {
+    matches!(
+        ended,
+        Err(AetherError::Tunnel(
+            TunnelError::ExitedBeforeValidation { .. }
+                | TunnelError::FailedBeforeValidation { .. }
+                | TunnelError::StartupTimeout { .. }
+        ))
+    )
 }
 
 const MASQUE_GATEWAY_STRIKES: u32 = 2;
@@ -380,7 +412,7 @@ pub(crate) struct Hop<'a> {
     pub(crate) h2: bool,
     pub(crate) mtu: usize,
     pub(crate) datagram: usize,
-    pub(crate) version_bait: bool,
+    pub(crate) outer: bool,
     pub(crate) startup: std::time::Duration,
     pub(crate) label: &'a str,
 }
@@ -396,7 +428,7 @@ pub(crate) async fn establish_masque(
         h2,
         mtu,
         datagram,
-        version_bait,
+        outer,
         startup,
         label,
     } = hop;
@@ -463,7 +495,11 @@ pub(crate) async fn establish_masque(
             local_ipv4: parse_local_v4(&identity.ipv4),
             quiet: false,
             max_datagram: datagram,
-            version_bait,
+            opener: if outer {
+                crate::opener::current()?
+            } else {
+                Opener::NONE
+            },
         };
         log::info!(
             "[+] [{label}] MASQUE transport: HTTP/3 (QUIC) to {peer} (inner mtu {mtu}, datagram {})",
@@ -529,7 +565,7 @@ pub(crate) async fn run_masque_tunnel(
             h2,
             mtu: masque_tunnel_mtu(),
             datagram: quic::MAX_DATAGRAM_SIZE,
-            version_bait: true,
+            outer: true,
             startup: masque_startup_timeout(),
             label: "masque",
         },
@@ -767,7 +803,7 @@ mod tests {
                                     h2,
                                     mtu,
                                     datagram,
-                                    version_bait: false,
+                                    outer: false,
                                     startup,
                                     label: "test",
                                 },
@@ -882,7 +918,7 @@ mod tests {
                     h2,
                     mtu,
                     datagram,
-                    version_bait: false,
+                    outer: false,
                     startup,
                     label: "test",
                 },

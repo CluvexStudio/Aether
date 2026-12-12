@@ -19,6 +19,7 @@ pub mod masque_h2;
 mod modes;
 pub mod netstack;
 pub mod noize;
+pub mod opener;
 pub mod prober;
 mod prompt;
 mod provision;
@@ -71,6 +72,7 @@ pub async fn run() -> Result<()> {
 pub async fn run_with(args: Vec<String>) -> Result<()> {
     let _settings = crate::settings::fresh();
     sni::forget();
+    opener::forget();
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
     }
@@ -99,6 +101,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     install_netstack_panic_guard();
     tls::check_tls_options()?;
     sni::current()?;
+    opener::current()?;
     account::check_api_settings()?;
     upstream::check_setting()?;
     account::forget_api_ech();

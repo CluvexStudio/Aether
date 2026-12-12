@@ -9,8 +9,8 @@ use super::{
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::mim_endpoints_from_env;
 use crate::modes::masque::{
-    establish_masque, hunt_masque_peer, masque_reconnect_delay, masque_startup_timeout, Hop,
-    MasqueHop,
+    establish_masque, hunt_masque_peer, masque_reconnect_delay, masque_startup_timeout,
+    reconsider_opener, Hop, MasqueHop,
 };
 use crate::prompt::{select_ip_version, select_scan_mode_str, MIM_MANUAL_TIP};
 use crate::relay::{join_outcome, spawn_tcp_forwarder, spawn_udp_forwarder, TaskGuard};
@@ -170,7 +170,7 @@ async fn run_masque_in_masque(
             h2,
             mtu: outer_mtu,
             datagram: quic::MAX_DATAGRAM_SIZE,
-            version_bait: true,
+            outer: true,
             startup: masque_startup_timeout(),
             label: "outer",
         },
@@ -211,7 +211,7 @@ async fn run_masque_in_masque(
                 h2,
                 mtu: inner_mtu,
                 datagram: inner_datagram,
-                version_bait: false,
+                outer: false,
                 startup: mim_inner_startup(),
                 label: "inner",
             },
@@ -298,6 +298,7 @@ pub(crate) async fn run_mim(
                         "[-] outer edge {peer} failed {consecutive_fails} times in a row; rescanning"
                     );
                     crate::sni::forget();
+                    crate::opener::forget();
                 }
             }
             if pinned.inner.is_none() {
@@ -351,7 +352,7 @@ pub(crate) async fn run_mim(
         outer_peer = Some(outer);
 
         let started = Instant::now();
-        match run_masque_in_masque(
+        let ended = run_masque_in_masque(
             &primary,
             &secondary,
             outer,
@@ -359,8 +360,11 @@ pub(crate) async fn run_mim(
             tls::session_ech(),
             &listeners,
         )
-        .await
-        {
+        .await;
+        if pinned.outer.is_some() {
+            reconsider_opener(&ended, started.elapsed());
+        }
+        match ended {
             Ok(()) => log::warn!("[-] masque-in-masque tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] masque-in-masque tunnel ended: {e}; reconnecting"),
         }
