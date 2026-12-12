@@ -152,6 +152,7 @@ pub(crate) fn build_ipv4_udp(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    let payload = &payload[..payload.len().min((u16::MAX as usize) - 28)];
     let udp_len = (8 + payload.len()) as u16;
     let total_len = 20 + udp_len;
     let mut pkt = vec![0u8; total_len as usize];
@@ -297,7 +298,7 @@ async fn open_ephemeral_region_proxy(
     let mut tasks = crate::relay::TaskGuard::new();
     let mut outer_ctrl: Option<mpsc::Sender<Control>> = None;
     let psi_upstream = if let Some(existing) = crate::upstream::configured() {
-        Some(existing.url())
+        Some(existing.psiphon_url())
     } else {
         // Open a brief outer MASQUE H3 tunnel so Psiphon can reach its foreign region past ISP DPI.
         let (chans, internals) = quic::channels();
@@ -1071,8 +1072,19 @@ async fn run_with_bootstrap(
 
     let mut pending_outbound: VecDeque<Vec<u8>> = VecDeque::new();
     let mut pending_inbound: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
-    keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let keepalive_secs = crate::settings::var("AETHER_QUIC_KEEPALIVE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(5, 300))
+        .unwrap_or(15);
+    let next_keepalive_delay = |base_secs: u64| -> Duration {
+        let base_ms = base_secs.saturating_mul(1000).max(1000);
+        let spread = (base_ms / 4).max(250);
+        let lo = base_ms.saturating_sub(spread);
+        let hi = base_ms.saturating_add(spread);
+        Duration::from_millis(rand::rng().random_range(lo..=hi))
+    };
+    let mut next_keepalive = tokio::time::Instant::now() + next_keepalive_delay(keepalive_secs);
     let mut ctrl_open = true;
     let mut outbound_open = true;
 
@@ -1085,7 +1097,8 @@ async fn run_with_bootstrap(
         };
 
         tokio::select! {
-            _ = keepalive_interval.tick() => {
+            _ = tokio::time::sleep_until(next_keepalive) => {
+                next_keepalive = tokio::time::Instant::now() + next_keepalive_delay(keepalive_secs);
                 if conn.is_established() {
                     let _ = conn.send_ack_eliciting();
                 }
