@@ -41,6 +41,11 @@ pub struct AetherProfile {
     pub stats: Option<bool>,
     pub stats_secs: Option<u64>,
     pub log_level: Option<String>,
+    pub log_format: Option<String>,
+    pub log_file: Option<String>,
+    pub log_max_mb: Option<u64>,
+    pub log_max_files: Option<u64>,
+    pub log_redact: Option<String>,
     pub api_listen: Option<String>,
     pub api_token: Option<String>,
     pub routes_file: Option<String>,
@@ -52,18 +57,25 @@ pub struct AetherProfile {
 }
 
 const ALLOWED_EXTRA_KEYS: &[&str] = &[
+    "AETHER_API_CA_FILE",
     "AETHER_AUTO",
     "AETHER_DNS_FAKEIP",
     "AETHER_DNS_STRATEGY",
     "AETHER_ECH_DNS",
     "AETHER_ECH_DOMAIN",
     "AETHER_ENABLE_ECH_GREASE",
+    "AETHER_EPHEMERAL",
     "AETHER_EXIT_LOC",
     "AETHER_EXIT_LOC_SECS",
     "AETHER_H2_POOL",
     "AETHER_HEALTH_PROBE_DNS",
     "AETHER_HEALTH_PROBE_FAILS",
     "AETHER_HEALTH_PROBE_SECS",
+    "AETHER_LOG_FILE",
+    "AETHER_LOG_FORMAT",
+    "AETHER_LOG_MAX_FILES",
+    "AETHER_LOG_MAX_MB",
+    "AETHER_LOG_REDACT",
     "AETHER_MASQUE_H2_FRAGMENT",
     "AETHER_MASQUE_H2_FRAGMENT_DELAY",
     "AETHER_MASQUE_H2_FRAGMENT_MODE",
@@ -90,26 +102,33 @@ const ALLOWED_EXTRA_KEYS: &[&str] = &[
     "AETHER_QUIC_OOB_H2",
     "AETHER_QUIC_OOO_INIT",
     "AETHER_QUIC_PRIMER",
+    "AETHER_QUIC_RECV_MTU",
     "AETHER_QUIC_V2",
     "AETHER_ROUTE_PROXY",
+    "AETHER_SCAN_MAX_BYTES",
     "AETHER_SNIFF",
     "AETHER_TCP_CONNECT_SECS",
     "AETHER_TCP_KEEPALIVE_SECS",
+    "AETHER_TCP_OOB",
     "AETHER_TLS_CHROME_PQ",
     "AETHER_TLS_PROFILE",
+    "AETHER_TUN_BLOCK_IPV6",
     "AETHER_UDP_IDLE_SECS",
     "AETHER_WG_ENDPOINT_COOLDOWN_SECS",
     "AETHER_WG_MTU",
+    "AETHER_WG_PORTS",
     "AETHER_WG_STALE_SECS",
 ];
 
 // Never let a profile reload overwrite startup-bound security or listener flags.
 const RELOAD_PROTECTED_KEYS: &[&str] = &[
     "AETHER_ALLOW_FROM",
+    "AETHER_API_CA_FILE",
     "AETHER_API_LISTEN",
     "AETHER_API_TOKEN",
     "AETHER_HTTP_PROXY",
     "AETHER_INSECURE",
+    "AETHER_LOG_FILE",
     "AETHER_PROXY_AUTH",
     "AETHER_SOCKS",
     "AETHER_TLS_VERIFY",
@@ -174,6 +193,15 @@ impl AetherProfile {
             pairs.push(("AETHER_STATS_SECS".to_string(), secs.to_string()));
         }
         push_opt(&mut pairs, "AETHER_LOG_LEVEL", &self.log_level);
+        push_opt(&mut pairs, "AETHER_LOG_FORMAT", &self.log_format);
+        push_opt(&mut pairs, "AETHER_LOG_FILE", &self.log_file);
+        if let Some(mb) = self.log_max_mb {
+            pairs.push(("AETHER_LOG_MAX_MB".to_string(), mb.to_string()));
+        }
+        if let Some(files) = self.log_max_files {
+            pairs.push(("AETHER_LOG_MAX_FILES".to_string(), files.to_string()));
+        }
+        push_opt(&mut pairs, "AETHER_LOG_REDACT", &self.log_redact);
         push_opt(&mut pairs, "AETHER_API_LISTEN", &self.api_listen);
         push_opt(&mut pairs, "AETHER_API_TOKEN", &self.api_token);
         push_opt(&mut pairs, "AETHER_ROUTES_FILE", &self.routes_file);
