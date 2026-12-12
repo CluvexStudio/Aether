@@ -1089,7 +1089,7 @@ pub async fn run_only(
     log::info!("[+] psiphon is ready; {listen} leaves through psiphon");
     announce(running.socks, "psiphon");
 
-    relay_to(running, listen, listener, http).await
+    relay_to(running, listen, listener, http, crate::socks::Count::Here).await
 }
 
 pub async fn run_chain(through: SocketAddr, state: PathBuf) -> Result<()> {
@@ -1119,7 +1119,14 @@ pub async fn run_chain(through: SocketAddr, state: PathBuf) -> Result<()> {
     log::info!("[+] psiphon is ready; {listen} leaves through psiphon, carried by the tunnel");
     announce(running.socks, "psiphon through the tunnel");
 
-    relay_to(running, listen, socks_listener, http).await
+    relay_to(
+        running,
+        listen,
+        socks_listener,
+        http,
+        crate::socks::Count::FurtherOn,
+    )
+    .await
 }
 
 /// Binds Psiphon's http proxy when one is asked for, with --psiphon-http, to be held for it: the
@@ -1143,14 +1150,48 @@ async fn relay_to(
     listen: SocketAddr,
     socks_listener: tokio::net::TcpListener,
     http: Option<(SocketAddr, tokio::net::TcpListener)>,
+    count: crate::socks::Count,
 ) -> Result<()> {
-    let socks_relay = crate::socks::forward(socks_listener, "psiphon socks5", running.socks);
+    let routed = crate::socks::routes_given();
+    let through = crate::upstream::Upstream::parse(&format!("socks5://{}", running.socks))?;
+    let connector = move |host: String, port: u16| {
+        let through = through.clone();
+        async move {
+            through
+                .connect_host(&host, port)
+                .await
+                .map_err(std::io::Error::other)
+        }
+    };
+    let behind_socks = running.socks;
+    let http_connector = connector.clone();
+    let socks_relay = async move {
+        if routed {
+            crate::socks::serve_connector(socks_listener, "psiphon socks5", true, count, connector)
+                .await
+        } else {
+            crate::socks::forward(socks_listener, "psiphon socks5", behind_socks, count).await
+        }
+    };
     let behind_http = running.http;
     let http_relay = async {
         match (http, behind_http) {
+            (Some((address, listener)), _) if routed => {
+                if let Err(e) = crate::socks::serve_http_connector(
+                    listener,
+                    "psiphon http proxy",
+                    count,
+                    http_connector,
+                )
+                .await
+                {
+                    log::error!("[-] psiphon's http proxy on {address} stopped: {e}");
+                }
+            }
             (Some((address, listener)), Some(behind)) if behind.port() != 0 => {
                 log::info!("[+] psiphon http proxy on {address}");
-                if let Err(e) = crate::socks::forward(listener, "psiphon http proxy", behind).await
+                if let Err(e) =
+                    crate::socks::forward(listener, "psiphon http proxy", behind, count).await
                 {
                     log::error!("[-] psiphon's http proxy on {address} stopped: {e}");
                 }

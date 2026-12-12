@@ -848,6 +848,7 @@ mod with_tor {
         http: Option<TcpListener>,
         client: Client,
         kind: &'static str,
+        rules: bool,
     ) -> Result<()> {
         let connector = move |host: String, port: u16| {
             let client = client.clone();
@@ -871,6 +872,7 @@ mod with_tor {
                 if let Err(e) = crate::socks::serve_http_connector(
                     http_listener,
                     "tor http proxy",
+                    crate::socks::Count::Here,
                     http_connector,
                 )
                 .await
@@ -882,7 +884,13 @@ mod with_tor {
         };
 
         tokio::select! {
-            outcome = crate::socks::serve_connector(listener, kind, connector) => outcome,
+            outcome = crate::socks::serve_connector(
+                listener,
+                kind,
+                rules,
+                crate::socks::Count::Here,
+                connector,
+            ) => outcome,
             never = http_proxy => match never {},
         }
     }
@@ -938,7 +946,7 @@ mod with_tor {
         log::info!("[+] tor is ready; {listen} leaves through tor, carried by the tunnel");
         announce_exit(listen, "tor through the tunnel");
 
-        serve(listener, http, client, "tor socks5").await
+        serve(listener, http, client, "tor socks5", true).await
     }
 
     /// Tor with no tunnel underneath it, serving `listener`, which the core holds on `listen` from
@@ -956,7 +964,7 @@ mod with_tor {
         log::info!("[+] tor is ready; {listen} leaves through tor");
         announce_exit(listen, "tor");
 
-        serve(listener, http, client, "tor socks5").await
+        serve(listener, http, client, "tor socks5", true).await
     }
 
     /// Starts Tor for the tunnel to be dialled through: its socks5 address, and the handle that
@@ -979,7 +987,7 @@ mod with_tor {
         announce_exit(dialled, "tor");
 
         let serving =
-            tokio::spawn(async move { serve(listener, http, client, "tor socks5").await });
+            tokio::spawn(async move { serve(listener, http, client, "tor socks5", false).await });
 
         Ok((dialled, serving))
     }
