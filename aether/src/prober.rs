@@ -354,10 +354,10 @@ pub const MASQUE_GATEWAYS_V4: &[&str] = &[
 ];
 
 pub const MASQUE_VERIFIED_GATEWAYS: &[&str] = &[
-    "162.159.198.2",
     "162.159.199.2",
-    "162.159.198.1",
     "162.159.199.1",
+    "162.159.198.2",
+    "162.159.198.1",
 ];
 
 const MASQUE_H3_SPARES: usize = 64;

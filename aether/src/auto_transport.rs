@@ -793,11 +793,29 @@ pub(crate) async fn run(
         .await;
         let lasted = started.elapsed();
 
+        let mut loss_degraded = false;
         match ended {
             Ok(()) => log::warn!("[-] auto: MASQUE tunnel closed after {lasted:?}"),
-            Err(e) => log::warn!("[-] auto: MASQUE tunnel ended after {lasted:?}: {e}"),
+            Err(e) => {
+                let msg = e.to_string();
+                loss_degraded = is_quic_loss_degraded(&msg);
+                log::warn!("[-] auto: MASQUE tunnel ended after {lasted:?}: {msg}");
+            }
         }
 
+        if loss_degraded && profile.transport == "h3" {
+            if let Some(h2_idx) = first_h2_wave_index(&waves) {
+                log::warn!(
+                    "[-] auto: H3 tunnel degraded by sustained UDP packet loss; demoting directly to H2 wave {}",
+                    waves[h2_idx].label
+                );
+                next_wave = h2_idx;
+                active_profile = None;
+                rapid_drops = 0;
+                tokio::time::sleep(masque_reconnect_delay()).await;
+                continue;
+            }
+        }
 
         if lasted >= Duration::from_secs(HEALTHY_TUNNEL_SECS) {
             rapid_drops = 0;
@@ -814,6 +832,14 @@ pub(crate) async fn run(
 
         tokio::time::sleep(masque_reconnect_delay()).await;
     }
+}
+
+fn is_quic_loss_degraded(err: &str) -> bool {
+    err.contains("quic degraded: sustained packet loss")
+}
+
+fn first_h2_wave_index(waves: &[StrategyWave]) -> Option<usize> {
+    waves.iter().position(|w| w.transport == "h2")
 }
 
 #[cfg(test)]
@@ -1104,11 +1130,29 @@ mod tests {
     #[test]
     fn candidate_peers_leads_with_verified_anchors_and_appends_fallback_gateways() {
         let peers = candidate_peers("v4", &[4443, 8095], None);
-        assert_eq!(peers[0], "162.159.198.2:4443".parse().unwrap());
-        assert_eq!(peers[3], "162.159.199.1:4443".parse().unwrap());
-        assert_eq!(peers[4], "162.159.198.2:8095".parse().unwrap());
+        assert_eq!(peers[0], "162.159.199.2:4443".parse().unwrap());
+        assert_eq!(peers[1], "162.159.199.1:4443".parse().unwrap());
+        assert_eq!(peers[2], "162.159.198.2:4443".parse().unwrap());
+        assert_eq!(peers[3], "162.159.198.1:4443".parse().unwrap());
+        assert_eq!(peers[4], "162.159.199.2:8095".parse().unwrap());
         assert_eq!(peers.len(), 8 + AUTO_FALLBACK_V4_EXTRA);
         let unique: std::collections::HashSet<SocketAddr> = peers.iter().copied().collect();
         assert_eq!(unique.len(), peers.len());
+    }
+
+    #[test]
+    fn quic_loss_demotion_jumps_directly_to_first_h2_wave() {
+        assert!(is_quic_loss_degraded(
+            "masque: quic degraded: sustained packet loss (47%)"
+        ));
+        assert!(!is_quic_loss_degraded("masque: idle timeout"));
+
+        let waves = build_waves(TransportPreference::Any, None, None);
+        let h2_idx = first_h2_wave_index(&waves).expect("Any mode must include H2 waves");
+        assert_eq!(waves[h2_idx].transport, "h2");
+        assert_eq!(waves[h2_idx].label, "h2-dedicated-clean");
+
+        let h3_only = build_waves(TransportPreference::H3Only, None, None);
+        assert_eq!(first_h2_wave_index(&h3_only), None);
     }
 }
