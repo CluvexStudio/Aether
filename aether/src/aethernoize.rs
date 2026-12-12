@@ -122,7 +122,9 @@ impl AetherNoizeConfig {
     }
 
     pub fn gfw() -> Self {
-        Self::dtls()
+        // Empirical DPI testing showed DTLS 1.2 (16 fe fd) is actively blocked on some networks;
+        // RFC STUN Binding Request is used as the strict-DPI profile instead.
+        Self::stun()
     }
 
     /// RFC 9000/9001 QUIC v1 Initial (1200B) with AEAD-protected TLS 1.3 ClientHello + SNI + 7 pads.
@@ -192,7 +194,13 @@ pub fn from_profile(name: &str) -> AetherNoizeConfig {
         "light" => AetherNoizeConfig::light(),
         "ikev2" | "firewall" | "balanced" => AetherNoizeConfig::ikev2(),
         "aggressive" | "heavy" | "ikev2-grp14" => AetherNoizeConfig::aggressive(),
-        "dtls" | "gfw" | "webrtc" => AetherNoizeConfig::dtls(),
+        "gfw" => AetherNoizeConfig::gfw(),
+        "dtls" | "webrtc" => {
+            log::warn!(
+                "[!] --noize dtls emits DTLS 1.2 (16 fe fd), which some ISP DPIs actively block; prefer 'stun', 'gfw', or 'ikev2' if handshakes stall"
+            );
+            AetherNoizeConfig::dtls()
+        }
         "quic" | "h3" => AetherNoizeConfig::quic(),
         "stun" => AetherNoizeConfig::stun(),
         "dns" => AetherNoizeConfig::dns(),
@@ -818,7 +826,7 @@ mod tests {
         assert_eq!(from_profile("light").protocol, DecoyProtocol::IkeV2X25519);
         assert!(!from_profile("light").keepalive_decoy);
         assert_eq!(from_profile("aggressive").protocol, DecoyProtocol::IkeV2Group14);
-        assert_eq!(from_profile("  GFW  ").protocol, DecoyProtocol::Dtls12);
+        assert_eq!(from_profile("  GFW  ").protocol, DecoyProtocol::Stun);
         assert_eq!(from_profile("dtls").protocol, DecoyProtocol::Dtls12);
         assert_eq!(from_profile("quic").protocol, DecoyProtocol::QuicInitial);
         assert_eq!(from_profile("stun").protocol, DecoyProtocol::Stun);
