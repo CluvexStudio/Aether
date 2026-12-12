@@ -433,6 +433,12 @@ aether --route-block ads.example.com,port:25 --route-direct private,bank.ir
 | `port:25`, `port:3000-3010` | a port or a range |
 | `private` | LAN, loopback and CGNAT space |
 
+A name may carry its trailing root dot (`ads.example.com.`); it means the same
+name. A `regexp:` entry owns the rest of its line (or `;` segment), because
+commas are ordinary regexp syntax, as in `{2,4}` or a literal comma. Put each
+regexp on a line of its own; the other entries may still share a
+comma-separated line.
+
 Long lists belong in a file:
 
 ```ini

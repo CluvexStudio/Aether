@@ -2931,12 +2931,24 @@ pub fn parse_request_line(line: &str) -> Option<HttpRequestLine> {
         });
     }
 
-    let without_scheme = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("HTTP://"))?;
-    let (authority_part, path) = match without_scheme.find('/') {
-        Some(index) => (&without_scheme[..index], &without_scheme[index..]),
-        None => (without_scheme, "/"),
+    let scheme_is_http = target
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
+    let without_scheme = target.get(7..).filter(|_| scheme_is_http)?;
+
+    // Absolute-form carries an absolute URI, so the authority ends at the path, query or
+    // fragment (RFC 9112, 3.2.2). A URI with only a query still has an empty path, which the
+    // origin-form rewrite writes as "/".
+    let (authority_part, path) = match without_scheme.find(['/', '?', '#']) {
+        Some(index) if without_scheme.as_bytes()[index] == b'/' => (
+            &without_scheme[..index],
+            without_scheme[index..].to_string(),
+        ),
+        Some(index) => (
+            &without_scheme[..index],
+            format!("/{}", &without_scheme[index..]),
+        ),
+        None => (without_scheme, "/".to_string()),
     };
     let (authority, port) = parse_authority(authority_part, 80)?;
 
