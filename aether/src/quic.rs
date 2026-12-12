@@ -1422,20 +1422,6 @@ async fn send_pre_handshake_evasion(
     }
 }
 
-async fn send_migration_primer(sock: &UdpSocket, target: SocketAddr, primer: QuicPrimer) {
-    match primer {
-        QuicPrimer::Off => {}
-        QuicPrimer::ZeroRtt => {
-            let pkt = build_zero_rtt_primer();
-            send_datagram_raw(sock, target, &pkt).await;
-        }
-        QuicPrimer::Stun | QuicPrimer::V2Bait | QuicPrimer::Polymorphic => {
-            let pkt = build_stun_primer();
-            send_datagram_raw(sock, target, &pkt).await;
-        }
-    }
-}
-
 fn quic_varint2(value: u64) -> [u8; 2] {
     (((value & 0x3fff) as u16) | 0x4000).to_be_bytes()
 }
@@ -1730,15 +1716,28 @@ struct OutboundFairQueue {
     flows: HashMap<u64, VecDeque<Vec<u8>>>,
     active: VecDeque<u64>,
     bulk_len: usize,
+    max_hi: usize,
+    max_bulk: usize,
 }
 
 impl OutboundFairQueue {
     fn new() -> Self {
+        Self::for_tier(crate::sysprofile::tuning().tier)
+    }
+
+    fn for_tier(tier: crate::sysprofile::Tier) -> Self {
+        let (max_hi, max_bulk) = match tier {
+            crate::sysprofile::Tier::Low => (256, 1024),
+            crate::sysprofile::Tier::Medium => (512, 4096),
+            crate::sysprofile::Tier::High => (MAX_PENDING_INBOUND, MAX_PENDING_OUTBOUND),
+        };
         Self {
             hi: VecDeque::new(),
             flows: HashMap::new(),
             active: VecDeque::new(),
             bulk_len: 0,
+            max_hi,
+            max_bulk,
         }
     }
 
@@ -1756,13 +1755,13 @@ impl OutboundFairQueue {
 
     fn push(&mut self, pkt: Vec<u8>) -> bool {
         if is_priority_ip_packet(&pkt) {
-            if self.hi.len() < MAX_PENDING_INBOUND {
+            if self.hi.len() < self.max_hi {
                 self.hi.push_back(pkt);
                 return true;
             }
             return false;
         }
-        if self.bulk_len >= MAX_PENDING_OUTBOUND {
+        if self.bulk_len >= self.max_bulk {
             return false;
         }
         let key = ip_flow_key(&pkt);
@@ -2157,6 +2156,7 @@ pub async fn run(
                         logical_local,
                         primer,
                         cfg.opener,
+                        &cfg.noize,
                         cfg.local_ipv4,
                         req_stream,
                         datagram,
@@ -2303,6 +2303,7 @@ pub async fn run(
                             logical_local,
                             primer,
                             cfg.opener,
+                            &cfg.noize,
                             cfg.local_ipv4,
                             req_stream,
                             datagram,
@@ -3107,6 +3108,7 @@ async fn do_migrate(
     logical_local: SocketAddr,
     primer: QuicPrimer,
     opener: Opener,
+    noize_cfg: &NoizeConfig,
     local_v4: Ipv4Addr,
     req_stream: Option<u64>,
     datagram: usize,
@@ -3124,11 +3126,17 @@ async fn do_migrate(
     let new_detour = crate::upstream::attach_detour(&new_sock, peer).await?;
     let new_local = new_sock.local_addr()?;
     let target = crate::upstream::relay_target(new_local, peer);
-    if primer_explicitly_configured() {
-        send_migration_primer(&new_sock, target, primer).await;
-    } else {
-        opener.send(&new_sock, target, QUIC_V2_BAIT_WAIT, 1).await;
-    }
+    send_pre_handshake_evasion(
+        &new_sock,
+        target,
+        peer,
+        primer,
+        opener,
+        noize_cfg,
+        QUIC_V2_BAIT_WAIT,
+        1,
+    )
+    .await;
     let new_sock = Arc::new(new_sock);
 
     let new_gen = *next_gen;
