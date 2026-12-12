@@ -1227,36 +1227,6 @@ fn pad_client_initial(buf: &mut [u8], written: usize, budget: usize) -> usize {
     written + extra
 }
 
-const QUIC_SESSION_CACHE_MAX: usize = 16;
-
-type QuicSessionMap = HashMap<(String, bool), Vec<u8>>;
-
-fn quic_session_cache() -> &'static parking_lot::Mutex<QuicSessionMap> {
-    static CACHE: std::sync::OnceLock<parking_lot::Mutex<QuicSessionMap>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
-}
-
-fn load_quic_session(sni: &str, ech: bool) -> Option<Vec<u8>> {
-    quic_session_cache()
-        .lock()
-        .get(&(sni.to_string(), ech))
-        .cloned()
-}
-
-fn store_quic_session(sni: &str, ech: bool, ticket: &[u8]) {
-    if ticket.is_empty() || ticket.len() > 16 * 1024 {
-        return;
-    }
-    let mut guard = quic_session_cache().lock();
-    if guard.len() >= QUIC_SESSION_CACHE_MAX && !guard.contains_key(&(sni.to_string(), ech)) {
-        if let Some(oldest) = guard.keys().next().cloned() {
-            guard.remove(&oldest);
-        }
-    }
-    guard.insert((sni.to_string(), ech), ticket.to_vec());
-}
-
 /// A QUIC connection to `peer`, named `sni` in its ClientHello, ready for its first packet: on it
 /// what the fingerprint sets on each connection (see `tls::prepare_quic`), and the ECH key `ech`
 /// when there is one. A key that cannot be set fails the connection.
@@ -1274,17 +1244,8 @@ fn connect(
     if let Some(ech) = ech {
         tls::inject_ech(&mut conn, ech)?;
     }
-    if !peer.ip().is_loopback() && tls::Fingerprint::configured().session_ticket {
-        if let Some(ticket) = load_quic_session(sni, ech.is_some()) {
-            match conn.set_session(&ticket) {
-                Ok(()) => log::debug!(
-                    "[quic] offering cached tls session ticket ({} bytes)",
-                    ticket.len()
-                ),
-                Err(e) => log::debug!("[quic] set_session rejected cached ticket: {e}"),
-            }
-        }
-    }
+    // Never call conn.set_session() on MASQUE QUIC: Cloudflare mTLS edges always return
+    // resumed=false, and re-offering a ~1.3 KB ticket bloats PQ ClientHello to 3 Initial packets.
     Ok(conn)
 }
 
@@ -1398,8 +1359,39 @@ async fn send_primer(
     }
 }
 
+fn opener_explicitly_configured() -> bool {
+    crate::settings::var("AETHER_OPENER")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreHandshakeStrategy {
+    Primer(QuicPrimer),
+    Noize,
+    Opener,
+    None,
+}
+
+fn select_pre_handshake_strategy(
+    primer_explicit: bool,
+    primer: QuicPrimer,
+    noize_enabled: bool,
+    opener_explicit: bool,
+) -> PreHandshakeStrategy {
+    if primer_explicit && primer != QuicPrimer::Off {
+        PreHandshakeStrategy::Primer(primer)
+    } else if noize_enabled {
+        PreHandshakeStrategy::Noize
+    } else if !primer_explicit || opener_explicit {
+        PreHandshakeStrategy::Opener
+    } else {
+        PreHandshakeStrategy::None
+    }
+}
+
 /// Coordinated pre-handshake obfuscation pipeline: avoids emitting conflicting double openers
-/// when both `--noize` and default `--quic-primer` are active.
+/// while letting an explicit `--opener` run even when `--quic-primer off` is also set.
 #[allow(clippy::too_many_arguments)]
 async fn send_pre_handshake_evasion(
     sock: &UdpSocket,
@@ -1411,16 +1403,22 @@ async fn send_pre_handshake_evasion(
     v2_wait: Duration,
     v2_tries: usize,
 ) {
-    if primer_explicitly_configured() {
-        if primer == QuicPrimer::Off {
-            noize::pre_handshake(sock, peer, noize_cfg).await;
-        } else {
-            send_primer(sock, target, primer, v2_wait, v2_tries).await;
+    match select_pre_handshake_strategy(
+        primer_explicitly_configured(),
+        primer,
+        noize_cfg.is_enabled(),
+        opener_explicitly_configured(),
+    ) {
+        PreHandshakeStrategy::Primer(active) => {
+            send_primer(sock, target, active, v2_wait, v2_tries).await;
         }
-    } else if noize_cfg.is_enabled() {
-        noize::pre_handshake(sock, peer, noize_cfg).await;
-    } else {
-        opener.send(sock, target, v2_wait, v2_tries).await;
+        PreHandshakeStrategy::Noize => {
+            noize::pre_handshake(sock, peer, noize_cfg).await;
+        }
+        PreHandshakeStrategy::Opener => {
+            opener.send(sock, target, v2_wait, v2_tries).await;
+        }
+        PreHandshakeStrategy::None => {}
     }
 }
 
@@ -1923,6 +1921,66 @@ fn drain_pending_inbound(
     false
 }
 
+const DEFAULT_QUIC_MAX_LOSS_PCT: u8 = 25;
+const LOSS_GUARD_MIN_PACKETS: usize = 40;
+const LOSS_GUARD_SEVERE_PACKETS: usize = 80;
+
+#[derive(Debug, Clone)]
+struct LossGuard {
+    prev_sent: usize,
+    prev_lost: usize,
+    high_loss_windows: u8,
+    max_loss_pct: u8,
+}
+
+impl LossGuard {
+    fn new(max_loss_pct: u8) -> Self {
+        Self {
+            prev_sent: 0,
+            prev_lost: 0,
+            high_loss_windows: 0,
+            max_loss_pct: max_loss_pct.min(90),
+        }
+    }
+
+    fn from_env() -> Self {
+        let pct = crate::settings::var("AETHER_QUIC_MAX_LOSS_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(DEFAULT_QUIC_MAX_LOSS_PCT);
+        Self::new(pct)
+    }
+
+    fn observe(&mut self, sent: usize, lost: usize) -> Option<(u8, usize, usize)> {
+        if self.max_loss_pct == 0 {
+            return None;
+        }
+        let dsent = sent.saturating_sub(self.prev_sent);
+        if dsent < LOSS_GUARD_MIN_PACKETS {
+            return None;
+        }
+        let dlost = lost.saturating_sub(self.prev_lost).min(dsent);
+        self.prev_sent = sent;
+        self.prev_lost = lost;
+        let pct = ((dlost.saturating_mul(100)) / dsent).min(100) as u8;
+        let severe_threshold = self.max_loss_pct.saturating_add(10).min(95);
+        if dsent >= LOSS_GUARD_SEVERE_PACKETS && pct >= severe_threshold {
+            self.high_loss_windows = 0;
+            return Some((pct, dlost, dsent));
+        }
+        if pct >= self.max_loss_pct {
+            self.high_loss_windows = self.high_loss_windows.saturating_add(1);
+            if self.high_loss_windows >= 2 {
+                self.high_loss_windows = 0;
+                return Some((pct, dlost, dsent));
+            }
+        } else {
+            self.high_loss_windows = 0;
+        }
+        None
+    }
+}
+
 pub async fn run(
     cfg: TunnelConfig,
     mut internals: Internals,
@@ -2009,11 +2067,21 @@ pub async fn run(
     let mut capsules = CapsuleParser::new();
     let mut established_ever = false;
     let mut ech_retried = false;
-    let mut session_cached = false;
 
     let mut h3_body_buf = vec![0u8; 65535];
     let mut enc_buf = Vec::with_capacity(datagram);
-    let mut tx_pacer = PacedTx::new(datagram, cfg.opener);
+    let kept_opener = match select_pre_handshake_strategy(
+        primer_explicitly_configured(),
+        primer,
+        cfg.noize.is_enabled(),
+        opener_explicitly_configured(),
+    ) {
+        PreHandshakeStrategy::Opener => cfg.opener,
+        PreHandshakeStrategy::Primer(_)
+        | PreHandshakeStrategy::Noize
+        | PreHandshakeStrategy::None => Opener::NONE,
+    };
+    let mut tx_pacer = PacedTx::new(datagram, kept_opener);
     let mut last_ptb_at: Option<Instant> = None;
     let mut outbound_fq = OutboundFairQueue::new();
     let mut pending_inbound: VecDeque<Vec<u8>> = VecDeque::new();
@@ -2040,6 +2108,7 @@ pub async fn run(
     let migrate_every = configured_migrate_interval();
     let mut next_migrate = migrate_every.map(next_migrate_at);
     let mut last_migrate_periodic = false;
+    let mut loss_guard = LossGuard::from_env();
 
     loop {
         if !active_gen_confirmed {
@@ -2156,9 +2225,10 @@ pub async fn run(
                             log::debug!("keepalive ping failed: {e}");
                         }
                     }
-                    if log::log_enabled!(log::Level::Debug) {
-                        let st = conn.stats();
-                        if let Some(ps) = conn.path_stats().next() {
+                    let st = conn.stats();
+                    let path_stat = conn.path_stats().next();
+                    if let Some(ps) = path_stat {
+                        if log::log_enabled!(log::Level::Debug) {
                             log::debug!(
                                 "[quic] telemetry rtt={}ms min_rtt={}ms cwnd={}KB pmtu={} rate={:.1}Mbps sent={} recv={} lost={} retrans={} dgram_q={} hi_q={} lo_q={} aqm_drop={}",
                                 ps.rtt.as_millis(),
@@ -2175,6 +2245,20 @@ pub async fn run(
                                 outbound_fq.bulk_len(),
                                 bulk_aqm_drops
                             );
+                        }
+                    }
+                    if ready_fired && !peer.ip().is_loopback() {
+                        if let Some((pct, dlost, dsent)) = loss_guard.observe(st.sent, st.lost) {
+                            log::warn!(
+                                "[-] [quic] sustained UDP packet loss {pct}% ({dlost}/{dsent} packets) on {peer}; closing H3 to allow fallback"
+                            );
+                            let _ = conn.close(true, 0x00, b"high-loss");
+                            let _ = tx_pacer
+                                .flush(&mut conn, &active_sock, active_local, active_gen)
+                                .await;
+                            return Err(AetherError::Masque(format!(
+                                "quic degraded: sustained packet loss {pct}% ({dlost}/{dsent} packets)"
+                            )));
                         }
                     }
                 }
@@ -2310,18 +2394,6 @@ pub async fn run(
                     let _ = conn.close(true, 0x00, b"eof");
                     break;
                 }
-            }
-        }
-
-        if conn.is_established() && !session_cached && !peer.ip().is_loopback() {
-            if let Some(ticket) = conn.session() {
-                store_quic_session(&cfg.sni, current_ech.is_some(), ticket);
-                session_cached = true;
-                log::debug!(
-                    "[quic] cached tls session ticket ({} bytes, resumed={})",
-                    ticket.len(),
-                    conn.is_resumed()
-                );
             }
         }
 
@@ -3199,7 +3271,6 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let mut last_probe = Instant::now();
     let mut dgram_buf = vec![0u8; 65535];
     let mut probe_successes: u32 = 0;
-    let mut session_cached = false;
 
     let start = Instant::now();
     let deadline = start + p.timeout;
@@ -3257,18 +3328,6 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
             }
             _ = tokio::time::sleep(wait) => {
                 conn.on_timeout();
-            }
-        }
-
-        if conn.is_established() && !session_cached && !p.peer.ip().is_loopback() {
-            if let Some(ticket) = conn.session() {
-                store_quic_session(&p.sni, p.ech_config_list.is_some(), ticket);
-                session_cached = true;
-                log::debug!(
-                    "[quic] cached tls session ticket ({} bytes, resumed={})",
-                    ticket.len(),
-                    conn.is_resumed()
-                );
             }
         }
 
@@ -3343,15 +3402,6 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
                             if let Ok(Some(_)) = masque::decode_ip_datagram(&dgram_buf[..n], sid) {
                                 probe_successes += 1;
                                 if probe_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
-                                    if !session_cached && !p.peer.ip().is_loopback() {
-                                        if let Some(ticket) = conn.session() {
-                                            store_quic_session(
-                                                &p.sni,
-                                                p.ech_config_list.is_some(),
-                                                ticket,
-                                            );
-                                        }
-                                    }
                                     let rtt = conn
                                         .path_stats()
                                         .next()
@@ -5397,28 +5447,35 @@ mod quic_datapath_tests {
     }
 
     #[test]
-    fn quic_session_cache_stores_filters_and_bounds_entries() {
-        let sni = "unit-test-quic-session.example";
-        store_quic_session(sni, false, &[]);
-        assert!(load_quic_session(sni, false).is_none());
-        store_quic_session(sni, false, &vec![0x5a; 16 * 1024 + 1]);
-        assert!(load_quic_session(sni, false).is_none());
-
-        store_quic_session(sni, false, &[1, 2, 3, 4]);
-        store_quic_session(sni, true, &[5, 6, 7]);
+    fn pre_handshake_strategy_and_loss_guard_cover_all_branches() {
         assert_eq!(
-            load_quic_session(sni, false).as_deref(),
-            Some(&[1, 2, 3, 4][..])
+            select_pre_handshake_strategy(true, QuicPrimer::Off, false, false),
+            PreHandshakeStrategy::None
         );
         assert_eq!(
-            load_quic_session(sni, true).as_deref(),
-            Some(&[5, 6, 7][..])
+            select_pre_handshake_strategy(true, QuicPrimer::Off, false, true),
+            PreHandshakeStrategy::Opener
+        );
+        assert_eq!(
+            select_pre_handshake_strategy(true, QuicPrimer::Off, true, true),
+            PreHandshakeStrategy::Noize
+        );
+        assert_eq!(
+            select_pre_handshake_strategy(true, QuicPrimer::Stun, true, true),
+            PreHandshakeStrategy::Primer(QuicPrimer::Stun)
+        );
+        assert_eq!(
+            select_pre_handshake_strategy(false, QuicPrimer::Stun, false, false),
+            PreHandshakeStrategy::Opener
         );
 
-        for i in 0..(QUIC_SESSION_CACHE_MAX + 4) {
-            store_quic_session(&format!("bound-{i}.example"), false, &[i as u8, 9]);
-        }
-        assert!(quic_session_cache().lock().len() <= QUIC_SESSION_CACHE_MAX);
+        let mut g = LossGuard::new(25);
+        assert_eq!(g.observe(20, 15), None);
+        assert_eq!(g.observe(100, 10), None);
+        assert_eq!(g.observe(150, 24), None);
+        assert_eq!(g.observe(200, 39), Some((30, 15, 50)));
+        assert_eq!(g.observe(300, 82), Some((43, 43, 100)));
+        assert_eq!(LossGuard::new(0).observe(500, 450), None);
     }
 
     #[tokio::test]
