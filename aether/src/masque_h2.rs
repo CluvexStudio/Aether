@@ -109,6 +109,12 @@ fn log_or_debug(quiet: bool, msg: String) {
 
 const DATA_PROBE_RESEND: Duration = Duration::from_millis(700);
 
+fn data_probe(local: Ipv4Addr) -> Bytes {
+    Bytes::from(masque::encode_datagram_capsule(
+        &masque::build_dns_probe_packet(local),
+    ))
+}
+
 fn h2_keepalive_interval() -> Duration {
     let secs = crate::settings::var("AETHER_MASQUE_H2_KEEPALIVE_SECS")
         .ok()
@@ -304,9 +310,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
 
         let mut recv_body = response.into_body();
         let mut capsules = CapsuleParser::new();
-        let probe = masque::build_dns_probe_packet(cfg.local_ipv4);
-        let framed = masque::encode_datagram_capsule(&probe);
-        send_capsule(&mut send_stream, Bytes::from(framed)).await?;
+        send_capsule(&mut send_stream, data_probe(cfg.local_ipv4)).await?;
 
         let mut probe_successes: u32 = 0;
         let mut resend = tokio::time::interval(DATA_PROBE_RESEND);
@@ -329,8 +333,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
                                         if probe_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
                                             return Ok(());
                                         }
-                                        let framed = masque::encode_datagram_capsule(&probe);
-                                        send_capsule(&mut send_stream, Bytes::from(framed)).await?;
+                                        send_capsule(&mut send_stream, data_probe(cfg.local_ipv4)).await?;
                                         resend.reset();
                                     }
                                     Ok(Some(_)) => continue,
@@ -349,8 +352,7 @@ pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Durati
                 }
 
                 _ = resend.tick() => {
-                    let framed = masque::encode_datagram_capsule(&probe);
-                    send_capsule(&mut send_stream, Bytes::from(framed)).await?;
+                    send_capsule(&mut send_stream, data_probe(cfg.local_ipv4)).await?;
                 }
             }
         }
@@ -379,7 +381,6 @@ pub async fn run(
     let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
     let quiet = cfg.quiet;
     let data_check = masque::data_check_enabled();
-    let probe_packet = masque::build_dns_probe_packet(cfg.local_ipv4);
     let mut ready_tx = ready_tx;
     let mut ready_fired = false;
     let mut validate_successes: u32 = 0;
@@ -480,9 +481,8 @@ pub async fn run(
 
     let mut validate_deadline: Option<Instant> = None;
     if data_check {
-        let framed = masque::encode_datagram_capsule(&probe_packet);
         if sender_tx
-            .send(SenderMsg::Capsule(Bytes::from(framed)))
+            .send(SenderMsg::Capsule(data_probe(cfg.local_ipv4)))
             .await
             .is_err()
         {
@@ -566,8 +566,7 @@ pub async fn run(
             }
 
             _ = probe_interval.tick(), if data_check && !ready_fired => {
-                let framed = masque::encode_datagram_capsule(&probe_packet);
-                if sender_tx.try_send(SenderMsg::Capsule(Bytes::from(framed))).is_err() {
+                if sender_tx.try_send(SenderMsg::Capsule(data_probe(cfg.local_ipv4))).is_err() {
                     log::trace!("[h2] data-plane probe resend was dropped");
                 }
             }
@@ -619,9 +618,8 @@ pub async fn run(
                                 }
                                 log_or_debug(quiet, "[h2] tunnel validated (end-to-end data confirmed); exposing socks5".to_string());
                             } else {
-                                let framed = masque::encode_datagram_capsule(&probe_packet);
                                 if sender_tx
-                                    .try_send(SenderMsg::Capsule(Bytes::from(framed)))
+                                    .try_send(SenderMsg::Capsule(data_probe(cfg.local_ipv4)))
                                     .is_err()
                                 {
                                     log::trace!("[h2] follow-up data-plane probe was dropped");

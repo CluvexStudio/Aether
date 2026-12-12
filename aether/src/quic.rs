@@ -310,7 +310,6 @@ pub async fn run(
     let peer = cfg.peer;
     let quiet = cfg.quiet;
     let data_check = masque::data_check_enabled();
-    let probe_packet = masque::build_dns_probe_packet(cfg.local_ipv4);
     let mut ready_tx = ready_tx;
     let mut ready_fired = false;
     let mut validate_deadline: Option<Instant> = None;
@@ -404,7 +403,8 @@ pub async fn run(
 
             _ = probe_interval.tick(), if data_check && !ready_fired => {
                 if let Some(sid) = req_stream {
-                    match masque::encode_ip_datagram(sid, &probe_packet) {
+                    let probe = masque::build_dns_probe_packet(cfg.local_ipv4);
+                    match masque::encode_ip_datagram(sid, &probe) {
                         Ok(framed) => {
                             if let Err(e) = conn.dgram_send(&framed) {
                                 log::trace!("data-plane probe send: {e}");
@@ -505,7 +505,9 @@ pub async fn run(
         }
 
         if let (Some(h3c), Some(sid)) = (h3_conn.as_mut(), req_stream) {
-            poll_h3(&mut conn, h3c, sid, &mut capsules, &addr_tx, quiet)?;
+            if poll_h3(&mut conn, h3c, sid, &mut capsules, &addr_tx, quiet)? {
+                probe_interval.reset_immediately();
+            }
         }
 
         let got_data = drain_datagrams(&mut conn, req_stream, &internals.inbound_tx, &mut out_buf);
@@ -528,6 +530,8 @@ pub async fn run(
                     "[+] masque tunnel validated (end-to-end data confirmed); exposing socks5"
                         .to_string(),
                 );
+            } else {
+                probe_interval.reset_immediately();
             }
         }
 
@@ -612,8 +616,9 @@ fn poll_h3(
     capsules: &mut CapsuleParser,
     addr_tx: &Option<mpsc::Sender<AssignedAddr>>,
     quiet: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let mut body = vec![0u8; 65535];
+    let mut accepted = false;
 
     loop {
         match h3c.poll(conn) {
@@ -627,6 +632,7 @@ fn poll_h3(
                                 "the edge refused connect-ip with status {status}"
                             )));
                         }
+                        accepted |= stream_id == req_stream;
                     }
                 }
             }
@@ -661,7 +667,7 @@ fn poll_h3(
         }
     }
 
-    Ok(())
+    Ok(accepted)
 }
 
 fn drain_capsules(capsules: &mut CapsuleParser, addr_tx: &Option<mpsc::Sender<AssignedAddr>>) {
@@ -883,7 +889,8 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let mut req_stream: Option<u64> = None;
 
     let data_check = masque::data_check_enabled();
-    let probe_packet = masque::build_dns_probe_packet(p.local_ipv4);
+    let probe =
+        |sid| masque::encode_ip_datagram(sid, &masque::build_dns_probe_packet(p.local_ipv4));
     let mut connect_ip_ok = false;
     let mut last_probe = Instant::now();
     let mut dgram_buf = vec![0u8; 65535];
@@ -962,9 +969,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
                                     }
                                     connect_ip_ok = true;
                                     if let Some(sid) = req_stream {
-                                        if let Ok(framed) =
-                                            masque::encode_ip_datagram(sid, &probe_packet)
-                                        {
+                                        if let Ok(framed) = probe(sid) {
                                             let _ = conn.dgram_send(&framed);
                                         }
                                     }
@@ -987,7 +992,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
         if connect_ip_ok {
             if last_probe.elapsed() >= Duration::from_millis(700) {
                 if let Some(sid) = req_stream {
-                    if let Ok(framed) = masque::encode_ip_datagram(sid, &probe_packet) {
+                    if let Ok(framed) = probe(sid) {
                         let _ = conn.dgram_send(&framed);
                     }
                 }
@@ -1003,7 +1008,7 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
                                 if probe_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
                                     return Ok(start.elapsed());
                                 }
-                                if let Ok(framed) = masque::encode_ip_datagram(sid, &probe_packet) {
+                                if let Ok(framed) = probe(sid) {
                                     let _ = conn.dgram_send(&framed);
                                 }
                                 last_probe = Instant::now();

@@ -1,4 +1,5 @@
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -483,6 +484,18 @@ const PROBE_QUERY: [u8; 32] = [
     0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 10, b'c', b'l', b'o',
     b'u', b'd', b'f', b'l', b'a', b'r', b'e', 3, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
 ];
+
+const PROBE_RESOLVERS: [Ipv4Addr; 4] = [
+    Ipv4Addr::new(9, 9, 9, 9),
+    Ipv4Addr::new(208, 67, 222, 222),
+    Ipv4Addr::new(94, 140, 14, 14),
+    Ipv4Addr::new(8, 8, 8, 8),
+];
+
+pub(crate) fn probe_resolver() -> Ipv4Addr {
+    static TURN: AtomicUsize = AtomicUsize::new(0);
+    PROBE_RESOLVERS[TURN.fetch_add(1, Ordering::Relaxed) % PROBE_RESOLVERS.len()]
+}
 
 pub(crate) fn probe_query() -> Vec<u8> {
     let mut query = PROBE_QUERY.to_vec();
