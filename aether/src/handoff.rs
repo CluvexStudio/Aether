@@ -189,7 +189,9 @@ pub(crate) fn check_setting() -> Result<()> {
         Via::Region(_) if crate::psiphon::binary().is_none() => {
             return Err(HandoffError::NoPsiphon(crate::psiphon::install_hint()).into());
         }
-        Via::Region(code) if crate::settings::var("AETHER_EXIT_LOC").is_err() => {
+        Via::Region(code)
+            if crate::settings::var("AETHER_EXIT_LOC").is_err() && !crate::nat64::named()? =>
+        {
             crate::settings::set("AETHER_EXIT_LOC", code);
         }
         _ => {}

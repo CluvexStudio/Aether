@@ -18,6 +18,7 @@ pub mod lastconn;
 pub mod masque;
 pub mod masque_h2;
 mod modes;
+pub mod nat64;
 pub mod netstack;
 pub mod noize;
 pub mod opener;
@@ -107,6 +108,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     account::check_api_settings()?;
     upstream::check_setting()?;
     handoff::check_setting()?;
+    nat64::check_setting()?;
     account::forget_api_ech();
     account::forget_answered_api_host();
 
@@ -172,6 +174,13 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     if protocol != Protocol::MasqueInMasque && !pinned_mim.is_empty() {
         log::warn!(
             "[-] the masque-in-masque endpoints you set are ignored on {}; they only apply to --mim",
+            protocol.label()
+        );
+    }
+
+    if (protocol != Protocol::WarpInWarp || gool_classic()) && nat64::named()? {
+        log::warn!(
+            "[-] the NAT64 you named is ignored on {}; only gool over MASQUE goes through one",
             protocol.label()
         );
     }

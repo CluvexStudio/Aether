@@ -90,13 +90,22 @@ Protocol:
                            use classic WireGuard
   --gool, --wiw            use gool: a wireguard warp tunnel carried inside a
                            masque one. The wireguard hop is dialled from
-                           inside warp, so cloudflare gives it another exit
-                           than your own address would get. Its identity is
+                           inside warp through a public NAT64, so cloudflare
+                           puts its exit in that NAT64's country rather than
+                           yours (see --nat64). Its identity is
                            <masque config>-gool.toml: --register gool makes
                            it, and the tunnel registers one from inside warp
                            when there is none
   --gool-peer <ip:port>    the wireguard endpoint gool dials inside the tunnel
                            (default: the one its registration names, port 2408)
+  --nat64 <spec>           how gool reaches its wireguard hop. auto (default)
+                           goes through a public NAT64 in NL, GB, FI or US,
+                           whichever --exit-loc accepts, and dials directly
+                           when none answers or with --handshake-via. A
+                           country, or a list such as NL,GB, uses only the
+                           NAT64s there; /96 prefixes of your own, such as
+                           2a00:1098:2b::1:0:0/96, only those. off always
+                           dials directly
   --gool-classic           the older gool: wireguard tunneled in wireguard
   --mim, --masque-in-masque
                            use MASQUE-in-MASQUE: a masque tunnel carried inside
@@ -500,6 +509,7 @@ Environment variables:
   AETHER_WG_PEER                   --wg-peer
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
   AETHER_GOOL_INNER                --gool-peer
+  AETHER_NAT64                     --nat64
   AETHER_GOOL_MODE                 classic for --gool-classic
   AETHER_WIW_OUTER_PEER            --wiw-outer
   AETHER_WIW_INNER_PEER            --wiw-inner
@@ -708,6 +718,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 set("AETHER_PROTOCOL", "gool");
                 set("AETHER_GOOL_INNER", next_value!())
             }
+            "--nat64" => set("AETHER_NAT64", next_value!()),
             "--gool-classic" => {
                 set("AETHER_PROTOCOL", "gool");
                 set("AETHER_GOOL_MODE", "classic")

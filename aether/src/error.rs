@@ -78,6 +78,9 @@ pub enum AetherError {
     Egress(#[from] crate::egress::EgressError),
 
     #[error(transparent)]
+    Nat64(#[from] crate::nat64::Nat64Error),
+
+    #[error(transparent)]
     Opener(#[from] crate::opener::OpenerError),
 
     #[error(transparent)]
