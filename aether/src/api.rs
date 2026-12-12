@@ -97,13 +97,36 @@ where
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TeamCredentials {
     pub team: String,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub token: Option<String>,
     pub email: Option<String>,
+}
+
+impl std::fmt::Debug for TeamCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamCredentials")
+            .field("team", &self.team)
+            .field("client_id", &self.client_id.as_ref().map(|_| "<set>"))
+            .field("client_secret", &self.client_secret.as_ref().map(|_| "<redacted>"))
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("email", &self.email.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl Drop for TeamCredentials {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.client_secret {
+            crate::account::zeroize_string(s);
+        }
+        if let Some(ref mut t) = self.token {
+            crate::account::zeroize_string(t);
+        }
+    }
 }
 
 impl TeamCredentials {
@@ -113,7 +136,10 @@ impl TeamCredentials {
         })?;
         Ok(Self {
             team,
-            ..Default::default()
+            client_id: None,
+            client_secret: None,
+            token: None,
+            email: None,
         })
     }
 
@@ -278,68 +304,81 @@ pub fn save_identity(path: &str, identity: &Identity) -> Result<()> {
 /// Registers a new identity, gives it its MASQUE key when asked, and hands it back only once WARP
 /// is enabled on it, as the core saves its own; an identity that is saved is never asked about again.
 pub async fn provision_identity(request: &ProvisionRequest) -> Result<Identity> {
-    let identity = match &request.team {
-        Some(team) => {
-            let settings = team.settings();
-            log::info!(
-                "[*] enrolling this device into the zero trust organization {} ({})",
-                settings.team,
-                settings.team_domain()
-            );
-            let identity =
-                account::provision_team(&request.model, &request.locale, &settings).await?;
-            account::refresh_profile(identity).await
-        }
-        None => account::provision_wg(&request.model, &request.locale, None).await?,
-    };
+    let is_team = request.team.is_some();
+    crate::tls::with_force_verify(is_team, async {
+        let identity = match &request.team {
+            Some(team) => {
+                let settings = team.settings();
+                log::info!(
+                    "[*] enrolling this device into the zero trust organization {} ({})",
+                    settings.team,
+                    settings.team_domain()
+                );
+                let identity =
+                    account::provision_team(&request.model, &request.locale, &settings).await?;
+                account::refresh_profile(identity).await
+            }
+            None => account::provision_wg(&request.model, &request.locale, None).await?,
+        };
 
-    let identity = if request.masque_cert {
-        attach_masque_cert(identity).await?
-    } else {
-        identity
-    };
-    crate::provision::enable_warp_on(&identity).await?;
-    Ok(identity)
+        let identity = if request.masque_cert {
+            attach_masque_cert(identity).await?
+        } else {
+            identity
+        };
+        crate::provision::enable_warp_on(&identity).await?;
+        Ok(identity)
+    })
+    .await
 }
 
 pub async fn refresh_identity(identity: Identity) -> Identity {
-    account::refresh_profile(identity).await
+    let is_team = !identity.organization.trim().is_empty();
+    crate::tls::with_force_verify(is_team, account::refresh_profile(identity)).await
 }
 
-pub async fn attach_masque_cert(identity: Identity) -> Result<Identity> {
+pub async fn attach_masque_cert(mut identity: Identity) -> Result<Identity> {
     if identity.has_masque_credentials() && !account::masque_cert_expiring(identity.cert_issued_at)
     {
         return Ok(identity);
     }
 
-    let enrollment = account::ensure_masque_enrolled(&identity).await?;
-    Ok(Identity {
-        cert_pem: enrollment.cert_pem,
-        key_pem: enrollment.key_pem,
-        cert_issued_at: enrollment.issued_at,
-        ..identity
-    })
+    let is_team = !identity.organization.trim().is_empty();
+    let enrollment =
+        crate::tls::with_force_verify(is_team, account::ensure_masque_enrolled(&identity)).await?;
+    identity.cert_pem = enrollment.cert_pem;
+    identity.key_pem = enrollment.key_pem;
+    identity.cert_issued_at = enrollment.issued_at;
+    Ok(identity)
 }
 
 pub async fn open_identity(path: &str, request: &ProvisionRequest) -> Result<Identity> {
-    if let Some(identity) = load_identity(path)? {
-        log::info!("[+] loaded an existing identity from {path}");
-        let identity = match request.team.is_some() {
-            true => refresh_identity(identity).await,
-            false => identity,
-        };
-        let identity = match request.masque_cert {
-            true => attach_masque_cert(identity).await?,
-            false => identity,
-        };
-        save_identity(path, &identity)?;
-        return Ok(identity);
-    }
+    let is_team = request.team.is_some();
+    crate::tls::with_force_verify(is_team, async {
+        if let Some(identity) = load_identity(path)? {
+            log::info!("[+] loaded an existing identity from {path}");
+            let is_org = is_team || !identity.organization.trim().is_empty();
+            let identity = crate::tls::with_force_verify(is_org, async {
+                let identity = match request.team.is_some() {
+                    true => refresh_identity(identity).await,
+                    false => identity,
+                };
+                match request.masque_cert {
+                    true => attach_masque_cert(identity).await,
+                    false => Ok(identity),
+                }
+            })
+            .await?;
+            save_identity(path, &identity)?;
+            return Ok(identity);
+        }
 
-    log::info!("[+] no identity at {path}; provisioning a new one");
-    let identity = provision_identity(request).await?;
-    save_identity(path, &identity)?;
-    Ok(identity)
+        log::info!("[+] no identity at {path}; provisioning a new one");
+        let identity = provision_identity(request).await?;
+        save_identity(path, &identity)?;
+        Ok(identity)
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -399,54 +438,60 @@ impl ScanRequest {
 }
 
 pub async fn scan(identity: &Identity, request: &ScanRequest, cancel: &Cancel) -> Result<Endpoint> {
-    match request.transport {
-        Transport::Masque => {
-            let probe = prober::MasqueProbe {
-                guises: Arc::from(prober::guises()?),
-                authority: quic::default_authority().to_string(),
-                path: quic::default_path().to_string(),
-                cert_pem: Arc::from(identity.cert_pem.clone()),
-                key_pem: Arc::from(identity.key_pem.clone()),
-                ech_config_list: request.ech_config_list.clone().map(Arc::from),
-                noize: request.noize.clone(),
-                ports: request.ports.clone(),
-                ip: request.ip,
-                local_ipv4: crate::modes::parse_local_v4(&identity.ipv4),
-            };
-            let mode = prober::ScanMode::parse(&request.mode);
-            let avoid: HashSet<IpAddr> = request.excluded.iter().map(|peer| peer.ip()).collect();
-            let best = guard(
-                cancel,
-                prober::hunt_best_gateway_avoiding(&probe, mode, &avoid),
-            )
-            .await?;
-            probe.guises[best.guise].adopt();
-            Ok(Endpoint {
-                ip: best.ip,
-                port: best.port,
-                rtt_ms: best.rtt.as_millis() as u64,
-            })
+    let is_team = !identity.organization.trim().is_empty();
+    crate::tls::with_force_verify(is_team, async {
+        match request.transport {
+            Transport::Masque => {
+                let probe = prober::MasqueProbe {
+                    guises: Arc::from(prober::guises()?),
+                    authority: quic::default_authority().to_string(),
+                    path: quic::default_path().to_string(),
+                    cert_pem: Arc::from(identity.cert_pem.clone()),
+                    key_pem: Arc::from(identity.key_pem.clone()),
+                    ech_config_list: request.ech_config_list.clone().map(Arc::from),
+                    noize: request.noize.clone(),
+                    ports: request.ports.clone(),
+                    ip: request.ip,
+                    local_ipv4: crate::modes::parse_local_v4(&identity.ipv4),
+                };
+                let mode = prober::ScanMode::parse(&request.mode);
+                let avoid: HashSet<IpAddr> =
+                    request.excluded.iter().map(|peer| peer.ip()).collect();
+                let best = guard(
+                    cancel,
+                    prober::hunt_best_gateway_avoiding(&probe, mode, &avoid),
+                )
+                .await?;
+                probe.guises[best.guise].adopt();
+                Ok(Endpoint {
+                    ip: best.ip,
+                    port: best.port,
+                    rtt_ms: best.rtt.as_millis() as u64,
+                })
+            }
+            Transport::WireGuard => {
+                let probe = wg_prober::WgProbe {
+                    private_key: Arc::new(identity.private_key_bytes()?),
+                    peer_public_key: Arc::new(identity.peer_public_key_bytes()?),
+                    client_id: identity.client_id,
+                    local_ipv4: identity.local_ipv4()?,
+                    aethernoize: request.aethernoize.clone(),
+                    ports: request.ports.clone(),
+                    ip: request.ip,
+                    excluded: request.excluded.clone(),
+                };
+                let mode = wg_prober::WgScanMode::parse(&request.mode);
+                let best =
+                    guard(cancel, wg_prober::hunt_best_wg_endpoint(&probe, mode)).await?;
+                Ok(Endpoint {
+                    ip: best.ip,
+                    port: best.port,
+                    rtt_ms: best.rtt.as_millis() as u64,
+                })
+            }
         }
-        Transport::WireGuard => {
-            let probe = wg_prober::WgProbe {
-                private_key: Arc::new(identity.private_key_bytes()?),
-                peer_public_key: Arc::new(identity.peer_public_key_bytes()?),
-                client_id: identity.client_id,
-                local_ipv4: identity.local_ipv4()?,
-                aethernoize: request.aethernoize.clone(),
-                ports: request.ports.clone(),
-                ip: request.ip,
-                excluded: request.excluded.clone(),
-            };
-            let mode = wg_prober::WgScanMode::parse(&request.mode);
-            let best = guard(cancel, wg_prober::hunt_best_wg_endpoint(&probe, mode)).await?;
-            Ok(Endpoint {
-                ip: best.ip,
-                port: best.port,
-                rtt_ms: best.rtt.as_millis() as u64,
-            })
-        }
-    }
+    })
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -517,45 +562,49 @@ pub async fn verify_endpoint(
     spec: &TunnelSpec,
     cancel: &Cancel,
 ) -> Result<bool> {
-    match spec.transport {
-        Transport::Masque => {
-            // The check offers the job's ECH key, as its tunnel would.
-            let ech = spec.ech.clone();
-            let attempt = async {
-                Ok(crate::modes::masque::quick_verify_masque_peer(
-                    identity,
+    let is_team = !identity.organization.trim().is_empty();
+    crate::tls::with_force_verify(is_team, async {
+        match spec.transport {
+            Transport::Masque => {
+                // The check offers the job's ECH key, as its tunnel would.
+                let ech = spec.ech.clone();
+                let attempt = async {
+                    Ok(crate::modes::masque::quick_verify_masque_peer(
+                        identity,
+                        peer,
+                        ech,
+                        spec.noize.clone(),
+                    )
+                    .await)
+                };
+                guard(cancel, attempt).await
+            }
+            Transport::WireGuard => {
+                let private_key = identity.private_key_bytes()?;
+                let peer_public = identity.peer_public_key_bytes()?;
+                let local_ipv4 = identity.local_ipv4()?;
+                let probe = wireguard::Probe {
                     peer,
-                    ech,
-                    spec.noize.clone(),
-                )
-                .await)
-            };
-            guard(cancel, attempt).await
-        }
-        Transport::WireGuard => {
-            let private_key = identity.private_key_bytes()?;
-            let peer_public = identity.peer_public_key_bytes()?;
-            let local_ipv4 = identity.local_ipv4()?;
-            let probe = wireguard::Probe {
-                peer,
-                private_key,
-                peer_public,
-                client_id: identity.client_id,
-                local_ipv4,
-                aethernoize: &spec.aethernoize,
-                keepalive: Some(spec.keepalive),
-            };
-            let attempt = wireguard::verify_endpoint(&probe, spec.verify_timeout);
-            match guard(cancel, attempt).await {
-                Ok(_) => Ok(true),
-                Err(AetherError::Cancelled) => Err(AetherError::Cancelled),
-                Err(e) => {
-                    log::debug!("[-] {peer} did not verify: {e}");
-                    Ok(false)
+                    private_key,
+                    peer_public,
+                    client_id: identity.client_id,
+                    local_ipv4,
+                    aethernoize: &spec.aethernoize,
+                    keepalive: Some(spec.keepalive),
+                };
+                let attempt = wireguard::verify_endpoint(&probe, spec.verify_timeout);
+                match guard(cancel, attempt).await {
+                    Ok(_) => Ok(true),
+                    Err(AetherError::Cancelled) => Err(AetherError::Cancelled),
+                    Err(e) => {
+                        log::debug!("[-] {peer} did not verify: {e}");
+                        Ok(false)
+                    }
                 }
             }
         }
-    }
+    })
+    .await
 }
 
 pub async fn connect(
@@ -569,11 +618,12 @@ pub async fn connect(
         Some(listen) => crate::settings::set("AETHER_HTTP_PROXY", listen.to_string()),
         None => crate::settings::remove("AETHER_HTTP_PROXY"),
     }
+    let is_team = !identity.organization.trim().is_empty();
     // Held for this one tunnel, from before it comes up until it ends; a cancel lets them go at once,
     // so the next tunnel can bind them as soon as this call returns. One that breaks ends it.
-    let attempt = async {
+    let attempt = crate::tls::with_force_verify(is_team, async {
         let (broken, mut breaks) = tokio::sync::mpsc::unbounded_channel();
-        let listeners = crate::modes::Listeners::bind(spec.socks, broken).await?;
+        let listeners = crate::modes::Listeners::bind_with_http(spec.socks, spec.http, broken).await?;
         let tunnel = async {
             match spec.transport {
                 Transport::Masque => {
@@ -602,7 +652,7 @@ pub async fn connect(
             result = tunnel => result,
             Some(e) = breaks.recv() => Err(e),
         }
-    };
+    });
     guard(cancel, attempt).await
 }
 
