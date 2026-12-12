@@ -606,6 +606,12 @@ async fn reply(sock: &mut TcpStream, code: u8) -> Result<()> {
     Ok(())
 }
 
+async fn refuse(sock: &mut TcpStream, replied: bool, code: u8) {
+    if !replied {
+        let _ = reply(sock, code).await;
+    }
+}
+
 async fn reply_bound(sock: &mut TcpStream, bound: SocketAddr) -> Result<()> {
     let mut buf = vec![VER, REP_OK, 0x00];
     match bound.ip() {
@@ -946,7 +952,7 @@ async fn handle_connect(
             match open_through_gateway(&stack, proxy, &authority, port).await {
                 Ok(conn) => conn,
                 Err(refused @ AetherError::Socks(SocksError::GatewayRefused { .. })) => {
-                    let _ = reply(&mut sock, REP_NOT_ALLOWED).await;
+                    refuse(&mut sock, replied, REP_NOT_ALLOWED).await;
                     return Err(refused);
                 }
                 Err(e) => {
@@ -954,7 +960,7 @@ async fn handle_connect(
                     let ip = match resolve(&stack, target).await {
                         Ok(ip) => ip,
                         Err(e) => {
-                            let _ = reply(&mut sock, REP_GENERAL).await;
+                            refuse(&mut sock, replied, REP_GENERAL).await;
                             return Err(e);
                         }
                     };
@@ -965,7 +971,7 @@ async fn handle_connect(
                             (sender, from_stack, Vec::new())
                         }
                         Err(e) => {
-                            let _ = reply(&mut sock, REP_GENERAL).await;
+                            refuse(&mut sock, replied, REP_GENERAL).await;
                             return Err(e);
                         }
                     }
@@ -976,7 +982,7 @@ async fn handle_connect(
             let ip = match resolve(&stack, target).await {
                 Ok(ip) => ip,
                 Err(e) => {
-                    let _ = reply(&mut sock, REP_GENERAL).await;
+                    refuse(&mut sock, replied, REP_GENERAL).await;
                     return Err(e);
                 }
             };
@@ -988,7 +994,7 @@ async fn handle_connect(
                     (sender, from_stack, Vec::new())
                 }
                 Err(e) => {
-                    let _ = reply(&mut sock, REP_GENERAL).await;
+                    refuse(&mut sock, replied, REP_GENERAL).await;
                     return Err(e);
                 }
             }
@@ -1071,7 +1077,7 @@ where
             Ok(())
         }
         Err(error) => {
-            let _ = reply(&mut sock, REP_GENERAL).await;
+            refuse(&mut sock, replied, REP_GENERAL).await;
             Err(AetherError::from(SocksError::Unreachable {
                 host: host.to_string(),
                 port,
