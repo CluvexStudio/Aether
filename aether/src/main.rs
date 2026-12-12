@@ -13,6 +13,7 @@ fn main() -> ExitCode {
     };
     let result = runtime.block_on(aether::run());
     runtime.shutdown_timeout(Duration::from_secs(5));
+    aether::logging::flush();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
