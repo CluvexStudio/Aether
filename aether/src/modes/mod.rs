@@ -145,6 +145,8 @@ pub(crate) fn install_netstack_panic_guard() {
         if from_netstack {
             log::debug!("[netstack] recovered from a malformed segment: {info}");
         } else {
+            log::error!("[panic] {info}");
+            crate::logging::flush();
             default_hook(info);
         }
     }));
