@@ -108,7 +108,7 @@ impl LogConfig {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+            .map(|raw| resolve_log_file_path(&raw));
 
         let max_mb = crate::settings::var("AETHER_LOG_MAX_MB")
             .ok()
@@ -210,6 +210,33 @@ struct AetherLogger {
 static LOGGER: OnceLock<AetherLogger> = OnceLock::new();
 static RUN_ID: OnceLock<String> = OnceLock::new();
 static DROPPED_FILE_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// Anchors a relative `--log-file` path under `--data-dir` (`AETHER_CONFIG_DIR`) when set,
+/// while preserving absolute paths unchanged (so systemd/Android services with read-only `/` CWD work).
+pub fn resolve_log_file_path(raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        return p;
+    }
+    if let Ok(data_dir) = crate::settings::var("AETHER_CONFIG_DIR") {
+        let trimmed = data_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(p);
+        }
+    }
+    p
+}
+
+/// Sanitizes and redacts a log message for external FFI callbacks (`aether_set_log_cb`)
+/// so Android/desktop SDK hosts inherit the exact same secret-scrubbing and `--log-redact` policy.
+pub fn format_for_callback(target: &str, raw: &str) -> String {
+    let mode = crate::settings::var("AETHER_LOG_REDACT")
+        .ok()
+        .and_then(|v| RedactMode::parse(&v))
+        .unwrap_or(RedactMode::Off);
+    let sanitized = sanitize_message(raw, MAX_MSG_BYTES);
+    redact_message(&sanitized, target, mode)
+}
 
 /// Returns the 8-hex correlation ID generated for this process run.
 pub fn run_id() -> &'static str {
@@ -732,7 +759,9 @@ fn scrub_hard_secrets(input: &str) -> String {
                 consumed += scheme_len;
             }
             let val_len = after
-                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | '\\')
+                })
                 .unwrap_or(after.len());
             if val_len > 0 {
                 out.push_str("[REDACTED]");
@@ -754,7 +783,9 @@ fn scrub_hard_secrets(input: &str) -> String {
             out.push_str(&rest[..prefix_len]);
             let after = &rest[prefix_len..];
             let val_len = after
-                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | '\\')
+                })
                 .unwrap_or(after.len());
             if val_len > 0 {
                 out.push_str("[REDACTED]");
@@ -828,7 +859,7 @@ where
         out.push_str(&rest[..idx + prefix.len()]);
         let after = &rest[idx + prefix.len()..];
         let tok_end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']'))
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '\\'))
             .unwrap_or(after.len());
         let token = &after[..tok_end];
         if !token.is_empty() {
@@ -979,5 +1010,26 @@ mod tests {
         assert!(rotated_path(&path, 2).exists());
         assert!(!rotated_path(&path, 3).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_dir_anchors_relative_log_file_and_callback_redacts_secrets() {
+        let _guard = crate::settings::fresh();
+        crate::settings::set("AETHER_CONFIG_DIR", "/var/lib/aether");
+        assert_eq!(
+            resolve_log_file_path("aether.log"),
+            PathBuf::from("/var/lib/aether").join("aether.log")
+        );
+        let abs = std::env::temp_dir().join("abs-aether.log");
+        assert_eq!(resolve_log_file_path(&abs.to_string_lossy()), abs);
+
+        crate::settings::set("AETHER_LOG_REDACT", "safe");
+        let cb_msg = format_for_callback(
+            "aether::account",
+            "Authorization: Bearer topSecret123456\r\ndevice=912cdfa0-4a66-4466-87ed-4d29f21a618a",
+        );
+        assert!(!cb_msg.contains("topSecret123456"));
+        assert!(!cb_msg.contains('\n'));
+        assert!(cb_msg.contains("device=912c...618a"));
     }
 }
