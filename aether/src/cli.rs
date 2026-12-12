@@ -37,7 +37,8 @@ network, opens an encrypted tunnel, and serves it as a local SOCKS5 proxy.
 
 Usage:
   aether [OPTIONS]
-  aether doctor [--json]   run read-only network, PoP, clock-skew & port diagnostics
+  aether doctor [--dpi] [--json]
+                           run read-only network, PoP, clock-skew, port & DPI diagnostics
   aether help              show this text
 
 Run it with no options and it asks for what it needs: protocol, scan mode, IP
@@ -626,7 +627,7 @@ with your network.
 pub enum Parsed {
     Run,
     Done,
-    Doctor { json: bool },
+    Doctor { json: bool, dpi: bool },
 }
 
 pub fn parse_and_apply() -> crate::error::Result<Parsed> {
@@ -637,6 +638,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     let mut i = 0;
     let mut doctor = false;
     let mut doctor_json = false;
+    let mut doctor_dpi = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -665,6 +667,9 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             }
             "--json" => {
                 doctor_json = true;
+            }
+            "--dpi" => {
+                doctor_dpi = true;
             }
             "--healthcheck" => {
                 let target = next_value!();
@@ -840,10 +845,16 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     }
 
     if doctor {
-        return Ok(Parsed::Doctor { json: doctor_json });
+        return Ok(Parsed::Doctor {
+            json: doctor_json,
+            dpi: doctor_dpi,
+        });
     }
     if doctor_json {
         return Err(CliError::UnknownOption("--json".to_string()).into());
+    }
+    if doctor_dpi {
+        return Err(CliError::UnknownOption("--dpi".to_string()).into());
     }
 
     Ok(Parsed::Run)
