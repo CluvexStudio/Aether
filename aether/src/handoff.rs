@@ -693,21 +693,36 @@ async fn answering(
         .collect()
 }
 
+/// Narrows `prefixes` to the ones an exit policy allows. A list whose every
+/// prefix is in a country the policy refuses is an error: keeping them would
+/// dial an exit the policy then rejects, retrying the same dead end for ever.
+fn narrow_by_exit_policy(
+    prefixes: Vec<crate::nat64::Prefix>,
+    policy: Option<&crate::exitloc::Policy>,
+) -> Result<Vec<crate::nat64::Prefix>> {
+    let Some(policy) = policy else {
+        return Ok(prefixes);
+    };
+    let accepted: Vec<_> = prefixes
+        .iter()
+        .copied()
+        .filter(|prefix| prefix.country().is_none_or(|code| policy.accepts(code)))
+        .collect();
+    if accepted.is_empty() {
+        return Err(AetherError::Masque(format!(
+            "handoff: no NAT64 in the list satisfies the exit policy ({})",
+            policy.describe()
+        )));
+    }
+    Ok(accepted)
+}
+
 async fn nat64_route(cfg: &TunnelConfig, prefixes: &[crate::nat64::Prefix]) -> Result<Route> {
     let IpAddr::V4(peer) = cfg.peer.ip() else {
         return Err(HandoffError::Ipv6Peer(cfg.peer).into());
     };
-    let mut prefixes = prefixes.to_vec();
-    if let Some(policy) = crate::exitloc::Policy::from_env() {
-        let accepted: Vec<_> = prefixes
-            .iter()
-            .copied()
-            .filter(|prefix| prefix.country().is_none_or(|code| policy.accepts(code)))
-            .collect();
-        if !accepted.is_empty() {
-            prefixes = accepted;
-        }
-    }
+    let policy = crate::exitloc::Policy::from_env();
+    let mut prefixes = narrow_by_exit_policy(prefixes.to_vec(), policy.as_ref())?;
 
     // The NAT64 is reached over IPv6, which most lines lack and WARP has, so the
     // bootstrap runs inside a tunnel of its own. A line with IPv6 can do without.
@@ -1606,5 +1621,23 @@ mod nat64_route_tests {
         );
         assert_eq!(nat64_candidates(&prefixes, peer, 2), first);
         assert!(nat64_candidates(&[], peer, 3).is_empty());
+    }
+
+    #[test]
+    fn an_exit_policy_the_handshake_list_cannot_meet_is_an_error() {
+        // --handshake-via nat64 --exit-loc US: the handshake list holds DE/DE/NL/FI/GB.
+        let policy = crate::exitloc::Policy::parse("US").expect("a policy");
+        let err = narrow_by_exit_policy(nat64("nat64"), Some(&policy))
+            .expect_err("no handshake NAT64 is in the US");
+        assert!(format!("{err}").contains("exit policy"), "{err}");
+
+        // A policy the list meets narrows to just the prefix that meets it.
+        let only_nl = crate::exitloc::Policy::parse("NL").expect("a policy");
+        let got = narrow_by_exit_policy(nat64("nat64"), Some(&only_nl)).expect("NL is there");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].country(), Some("NL"));
+
+        // No policy leaves the list as it is.
+        assert_eq!(narrow_by_exit_policy(nat64("nat64"), None).unwrap().len(), 5);
     }
 }
