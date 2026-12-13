@@ -160,6 +160,7 @@ pub async fn masque_http_ping(p: &MasquePingParams, timeout: Duration) -> Result
             )))
         } else {
             let cfg = quic::TunnelConfig {
+                local_ipv6: p.local_ipv6_str.clone(),
                 peer: p.peer,
                 sni: p.sni.clone(),
                 authority: p.authority.clone(),
