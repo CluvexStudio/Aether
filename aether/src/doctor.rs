@@ -88,6 +88,28 @@ pub struct DpiProfile {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct Nat64GatewayProbe {
+    pub prefix: String,
+    pub country: Option<String>,
+    pub tcp_443_ok: bool,
+    pub udp_443_ok: Option<bool>,
+    pub rtt_ms: Option<u64>,
+    pub colo: Option<String>,
+    pub loc: Option<String>,
+    pub pop_matches_direct: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Nat64DoctorReport {
+    pub direct_colo: Option<String>,
+    pub via_upstream: bool,
+    pub has_ipv6_path: bool,
+    pub gateways: Vec<Nat64GatewayProbe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub system: SystemCheck,
     pub egress: EgressCheck,
@@ -98,6 +120,8 @@ pub struct DoctorReport {
     pub helpers: HelpersCheck,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dpi: Option<DpiProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nat64: Option<Nat64DoctorReport>,
     pub recommendations: Vec<String>,
 }
 
@@ -941,7 +965,155 @@ async fn detect_nat64_prefix_str(timeout: Duration) -> Option<String> {
     parse_nat64_prefix(&v6)
 }
 
-pub async fn run_diagnostics(with_dpi: bool) -> DoctorReport {
+const NAT64_DOCTOR_GATEWAYS: &[(&str, std::net::Ipv6Addr)] = &[
+    ("NL", std::net::Ipv6Addr::new(0x2a00, 0x1098, 0x2b, 0, 0, 1, 0, 0)),
+    ("GB", std::net::Ipv6Addr::new(0x2a00, 0x1098, 0x2c, 0, 0, 5, 0, 0)),
+    ("DE", std::net::Ipv6Addr::new(0x2a01, 0x4f8, 0xc2c, 0x123f, 0x64, 5, 0, 0)),
+    ("FI", std::net::Ipv6Addr::new(0x2a01, 0x4f9, 0xc010, 0x3f02, 0x64, 0, 0, 0)),
+    ("US", std::net::Ipv6Addr::new(0x2602, 0xfc59, 0x11, 0x64, 0, 0, 0, 0)),
+    ("US", std::net::Ipv6Addr::new(0x2602, 0xfc59, 0xb0, 0x64, 0, 0, 0, 0)),
+    ("DE", std::net::Ipv6Addr::new(0x2001, 0x67c, 0x2960, 0x6464, 0, 0, 0, 0)),
+];
+
+fn embed_nat64_v4(net: std::net::Ipv6Addr, ip: std::net::Ipv4Addr) -> std::net::Ipv6Addr {
+    std::net::Ipv6Addr::from(u128::from(net) | u128::from(u32::from(ip)))
+}
+
+async fn probe_nat64_gateway(
+    country: &'static str,
+    net: std::net::Ipv6Addr,
+    direct_colo: Option<&str>,
+    upstream: Option<crate::upstream::Upstream>,
+    has_v6_local: bool,
+) -> Nat64GatewayProbe {
+    let trace_dst = SocketAddr::new(
+        std::net::IpAddr::V6(embed_nat64_v4(net, std::net::Ipv4Addr::new(1, 1, 1, 1))),
+        80,
+    );
+    let tcp443_dst = SocketAddr::new(
+        std::net::IpAddr::V6(embed_nat64_v4(net, std::net::Ipv4Addr::new(162, 159, 198, 2))),
+        443,
+    );
+
+    let up_trace = upstream.clone();
+    let trace_fut = async move {
+        let started = Instant::now();
+        let raw = tokio::time::timeout(PROBE_TIMEOUT, async {
+            let mut stream = match up_trace {
+                Some(ref u) => u.connect(trace_dst).await.ok()?,
+                None => crate::egress::tcp_connect(trace_dst).await.ok()?,
+            };
+            stream
+                .write_all(
+                    b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .ok()?;
+            let mut buf = vec![0u8; 2048];
+            let mut total = 0usize;
+            while total < buf.len() {
+                match stream.read(&mut buf[total..]).await {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(_) => break,
+                }
+            }
+            (total > 0).then(|| String::from_utf8_lossy(&buf[..total]).into_owned())
+        })
+        .await
+        .ok()
+        .flatten();
+        let rtt = raw.as_ref().map(|_| started.elapsed().as_millis() as u64);
+        let (colo, loc) = match raw {
+            Some(ref text) => {
+                let (headers, body) = text.split_once("\r\n\r\n").unwrap_or((text, ""));
+                let (body_colo, loc) = parse_trace_colo_loc(body);
+                (body_colo.or_else(|| parse_cf_ray_colo(headers)), loc)
+            }
+            None => (None, None),
+        };
+        (rtt, colo, loc)
+    };
+
+    let up_tcp = upstream.clone();
+    let tcp_fut = async move {
+        let res = tokio::time::timeout(PROBE_TIMEOUT, async {
+            match up_tcp {
+                Some(ref u) => u.connect(tcp443_dst).await.is_ok(),
+                None => crate::egress::tcp_connect(tcp443_dst).await.is_ok(),
+            }
+        })
+        .await;
+        matches!(res, Ok(true))
+    };
+
+    let udp_fut = async move {
+        if !has_v6_local || upstream.is_some() {
+            return None;
+        }
+        let ok = probe_udp_quic("nat64-udp", tcp443_dst).await.reachable;
+        Some(ok)
+    };
+
+    let ((rtt_ms, colo, loc), tcp_443_ok, udp_443_ok) = tokio::join!(trace_fut, tcp_fut, udp_fut);
+    let pop_matches_direct = colo.is_some() && colo.as_deref() == direct_colo;
+    Nat64GatewayProbe {
+        prefix: format!("{net}/96 ({country})"),
+        country: Some(country.to_string()),
+        tcp_443_ok,
+        udp_443_ok,
+        rtt_ms,
+        colo,
+        loc,
+        pop_matches_direct,
+    }
+}
+
+async fn run_nat64_diagnostics(
+    direct_colo: Option<&str>,
+    has_v6_local: bool,
+) -> Nat64DoctorReport {
+    let upstream = crate::upstream::configured();
+    let via_upstream = upstream.is_some();
+    if !has_v6_local && !via_upstream {
+        return Nat64DoctorReport {
+            direct_colo: direct_colo.map(str::to_string),
+            via_upstream: false,
+            has_ipv6_path: false,
+            gateways: Vec::new(),
+            note: Some(
+                "no local IPv6 path; run with --upstream socks5://127.0.0.1:1819 while Aether is connected, or on an IPv6-capable line".to_string(),
+            ),
+        };
+    }
+
+    let futs = NAT64_DOCTOR_GATEWAYS
+        .iter()
+        .map(|&(cc, net)| probe_nat64_gateway(cc, net, direct_colo, upstream.clone(), has_v6_local));
+    let gateways = futures::future::join_all(futs).await;
+    let any_match = gateways.iter().any(|g| g.pop_matches_direct);
+    let note = direct_colo.map(|dc| {
+        if any_match {
+            format!(
+                "at least one NAT64 shares direct PoP {dc}; --handshake-via nat64 can migrate directly"
+            )
+        } else {
+            format!(
+                "no responding NAT64 matched direct PoP {dc}; use --gool --nat64 or --mim --nat64 for foreign exit"
+            )
+        }
+    });
+
+    Nat64DoctorReport {
+        direct_colo: direct_colo.map(str::to_string),
+        via_upstream,
+        has_ipv6_path: true,
+        gateways,
+        note,
+    }
+}
+
+pub async fn run_diagnostics(with_dpi: bool, with_nat64: bool) -> DoctorReport {
     let tuning = crate::sysprofile::tuning();
     let system = SystemCheck {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1047,6 +1219,12 @@ pub async fn run_diagnostics(with_dpi: bool) -> DoctorReport {
         &helpers,
     );
 
+    let nat64 = if with_nat64 {
+        Some(Box::pin(run_nat64_diagnostics(trace.colo.as_deref(), has_v6_local)).await)
+    } else {
+        None
+    };
+
     DoctorReport {
         system,
         egress,
@@ -1056,6 +1234,7 @@ pub async fn run_diagnostics(with_dpi: bool) -> DoctorReport {
         probes,
         helpers,
         dpi,
+        nat64,
         recommendations,
     }
 }
@@ -1191,6 +1370,34 @@ impl DoctorReport {
                 out.push_str(&format!("    ! {note}\n"));
             }
         }
+        if let Some(ref n64) = self.nat64 {
+            out.push_str(&format!(
+                "  NAT64 Matrix: direct_colo={} via_upstream={} ipv6_path={}\n",
+                n64.direct_colo.as_deref().unwrap_or("?"),
+                n64.via_upstream,
+                n64.has_ipv6_path,
+            ));
+            for g in &n64.gateways {
+                let udp_str = match g.udp_443_ok {
+                    Some(true) => "ok",
+                    Some(false) => "no",
+                    None => "n/a",
+                };
+                out.push_str(&format!(
+                    "    - {:<34} tcp443={} udp443={} rtt={}ms colo={} loc={} pop_match={}\n",
+                    g.prefix,
+                    g.tcp_443_ok,
+                    udp_str,
+                    g.rtt_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                    g.colo.as_deref().unwrap_or("?"),
+                    g.loc.as_deref().unwrap_or("?"),
+                    g.pop_matches_direct,
+                ));
+            }
+            if let Some(ref note) = n64.note {
+                out.push_str(&format!("    * {note}\n"));
+            }
+        }
         out.push_str("  Suggestions :\n");
         for rec in &self.recommendations {
             out.push_str(&format!("    * {rec}\n"));
@@ -1199,8 +1406,8 @@ impl DoctorReport {
     }
 }
 
-pub async fn run_cli(json: bool, dpi: bool) -> Result<()> {
-    let report = Box::pin(run_diagnostics(dpi)).await;
+pub async fn run_cli(json: bool, dpi: bool, nat64: bool) -> Result<()> {
+    let report = Box::pin(run_diagnostics(dpi, nat64)).await;
     if json {
         let s = serde_json::to_string_pretty(&report)
             .map_err(|e| crate::error::AetherError::Other(format!("doctor json error: {e}")))?;
@@ -1311,7 +1518,8 @@ mod tests {
             parsed,
             crate::cli::Parsed::Doctor {
                 json: false,
-                dpi: false
+                dpi: false,
+                nat64: false,
             }
         );
 
@@ -1321,18 +1529,24 @@ mod tests {
             parsed_json,
             crate::cli::Parsed::Doctor {
                 json: true,
-                dpi: false
+                dpi: false,
+                nat64: false,
             }
         );
 
-        let parsed_dpi =
-            crate::cli::parse_args(vec!["doctor".into(), "--dpi".into(), "--json".into()])
-                .unwrap();
+        let parsed_dpi = crate::cli::parse_args(vec![
+            "doctor".into(),
+            "--dpi".into(),
+            "--nat64".into(),
+            "--json".into(),
+        ])
+        .unwrap();
         assert_eq!(
             parsed_dpi,
             crate::cli::Parsed::Doctor {
                 json: true,
-                dpi: true
+                dpi: true,
+                nat64: true,
             }
         );
 

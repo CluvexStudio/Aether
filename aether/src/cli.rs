@@ -37,8 +37,8 @@ network, opens an encrypted tunnel, and serves it as a local SOCKS5 proxy.
 
 Usage:
   aether [OPTIONS]
-  aether doctor [--dpi] [--json]
-                           run read-only network, PoP, clock-skew, port & DPI diagnostics
+  aether doctor [--dpi] [--nat64] [--json]
+                           run read-only network, PoP, clock-skew, port, DPI & NAT64 diagnostics
   aether help              show this text
 
 Run it with no options and it asks for what it needs: protocol, scan mode, IP
@@ -627,7 +627,11 @@ with your network.
 pub enum Parsed {
     Run,
     Done,
-    Doctor { json: bool, dpi: bool },
+    Doctor {
+        json: bool,
+        dpi: bool,
+        nat64: bool,
+    },
 }
 
 pub fn parse_and_apply() -> crate::error::Result<Parsed> {
@@ -639,6 +643,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
     let mut doctor = false;
     let mut doctor_json = false;
     let mut doctor_dpi = false;
+    let mut doctor_nat64 = false;
 
     while i < args.len() {
         let arg = args[i].as_str();
@@ -741,7 +746,13 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 set("AETHER_PROTOCOL", "gool");
                 set("AETHER_GOOL_INNER", next_value!())
             }
-            "--nat64" => set("AETHER_NAT64", next_value!()),
+            "--nat64" => {
+                if doctor {
+                    doctor_nat64 = true;
+                } else {
+                    set("AETHER_NAT64", next_value!());
+                }
+            }
             "--gool-classic" => {
                 set("AETHER_PROTOCOL", "gool");
                 set("AETHER_GOOL_MODE", "classic")
@@ -848,6 +859,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
         return Ok(Parsed::Doctor {
             json: doctor_json,
             dpi: doctor_dpi,
+            nat64: doctor_nat64,
         });
     }
     if doctor_json {

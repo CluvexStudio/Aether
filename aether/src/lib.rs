@@ -79,9 +79,9 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     handoff::forget();
     match cli::parse_args(args)? {
         cli::Parsed::Done => return Ok(()),
-        cli::Parsed::Doctor { json, dpi } => {
+        cli::Parsed::Doctor { json, dpi, nat64 } => {
             let _ = egress::init();
-            return Box::pin(doctor::run_cli(json, dpi)).await;
+            return Box::pin(doctor::run_cli(json, dpi, nat64)).await;
         }
         cli::Parsed::Run => {}
     }
