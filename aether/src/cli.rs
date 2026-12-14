@@ -98,14 +98,17 @@ Protocol:
                            when there is none
   --gool-peer <ip:port>    the wireguard endpoint gool dials inside the tunnel
                            (default: the one its registration names, port 2408)
-  --nat64 <spec>           how gool reaches its wireguard hop. auto (default)
-                           goes through a public NAT64 in NL, GB, FI or US,
-                           whichever --exit-loc accepts, and dials directly
-                           when none answers or with --handshake-via. A
+  --nat64 <spec>           how gool / gool-classic reaches its wireguard hop.
+                           auto (default) goes through a public NAT64 in NL, GB,
+                           DE, FI or US, whichever --exit-loc accepts, and dials
+                           directly when none answers or with --handshake-via. A
                            country, or a list such as NL,GB, uses only the
                            NAT64s there; /96 prefixes of your own, such as
                            2a00:1098:2b::1:0:0/96, only those. off always
                            dials directly
+  --ingress-nat64 <spec>   dial the outer public IPv4 gateway through an IPv6
+                           NAT64 prefix (country code or /96; loopback, private,
+                           and IPv6 targets are never rewritten)
   --gool-classic           the older gool: wireguard tunneled in wireguard
   --mim, --masque-in-masque
                            use MASQUE-in-MASQUE: a masque tunnel carried inside
@@ -160,16 +163,19 @@ Obfuscation:
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
   --h3, --quic             use HTTP/3 (QUIC), without asking
-  --handshake-via <CC|url> make the HTTP/3 handshake through a helper abroad,
+  --handshake-via <CC|url|nat64>
+                           make the HTTP/3 handshake through a helper abroad,
                            then move the connection over to this line: the
                            exit stays where the helper is, and the traffic
                            goes direct at full speed. A two-letter region such
                            as DE starts psiphon there; a socks5:// or http://
-                           URL uses that proxy. The helper has to reach the
-                           Cloudflare node this line reaches (from Iran, DE
-                           does). --exit-loc defaults to the region. It moves
-                           the outer hop of --gool and --mim too, so their
-                           exit follows. Not with --h2 or -6
+                           URL uses that proxy; nat64 or nat64:FI,DE,NL needs no
+                           helper and bootstraps via raw UDP over a public NAT64
+                           (falling back to HTTP/2 over NAT64). The helper has
+                           to reach the Cloudflare node this line reaches.
+                           --exit-loc defaults to the region. It moves the outer
+                           hop of --gool and --mim too, so their exit follows.
+                           Not with --h2 or -6
   --opener <what>          what goes ahead of every HTTP/3 handshake. Some
                            networks, Iran's among them, cut a UDP flow they do
                            not recognise after a dozen packets, and let one
@@ -510,6 +516,7 @@ Environment variables:
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
   AETHER_GOOL_INNER                --gool-peer
   AETHER_NAT64                     --nat64
+  AETHER_INGRESS_NAT64             --ingress-nat64
   AETHER_GOOL_MODE                 classic for --gool-classic
   AETHER_WIW_OUTER_PEER            --wiw-outer
   AETHER_WIW_INNER_PEER            --wiw-inner
@@ -719,6 +726,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
                 set("AETHER_GOOL_INNER", next_value!())
             }
             "--nat64" => set("AETHER_NAT64", next_value!()),
+            "--ingress-nat64" => set("AETHER_INGRESS_NAT64", next_value!()),
             "--gool-classic" => {
                 set("AETHER_PROTOCOL", "gool");
                 set("AETHER_GOOL_MODE", "classic")

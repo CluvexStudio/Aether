@@ -108,6 +108,7 @@ pub(crate) async fn quick_verify_masque_peer(
     ech: Option<Vec<u8>>,
     noize: noize::NoizeConfig,
 ) -> bool {
+    let peer = crate::nat64::apply_ingress(peer).unwrap_or(peer);
     let (sni, opener) = match (crate::sni::current(), crate::opener::current()) {
         (Ok(sni), Ok(opener)) => (sni, opener),
         (Err(e), _) | (_, Err(e)) => {
@@ -437,6 +438,11 @@ pub(crate) async fn establish_masque(
         startup,
         label,
     } = hop;
+    let peer = if outer && !crate::handoff::enabled_for_hop(outer) {
+        crate::nat64::apply_ingress(peer)?
+    } else {
+        peer
+    };
     let sni = crate::sni::current()?;
     let (chans, internals) = quic::channels();
     let quic::Channels {
