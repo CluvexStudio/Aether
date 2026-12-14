@@ -142,37 +142,68 @@ speed while the exit stays in the helper's country.
 
 ```sh
 aether --h3 --handshake-via DE
+aether --h3 --handshake-via nat64:FI
 aether --h3 --handshake-via socks5://127.0.0.1:1080
 ```
 
 A two-letter region starts psiphon there and keeps it for the reconnects of the
-run; a `socks5://` or `http://` URL uses that proxy instead. The helper carries
-only the handshake, a few kilobytes, over an HTTP/2 tunnel of its own. It has to
-reach the Cloudflare node this line reaches, or the connection has nowhere to move
-to: from Iran, which lands on FRA, `DE` does. `--exit-loc` defaults to the region,
-so a session that came out anywhere else is refused rather than used, and the next
-try starts another psiphon. The move needs HTTP/3, because TCP cannot change its
-address, and an IPv4 gateway, so it does not combine with `--h2` or `-6`. It
-applies to the outer hop of `--gool` and `--mim` as well, whose inner hop then
-leaves from the same country. When the tunnel psiphon would start through carries
-no data, psiphon starts straight from this line.
+run; `nat64` (or `nat64:FI,DE,NL` / `nat64:<prefix>/96`) bootstraps the QUIC
+handshake directly via raw UDP through an answering NAT64 gateway (falling back
+to HTTP/2 over NAT64 when UDP is filtered); a `socks5://` or `http://` URL uses
+that proxy instead. The helper carries only the handshake, a few kilobytes. It
+has to reach the Cloudflare node this line reaches, or the connection has
+nowhere to move to: from Iran, which lands on FRA, `DE` and `nat64:FI` do.
+`--exit-loc` defaults to the region, so a session that came out anywhere else is
+refused rather than used, and the next try starts another psiphon. The move
+needs HTTP/3, because TCP cannot change its address, and an IPv4 gateway, so it
+does not combine with `--h2` or `-6`. It applies to the outer hop of `--gool`
+and `--mim` as well, whose inner hop then leaves from the same country. When the
+tunnel psiphon would start through carries no data, psiphon starts straight from
+this line.
 
-`--gool` has a way of its own that needs no helper. It dials its WireGuard hop
-through a public NAT64, so Cloudflare sees that NAT64's address and puts the exit
-in its country: the Netherlands, Britain, Finland or the United States. Aether
-leaves out the ones that do not answer, spreads users between the nearby ones, and
-dials directly only when none is left, which brings the exit back to your own
-country. `--nat64` or `--exit-loc` picks the country:
+`--gool` and `--gool-classic` have a way of their own that needs no helper. The
+inner WireGuard hop dials through a public NAT64, so Cloudflare sees that
+NAT64's address and puts the exit in its country: the Netherlands, Britain,
+Germany, Finland, or the United States. Aether leaves out the ones that do not
+answer, spreads users between the nearby ones, and dials directly only when none
+is left, which brings the exit back to your own country. `--nat64` or
+`--exit-loc` picks the country:
 
 ```sh
 aether --gool
 aether --gool --nat64 GB
+aether --gool-classic --nat64 NL
 aether --gool --exit-loc '!IR'
 ```
 
 `--nat64` takes a list of countries, of `/96` prefixes of your own, or of both, and
 gool then goes through those alone. `--nat64 off` always dials directly. With
 `--handshake-via` gool dials directly unless you name a NAT64.
+
+For IPv6-only lines or outer-hop NAT64 testing, `--ingress-nat64 <spec>`
+(`AETHER_INGRESS_NAT64`) explicitly rewrites public unicast IPv4 outer MASQUE
+and WireGuard gateways through the given country code or `/96` prefix (loopback,
+private, and IPv6 addresses are never rewritten).
+
+#### Self-hosted NAT64 relay (Jool / Tayga)
+
+Public NAT64 gateways share bandwidth and can rate-limit or drop UDP. On a
+dual-stack VPS with a routed `/96` IPv6 prefix (for example `2001:db8:64::/96`),
+run kernel-space Jool (Debian/Ubuntu) or user-space Tayga:
+
+```sh
+sudo apt-get install -y jool-dkms jool-tools
+sudo modprobe jool
+sudo jool instance add "aether64" --netfilter --pool6 2001:db8:64::/96
+sudo sysctl -w net.ipv6.conf.all.forwarding=1 net.ipv4.ip_forward=1
+```
+
+Then pass that prefix to Aether:
+
+```sh
+aether --gool --nat64 2001:db8:64::/96
+aether --h3 --handshake-via nat64:2001:db8:64::/96
+```
 
 ## Finding an endpoint
 
@@ -802,10 +833,11 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_REPROVISION` | replace an identity Cloudflare refused |
 | `AETHER_QUICK_RECONNECT` | reuse the saved endpoint |
 | `AETHER_MASQUE_HTTP2`, `AETHER_MASQUE_H2_PEER` | HTTP/2 carrier; `--h3` sets it to `0` |
-| `AETHER_HANDSHAKE_VIA` | `--handshake-via`: a region, where psiphon is started, or a proxy URL for the HTTP/3 handshake |
+| `AETHER_HANDSHAKE_VIA` | `--handshake-via`: region (psiphon), `nat64[:spec]`, or proxy URL for the HTTP/3 handshake |
 | `AETHER_OPENER` | what opens a UDP flow: `auto`, `stun`, `quic-v2` or `off` |
 | `AETHER_QUIC_V2` | `0` leaves the QUIC v2 packet out of the opener |
-| `AETHER_NAT64` | how `gool` reaches its WireGuard hop: `auto`, `off`, countries or `/96` prefixes |
+| `AETHER_NAT64` | how `gool` and `gool-classic` reach their inner WireGuard hop: `auto`, `off`, countries or `/96` prefixes |
+| `AETHER_INGRESS_NAT64` | `--ingress-nat64`: opt-in outer-hop NAT64 country or `/96` prefix for public unicast IPv4 gateways |
 | `AETHER_MASQUE_SNI` | server names of the MASQUE ClientHello: one name, a comma list, or `auto` (default: `www.cloudflare.com`, then a few others); the HTTP host stays `cloudflareaccess.com` |
 | `AETHER_ECH` | `auto` or a base64 config, for MASQUE and the WARP API |
 | `AETHER_ECH_DNS` | resolver `--ech auto` asks (`udp://`, `tcp://` or `https://`) |

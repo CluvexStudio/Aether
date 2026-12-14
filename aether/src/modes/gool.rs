@@ -133,13 +133,13 @@ pub(crate) async fn run_gool(
         inner_peer = Some(inner_peer_now);
 
         let started = Instant::now();
-        match run_warp_in_warp(
+        match Box::pin(run_warp_in_warp(
             primary.clone(),
             secondary.clone(),
             peer,
             inner_peer_now,
             &listeners,
-        )
+        ))
         .await
         {
             Ok(()) => log::warn!("[-] gool tunnel closed; reconnecting"),
@@ -169,16 +169,79 @@ async fn run_warp_in_warp(
         establish_wg(&primary, peer, TUNNEL_MTU, true, 5, "outer").await?;
     tasks.push(outer_exit.abort_handle());
 
-    let (forwarder, _forwarder_guard) = spawn_udp_forwarder(&outer_stack, inner_peer).await?;
-    log::info!("[+] inner endpoint {inner_peer} tunneled through outer warp via {forwarder}");
-
-    log::info!("[*] establishing inner WARP tunnel (warp-in-warp)...");
-    let (inner_stack, mut inner_exit) =
-        establish_wg(&secondary, forwarder, INNER_MTU, false, 20, "inner").await?;
-    tasks.push(inner_exit.abort_handle());
-
     let policy = exitloc::Policy::from_env();
-    exitloc::settle(&inner_stack, &policy, "warp-in-warp").await?;
+    let setting = nat64::setting()?;
+    let mut prefixes = nat64::prefixes(&setting, policy.as_ref(), &secondary.device_id);
+    let auto = setting == nat64::Setting::Auto;
+    if auto && inner_peer.is_ipv4() && !prefixes.is_empty() {
+        let answers = prefixes
+            .iter()
+            .map(|prefix| nat64_answers(&outer_stack, prefix));
+        let mut answers = futures::future::join_all(answers).await.into_iter();
+        prefixes.retain(|prefix| {
+            let answered = answers.next().unwrap_or(false);
+            if !answered {
+                log::info!("[-] the NAT64 {prefix} does not answer, leaving it out");
+            }
+            answered
+        });
+    }
+    let routes = plan_routes(vec![inner_peer], &prefixes, auto);
+
+    let mut chosen: Option<(InnerRoute, netstack::StackHandle, TunnelExit, TaskGuard)> = None;
+    let mut last_error = AetherError::from(TunnelError::NoWireGuardEndpoint);
+    let mut through_nat64 = false;
+
+    for route in routes {
+        if through_nat64 && route.nat64.is_none() {
+            log::warn!(
+                "[-] no NAT64 carried the inner wireguard hop, so gool-classic dials directly and comes out where you connect from"
+            );
+        }
+        through_nat64 = route.nat64.is_some();
+
+        let (forwarder, forwarder_guard) = spawn_udp_forwarder(&outer_stack, route.dial).await?;
+        log::info!("[*] inner endpoint {route} tunneled through outer warp via {forwarder}");
+
+        log::info!("[*] establishing inner WARP tunnel (warp-in-warp)...");
+        let (inner_stack, inner_exit) =
+            match establish_wg(&secondary, forwarder, INNER_MTU, false, 20, "inner").await {
+                Ok(hop) => hop,
+                Err(e) => {
+                    log::warn!("[-] inner wireguard {route} failed: {e}");
+                    last_error = e;
+                    continue;
+                }
+            };
+
+        match exitloc::settle(&inner_stack, &policy, "warp-in-warp").await {
+            Ok(()) => {
+                if let Some(prefix) = &route.nat64 {
+                    nat64::remember(prefix);
+                }
+                chosen = Some((route, inner_stack, inner_exit, forwarder_guard));
+                break;
+            }
+            Err(e) => {
+                inner_exit.abort();
+                let _ = inner_exit.await;
+                if !through_nat64 {
+                    outer_exit.abort();
+                    let _ = outer_exit.await;
+                    return Err(e);
+                }
+                log::warn!("[-] inner wireguard {route}: {e}");
+                last_error = e;
+            }
+        }
+    }
+
+    let Some((_inner_route, inner_stack, mut inner_exit, _forwarder_guard)) = chosen else {
+        outer_exit.abort();
+        let _ = outer_exit.await;
+        return Err(last_error);
+    };
+    tasks.push(inner_exit.abort_handle());
 
     #[derive(PartialEq)]
     enum Winner {

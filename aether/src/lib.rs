@@ -109,6 +109,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     upstream::check_setting()?;
     handoff::check_setting()?;
     nat64::check_setting()?;
+    nat64::check_ingress_setting()?;
     account::forget_api_ech();
     account::forget_answered_api_host();
 
@@ -178,9 +179,9 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         );
     }
 
-    if (protocol != Protocol::WarpInWarp || gool_classic()) && nat64::named()? {
+    if protocol != Protocol::WarpInWarp && nat64::named()? {
         log::warn!(
-            "[-] the NAT64 you named is ignored on {}; only gool over MASQUE goes through one",
+            "[-] the NAT64 you named is ignored on {}; only gool and gool-classic go through one",
             protocol.label()
         );
     }
