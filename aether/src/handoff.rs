@@ -258,6 +258,19 @@ fn helper_slot() -> &'static tokio::sync::Mutex<Option<Helper>> {
     SLOT.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
+// Only release a locally owned helper after the outer tunnel passed exit policy.
+// Keep the default warm cache for callers that prefer faster reconnects.
+pub(crate) async fn release_after_settle() {
+    if matches!(via(), Some(Via::Region(_)))
+        && std::env::var("AETHER_RELEASE_HELPER").as_deref() == Ok("1")
+    {
+        let retired = helper_slot().lock().await.take();
+        if retired.is_some() {
+            log::info!("[handoff] releasing idle helper");
+        }
+    }
+}
+
 pub(crate) struct Session(());
 
 pub(crate) fn session() -> Session {
