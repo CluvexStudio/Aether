@@ -8,6 +8,10 @@ pub(crate) async fn want_quick_reconnect(cached: &lastconn::LastConnection) -> b
         _ => {}
     }
 
+    if crate::efficiency::enabled() {
+        return true;
+    }
+
     let answer = prompt_line(&format!(
         "\nLast working gateway: {} (profile '{}')\nReconnect to it now without rescanning? [Y/n]: ",
         cached.peer, cached.profile

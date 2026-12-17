@@ -788,6 +788,7 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_HTTP_PROXY` | HTTP CONNECT listen address |
 | `AETHER_PROTOCOL` | `masque`, `wg`, `gool` |
 | `AETHER_SCAN` | scan mode |
+| `AETHER_EFFICIENT` | reduce idle network activity and reconnect churn |
 | `AETHER_NOIZE` | obfuscation profile |
 | `AETHER_IP` | `4`, `6`, `dual` |
 | `AETHER_PEER`, `AETHER_WG_PEER` | force an endpoint |

@@ -1279,7 +1279,8 @@ async fn run_with_bootstrap(
 
     let mut pending_outbound: VecDeque<Vec<u8>> = VecDeque::new();
     let mut pending_inbound: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
+    let keepalive_secs = crate::efficiency::masque_keepalive_secs(20);
+    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(keepalive_secs));
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ctrl_open = true;
     let mut outbound_open = true;

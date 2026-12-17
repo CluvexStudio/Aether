@@ -235,6 +235,9 @@ pub async fn lookup(stack: &StackHandle) -> Result<String> {
 
 pub async fn settle(stack: &StackHandle, policy: &Option<Policy>, what: &str) -> Result<()> {
     let Some(policy) = policy else {
+        if crate::efficiency::enabled() {
+            return Ok(());
+        }
         let stack = stack.clone();
         let what = what.to_string();
         tokio::spawn(async move {

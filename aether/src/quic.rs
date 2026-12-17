@@ -371,7 +371,14 @@ pub async fn run(
     flush(&mut conn, &sockets, datagram, &mut kept).await?;
 
     let mut out_buf = vec![0u8; 65535];
-    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
+    let efficient = crate::efficiency::enabled();
+    let keepalive_secs = crate::efficiency::masque_keepalive_secs(20);
+    let keepalive_period = Duration::from_secs(keepalive_secs);
+    let mut keepalive_interval = if efficient {
+        tokio::time::interval_at(tokio::time::Instant::now() + keepalive_period, keepalive_period)
+    } else {
+        tokio::time::interval(keepalive_period)
+    };
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut probe_interval = tokio::time::interval(Duration::from_millis(700));
@@ -428,8 +435,15 @@ pub async fn run(
                     log::trace!("recv {} bytes type={:?} version=0x{:x} from {}", data.len(), hdr.ty, hdr.version, from);
                 }
                 let info = quiche::RecvInfo { from, to: to_local };
-                if let Err(e) = conn.recv(&mut data, info) {
-                    log::trace!("recv error: {e}");
+                let received = match conn.recv(&mut data, info) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        log::trace!("recv error: {e}");
+                        false
+                    }
+                };
+                if efficient && received {
+                    keepalive_interval.reset();
                 }
             }
 
@@ -459,6 +473,8 @@ pub async fn run(
                                 Ok(framed) => {
                                     if let Err(e) = conn.dgram_send(&framed) {
                                         log::trace!("dgram_send: {e}");
+                                    } else if efficient {
+                                        keepalive_interval.reset();
                                     }
                                 }
                                 Err(e) => log::trace!("encap: {e}"),

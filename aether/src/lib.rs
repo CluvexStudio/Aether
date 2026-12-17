@@ -8,6 +8,7 @@ pub mod config;
 pub mod consts;
 pub mod dns;
 pub mod egress;
+mod efficiency;
 pub mod error;
 pub mod exitloc;
 pub mod ffi;

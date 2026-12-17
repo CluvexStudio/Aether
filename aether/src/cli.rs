@@ -74,6 +74,8 @@ Connection:
   --exit-loc-secs <n>      how often to recheck the exit country (default 60)
   --stats                  log how much has gone up and down and how long the
                            tunnel has been up (off by default)
+  --efficient              reduce idle network traffic and reconnect churn; may
+                           make tunnels less reliable on restrictive networks
   --stats-secs <n>         how often to log that line (default 60)
   --quick-reconnect        auto-accept reconnecting with the last known working gateway
   --no-quick-reconnect     always scan fresh, ignore any saved last-connection gateway
@@ -139,7 +141,9 @@ MASQUE-in-MASQUE endpoints:
                            left in the environment
 
 Scan mode:
-  --scan <mode>            turbo | balanced | thorough | verified | ironclad
+  --scan <mode>            quick | turbo | balanced | thorough | verified | ironclad
+                           quick checks a small sample and selects among responders
+  --quick                  shortcut for --scan quick
   --turbo                  stop at the first candidate that answers
   --balanced               default: collect a few, keep the fastest
   --thorough               sweep whole ranges, for when everything looks blocked
@@ -466,6 +470,7 @@ Environment variables:
   AETHER_UPSTREAM                  --upstream
   AETHER_MARK                      --mark
   AETHER_STATS                     --stats
+  AETHER_EFFICIENT                 --efficient
   AETHER_STATS_SECS                --stats-secs
   AETHER_EXIT_LOC                  --exit-loc
   AETHER_EXIT_LOC_SECS             --exit-loc-secs
@@ -630,6 +635,12 @@ pub fn parse_and_apply() -> crate::error::Result<Parsed> {
 }
 
 pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
+    // Set the mode before parsing options so explicit values override its
+    // defaults regardless of where --efficient appears.
+    if args.iter().any(|arg| arg == "--efficient") {
+        crate::settings::set("AETHER_EFFICIENT", "1");
+        crate::settings::set("AETHER_QUICK_RECONNECT", "1");
+    }
     let mut i = 0;
 
     while i < args.len() {
@@ -690,6 +701,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--exit-loc" => set("AETHER_EXIT_LOC", next_value!()),
             "--exit-loc-secs" => set("AETHER_EXIT_LOC_SECS", next_value!()),
             "--stats" => set("AETHER_STATS", "1"),
+            "--efficient" => {},
             "--stats-secs" => set("AETHER_STATS_SECS", next_value!()),
             "--quick-reconnect" => set("AETHER_QUICK_RECONNECT", "1"),
             "--no-quick-reconnect" => set("AETHER_QUICK_RECONNECT", "0"),
@@ -731,6 +743,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--protocol" => set("AETHER_PROTOCOL", next_value!()),
 
             "--scan" => set("AETHER_SCAN", next_value!()),
+            "--quick" => set("AETHER_SCAN", "quick"),
             "--turbo" => set("AETHER_SCAN", "turbo"),
             "--balanced" => set("AETHER_SCAN", "balanced"),
             "--thorough" => set("AETHER_SCAN", "thorough"),
