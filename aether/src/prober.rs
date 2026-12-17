@@ -478,6 +478,7 @@ impl IpScan {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanMode {
+    Quick,
     Turbo,
     Balanced,
     Thorough,
@@ -488,6 +489,7 @@ pub enum ScanMode {
 impl ScanMode {
     pub fn parse(s: &str) -> ScanMode {
         match s.trim().to_lowercase().as_str() {
+            "quick" => ScanMode::Quick,
             "turbo" | "fast" => ScanMode::Turbo,
             "thorough" | "deep" | "pro" => ScanMode::Thorough,
             "verified" | "proven" | "stealth" | "quiet" => ScanMode::Verified,
@@ -498,6 +500,7 @@ impl ScanMode {
 
     pub fn label(&self) -> &'static str {
         match self {
+            ScanMode::Quick => "quick",
             ScanMode::Turbo => "turbo",
             ScanMode::Balanced => "balanced",
             ScanMode::Thorough => "thorough",
@@ -508,6 +511,16 @@ impl ScanMode {
 
     fn strategy(&self) -> Strategy {
         match self {
+            ScanMode::Quick => Strategy {
+                concurrency: 12,
+                per_probe_timeout: Duration::from_millis(4000),
+                overall_deadline: Duration::from_secs(15),
+                quiet_after_first: Duration::from_secs(1),
+                target_successes: 3,
+                early_exit_first: false,
+                full_subnet: false,
+                sample_per_cidr: 8,
+            },
             ScanMode::Turbo => Strategy {
                 concurrency: 20,
                 per_probe_timeout: Duration::from_millis(6000),
@@ -665,6 +678,36 @@ pub async fn hunt_best_gateway_avoiding(
     mode: ScanMode,
     avoid: &HashSet<IpAddr>,
 ) -> Result<ProbeResult> {
+    let (best, _) = scan_gateway_candidates(probe, mode, avoid, &HashSet::new()).await?;
+    best.ok_or(AetherError::NoCleanEndpoint)
+}
+
+pub async fn hunt_best_gateway_efficient(
+    probe: &MasqueProbe,
+    mode: ScanMode,
+    avoid: &HashSet<IpAddr>,
+) -> Result<ProbeResult> {
+    if mode == ScanMode::Turbo || mode == ScanMode::Quick {
+        return hunt_best_gateway_avoiding(probe, mode, avoid).await;
+    }
+
+    let (quick, attempted) =
+        scan_gateway_candidates(probe, ScanMode::Quick, avoid, &HashSet::new()).await?;
+    if let Some(best) = quick {
+        return Ok(best);
+    }
+
+    log::info!("[*] quick MASQUE scan found no gateway; expanding scan");
+    let (best, _) = scan_gateway_candidates(probe, mode, avoid, &attempted).await?;
+    best.ok_or(AetherError::NoCleanEndpoint)
+}
+
+async fn scan_gateway_candidates(
+    probe: &MasqueProbe,
+    mode: ScanMode,
+    avoid: &HashSet<IpAddr>,
+    skip: &HashSet<SocketAddr>,
+) -> Result<(Option<ProbeResult>, HashSet<SocketAddr>)> {
     let mut st = mode.strategy();
     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
     let timeout = st.per_probe_timeout;
@@ -685,7 +728,10 @@ pub async fn hunt_best_gateway_avoiding(
         st.target_successes = st.target_successes.min(MASQUE_H3_ENOUGH);
         st.quiet_after_first = st.quiet_after_first.min(MASQUE_H3_LAST_LOOK);
     }
-    let candidates = leave_out(candidates, avoid);
+    let candidates = leave_out(candidates, avoid)
+        .into_iter()
+        .filter(|(ip, port)| !skip.contains(&SocketAddr::new(*ip, *port)))
+        .collect::<Vec<_>>();
     if !avoid.is_empty() {
         log::info!(
             "[*] leaving {} gateway(s) out of this scan for now",
@@ -709,9 +755,18 @@ pub async fn hunt_best_gateway_avoiding(
     let ironclad = mode == ScanMode::Ironclad;
     let count = probe.guises.len();
     let turn = rand::random::<u32>() as usize;
+    let attempted = (mode == ScanMode::Quick)
+        .then(|| Arc::new(std::sync::Mutex::new(HashSet::new())));
+    let attempted_probes = attempted.clone();
 
     let stream = futures::stream::iter(candidates.into_iter().enumerate().map(
         |(index, (ip, port))| {
+            if let Some(attempted) = &attempted_probes {
+                attempted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(SocketAddr::new(ip, port));
+            }
             verify_one(
                 probe,
                 ip,
@@ -724,7 +779,7 @@ pub async fn hunt_best_gateway_avoiding(
     ))
     .buffer_unordered(st.concurrency);
 
-    match select_best(stream, &st, &probe.guises).await {
+    let best = match select_best(stream, &st, &probe.guises).await {
         Some(pr) => {
             log::info!(
                 "[+] best gateway {}:{} rtt={:?}{}",
@@ -733,10 +788,17 @@ pub async fn hunt_best_gateway_avoiding(
                 pr.rtt,
                 other_guise(&probe.guises, &pr)
             );
-            Ok(pr)
+            Some(pr)
         }
-        None => Err(AetherError::NoCleanEndpoint),
-    }
+        None => None,
+    };
+    let attempted = attempted.map_or_else(HashSet::new, |attempted| {
+        attempted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    Ok((best, attempted))
 }
 
 async fn select_best<S>(stream: S, st: &Strategy, guises: &[Guise]) -> Option<ProbeResult>

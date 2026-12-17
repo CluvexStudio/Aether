@@ -369,6 +369,8 @@ pub struct ScanRequest {
 
 impl ScanRequest {
     pub fn for_transport(transport: Transport) -> Self {
+        let noize_profile = crate::efficiency::default_noize_profile("firewall");
+        let wg_profile = crate::efficiency::default_noize_profile("balanced");
         Self {
             transport,
             mode: "balanced".to_string(),
@@ -376,8 +378,8 @@ impl ScanRequest {
             ports: transport.default_ports(),
             excluded: HashSet::new(),
             ech_config_list: None,
-            noize: noize::from_profile("firewall"),
-            aethernoize: aethernoize::from_profile("balanced"),
+            noize: noize::from_profile(noize_profile),
+            aethernoize: aethernoize::from_profile(wg_profile),
         }
     }
 
@@ -465,14 +467,16 @@ pub struct TunnelSpec {
 
 impl TunnelSpec {
     pub fn for_transport(transport: Transport) -> Self {
+        let noize_profile = crate::efficiency::default_noize_profile("firewall");
+        let wg_profile = crate::efficiency::default_noize_profile("balanced");
         Self {
             transport,
             socks: SocketAddr::from(([127, 0, 0, 1], 1819)),
             http: None,
             ech: None,
-            noize: noize::from_profile("firewall"),
-            aethernoize: aethernoize::from_profile("balanced"),
-            keepalive: 5,
+            noize: noize::from_profile(noize_profile),
+            aethernoize: aethernoize::from_profile(wg_profile),
+            keepalive: crate::efficiency::wireguard_keepalive_secs(),
             verify_timeout: Duration::from_secs(10),
         }
     }

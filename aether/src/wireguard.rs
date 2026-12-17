@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::aethernoize::{self, AetherNoizeConfig};
 use crate::error::{AetherError, Result};
@@ -92,6 +92,27 @@ pub struct EstablishedSession {
     client_id: [u8; 3],
 }
 
+#[derive(Default)]
+struct HealthActivity {
+    unanswered_since: Option<Instant>,
+}
+
+impl HealthActivity {
+    // A single unanswered user packet starts a health window. Further packets
+    // share it until inbound tunnel traffic confirms the data plane.
+    fn sent_user_packet(&mut self) -> bool {
+        if self.unanswered_since.is_some() {
+            return false;
+        }
+        self.unanswered_since = Some(Instant::now());
+        true
+    }
+
+    fn received_tunnel_packet(&mut self) -> bool {
+        self.unanswered_since.take().is_some()
+    }
+}
+
 impl WgTunnel {
     pub async fn new(cfg: WgConfig, inbound_tx: mpsc::Sender<Vec<u8>>) -> Result<Self> {
         let (sock, _, detour) = crate::upstream::bind_via_upstream(cfg.peer_endpoint).await?;
@@ -158,10 +179,19 @@ impl WgTunnel {
         let client_id_h = self.client_id;
         let peer = self.peer;
         let local_ipv4 = self.local_ipv4;
+        let efficient = crate::efficiency::enabled();
 
         let last_valid_rx: Arc<StdMutex<Instant>> = Arc::new(StdMutex::new(Instant::now()));
         let last_valid_rx_r = last_valid_rx.clone();
         let last_valid_rx_h = last_valid_rx.clone();
+        let health_activity = efficient.then(|| Arc::new(StdMutex::new(HealthActivity::default())));
+        let health_activity_r = health_activity.clone();
+        let health_activity_s = health_activity.clone();
+        let health_activity_h = health_activity;
+        let health_changed = efficient.then(|| Arc::new(Notify::new()));
+        let health_changed_r = health_changed.clone();
+        let health_changed_s = health_changed.clone();
+        let health_changed_h = health_changed;
 
         let recv_task = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_PACKET];
@@ -191,6 +221,13 @@ impl WgTunnel {
                             TunnResult::WriteToTunnelV4(pkt, _)
                             | TunnResult::WriteToTunnelV6(pkt, _) => {
                                 *last_valid_rx_r.lock() = Instant::now();
+                                if let (Some(activity), Some(changed)) =
+                                    (&health_activity_r, &health_changed_r)
+                                {
+                                    if activity.lock().received_tunnel_packet() {
+                                        changed.notify_one();
+                                    }
+                                }
                                 let pkt_vec = pkt.to_vec();
                                 drop(tunn);
                                 let _ = inbound_tx.send(pkt_vec).await;
@@ -223,6 +260,11 @@ impl WgTunnel {
             let mut out_buf = vec![0u8; MAX_PACKET];
             let mut post_hs_junk_sent = false;
             while let Some(ip_packet) = outbound_rx.recv().await {
+                if let (Some(activity), Some(changed)) = (&health_activity_s, &health_changed_s) {
+                    if activity.lock().sent_user_packet() {
+                        changed.notify_one();
+                    }
+                }
                 let mut tunn = tunn_w.lock().await;
 
                 match tunn.encapsulate(&ip_packet, &mut out_buf) {
@@ -259,7 +301,14 @@ impl WgTunnel {
         });
 
         let timer_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(TIMER_TICK);
+            // BoringTun's timer work is periodic; efficient mode halves idle
+            // wakeups while keeping timer work responsive within 500 ms.
+            let tick = if efficient {
+                Duration::from_millis(500)
+            } else {
+                TIMER_TICK
+            };
+            let mut interval = tokio::time::interval(tick);
             let mut tmp = vec![0u8; MAX_PACKET];
             loop {
                 interval.tick().await;
@@ -281,16 +330,37 @@ impl WgTunnel {
         let health_task = tokio::spawn(async move {
             let mut out_buf = vec![0u8; MAX_PACKET];
             loop {
-                tokio::time::sleep(health_check_pause()).await;
-
-                let idle = last_valid_rx_h.lock().elapsed();
-                if idle >= stale_timeout {
-                    log::warn!(
-                        "[wg] no valid data from peer {} in {:?}; tunnel considered dead",
-                        peer,
-                        idle
-                    );
-                    return Err::<(), AetherError>(AetherError::from(WireGuardError::Stale));
+                if let (Some(activity), Some(changed)) = (&health_activity_h, &health_changed_h) {
+                    if activity.lock().unanswered_since.is_none() {
+                        changed.notified().await;
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(health_check_pause()) => {}
+                        _ = changed.notified() => continue,
+                    }
+                    let unanswered_since = activity.lock().unanswered_since;
+                    let Some(unanswered_since) = unanswered_since else { continue; };
+                    let unanswered = unanswered_since.elapsed();
+                    if unanswered >= stale_timeout {
+                        log::warn!(
+                            "[wg] no data-plane response from peer {} for {:?}; tunnel considered dead",
+                            peer,
+                            unanswered
+                        );
+                        return Err::<(), AetherError>(AetherError::from(WireGuardError::Stale));
+                    }
+                } else {
+                    tokio::time::sleep(health_check_pause()).await;
+                    let idle = last_valid_rx_h.lock().elapsed();
+                    if idle >= stale_timeout {
+                        log::warn!(
+                            "[wg] no valid data from peer {} in {:?}; tunnel considered dead",
+                            peer,
+                            idle
+                        );
+                        return Err::<(), AetherError>(AetherError::from(WireGuardError::Stale));
+                    }
                 }
 
                 let probe = build_dataplane_probe(local_ipv4);

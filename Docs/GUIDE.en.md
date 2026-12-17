@@ -36,8 +36,9 @@ Run `./aether help` (or `--help`) to see the full list — every flag, every env
 --wiw-outer <ip:port>     force the outer hop of the classic gool (the one your network sees)
 --wiw-inner <ip:port>     force the inner hop of the classic gool (reached through the outer)
 --masque / --wg / --gool / --gool-classic  choose the transport
---scan <mode>             turbo | balanced | thorough | stealth | ironclad
---turbo/--balanced/--thorough/--stealth/--ironclad  shortcuts for --scan
+--scan <mode>             quick | turbo | balanced | thorough | verified | ironclad
+--quick/--turbo/--balanced/--thorough/--stealth/--ironclad  shortcuts for --scan
+--efficient               reduce idle network traffic and reconnect churn
 --noize <profile>         obfuscation profile
 --h2, --http2             use HTTP/2 instead of HTTP/3 for MASQUE
 --handshake-via <CC|url>  make the HTTP/3 handshake abroad, then move the connection here: a foreign exit at full speed
@@ -79,13 +80,15 @@ Because there are two hops, the classic gool has to find two addresses, and by d
 
 Aether does not nail any address inside itself. The reason is simple: every network and every operator is different, and an address that works on one network today may not respond at all on another. So instead of guessing, it runs a scan: it tries a set of different addresses and ports, measures the real response and the response time (ping), and picks the best one it finds.
 
-At startup it asks how serious the scan should be. You have five modes:
+At startup it asks how serious the scan should be. The standard modes are:
 
 - **turbo** — fast, satisfied with the first answer it catches. For when you just want to connect quickly.
 - **balanced** — the default, balanced mode. Good for most situations.
 - **thorough** — deep, looks for the best ping. Slower but a higher-quality result.
 - **stealth** — calm and patient. Scans slowly to make less noise on the network.
 - **ironclad** — the slowest but the most certain. All other modes decide a candidate is good based on a handshake and a small data-plane probe. Ironclad goes further: it first gathers a shortlist of handshake-verified candidates the same way balanced does, then for each one it opens a full, real tunnel, sends a genuine HTTP request through it, and waits for a real response — the same kind of check tools like v2ray/xray use to confirm a proxy actually works end to end, not just that it answers a probe. The candidate with the fastest real round trip wins. Use this when you've been burned by a gateway that looked fine during scanning but didn't pass real traffic once connected.
+
+`quick` is an additional scan mode for a small sample of endpoints. `--efficient` runs this first and expands to your selected scan mode only if it finds no working endpoint.
 
 It also asks whether to look on IPv4 addresses, IPv6, or both. If your network has no IPv6, stay on IPv4.
 
@@ -210,7 +213,8 @@ Every prompt has a variable equivalent. If you set a variable beforehand, Aether
 - `AETHER_PROTOCOL` — protocol: `masque`, `wg`, or `gool`. `gool` is gool over MASQUE; add `AETHER_GOOL_MODE=classic` (or pass `--gool-classic`) for the classic gool.
 - `AETHER_SOCKS` — the proxy listen address. Default `127.0.0.1:1819`.
 - `AETHER_NOIZE` — obfuscation profile (explained above).
-- `AETHER_SCAN` — scan mode: `turbo`, `balanced`, `thorough`, `stealth`, `ironclad`.
+- `AETHER_SCAN` — scan mode: `quick`, `turbo`, `balanced`, `thorough`, `verified` (`stealth` alias), `ironclad`.
+- `AETHER_EFFICIENT` (`--efficient`) — reduce idle network activity and reconnect churn; lengthens keepalives, skips idle WireGuard health probes, stages scans, and reuses a cached endpoint automatically when available. Some restrictive networks may drop an idle tunnel sooner.
 - `AETHER_IP` — IP version for scanning: IPv4, IPv6, or both.
 
 ### Specific to MASQUE

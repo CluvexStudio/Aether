@@ -20,6 +20,7 @@ pub struct WgProbeResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WgScanMode {
+    Quick,
     Turbo,
     Balanced,
     Thorough,
@@ -30,6 +31,7 @@ pub enum WgScanMode {
 impl WgScanMode {
     pub fn parse(s: &str) -> WgScanMode {
         match s.trim().to_lowercase().as_str() {
+            "quick" => WgScanMode::Quick,
             "turbo" | "fast" => WgScanMode::Turbo,
             "thorough" | "deep" | "pro" => WgScanMode::Thorough,
             "verified" | "proven" | "stealth" | "quiet" => WgScanMode::Verified,
@@ -40,6 +42,7 @@ impl WgScanMode {
 
     pub fn label(&self) -> &'static str {
         match self {
+            WgScanMode::Quick => "quick",
             WgScanMode::Turbo => "turbo",
             WgScanMode::Balanced => "balanced",
             WgScanMode::Thorough => "thorough",
@@ -50,6 +53,17 @@ impl WgScanMode {
 
     fn strategy(&self) -> WgStrategy {
         match self {
+            WgScanMode::Quick => WgStrategy {
+                concurrency: 8,
+                per_probe_timeout: Duration::from_millis(4000),
+                overall_deadline: Duration::from_secs(15),
+                quiet_after_first: Duration::from_secs(1),
+                target_successes: 3,
+                early_exit_first: false,
+                full_subnet: false,
+                sample_per_cidr: 8,
+                pool_port_waves: 1,
+            },
             WgScanMode::Turbo => WgStrategy {
                 concurrency: 12,
                 per_probe_timeout: Duration::from_millis(5000),
@@ -143,11 +157,43 @@ pub async fn hunt_best_wg_endpoint(probe: &WgProbe, mode: WgScanMode) -> Result<
         .ok_or(AetherError::NoCleanEndpoint)
 }
 
+pub async fn hunt_best_wg_endpoint_efficient(
+    probe: &WgProbe,
+    mode: WgScanMode,
+) -> Result<WgProbeResult> {
+    if matches!(mode, WgScanMode::Turbo | WgScanMode::Quick) {
+        return hunt_best_wg_endpoint(probe, mode).await;
+    }
+
+    let (quick, attempted) = hunt_wg_endpoints_tracked(probe, WgScanMode::Quick, 1).await?;
+    if let Some(best) = quick.into_iter().next() {
+        return Ok(best);
+    }
+
+    log::info!("[*] quick WireGuard scan found no endpoint; expanding scan");
+    let mut expanded_probe = probe.clone();
+    expanded_probe.excluded.extend(attempted);
+    hunt_best_wg_endpoint(&expanded_probe, mode).await
+}
+
 pub async fn hunt_wg_endpoints(
     probe: &WgProbe,
     mode: WgScanMode,
     want: usize,
 ) -> Result<Vec<WgProbeResult>> {
+    let (results, _) = hunt_wg_endpoints_tracked(probe, mode, want).await?;
+    if results.is_empty() {
+        Err(AetherError::NoCleanEndpoint)
+    } else {
+        Ok(results)
+    }
+}
+
+async fn hunt_wg_endpoints_tracked(
+    probe: &WgProbe,
+    mode: WgScanMode,
+    want: usize,
+) -> Result<(Vec<WgProbeResult>, HashSet<SocketAddr>)> {
     let want = want.max(1);
     let mut st = mode.strategy();
     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
@@ -176,11 +222,22 @@ pub async fn hunt_wg_endpoints(
     );
 
     let ironclad = mode == WgScanMode::Ironclad;
+    let attempted = (mode == WgScanMode::Quick)
+        .then(|| Arc::new(std::sync::Mutex::new(HashSet::new())));
+    let attempted_probes = attempted.clone();
 
     let stream = futures::stream::iter(
         candidates
             .into_iter()
-            .map(|(ip, port)| verify_one_wg(probe, ip, port, timeout, ironclad)),
+            .map(move |(ip, port)| {
+                if let Some(attempted) = &attempted_probes {
+                    attempted
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(SocketAddr::new(ip, port));
+                }
+                verify_one_wg(probe, ip, port, timeout, ironclad)
+            }),
     )
     .buffer_unordered(st.concurrency);
     tokio::pin!(stream);
@@ -222,7 +279,12 @@ pub async fn hunt_wg_endpoints(
                     Some(Some(pr)) => {
                         log::info!("[+] wg candidate ok {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
                         if st.early_exit_first {
-                            return Ok(vec![pr]);
+                            let attempted = attempted.as_ref().map_or_else(HashSet::new, |set| {
+                                set.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .clone()
+                            });
+                            return Ok((vec![pr], attempted));
                         }
                         verified.push(pr);
                         found += 1;
@@ -231,7 +293,6 @@ pub async fn hunt_wg_endpoints(
                             log::info!("[+] found {want} endpoints on separate addresses");
                             break;
                         }
-
 
                         if st.target_successes > 0 && found >= st.target_successes && quiet_until.is_none() {
                             log::info!("[+] reached target of {} endpoints, selecting best", st.target_successes);
@@ -261,14 +322,24 @@ pub async fn hunt_wg_endpoints(
 
     let picked = distinct_by_ip(&verified);
     if picked.is_empty() {
-        return Err(AetherError::NoCleanEndpoint);
+        let attempted = attempted.as_ref().map_or_else(HashSet::new, |set| {
+            set.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
+        return Ok((Vec::new(), attempted));
     }
 
     for pr in picked.iter().take(want) {
         log::info!("[+] wg endpoint {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
     }
 
-    Ok(picked.into_iter().take(want).collect())
+    let attempted = attempted.map_or_else(HashSet::new, |set| {
+        set.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    Ok((picked.into_iter().take(want).collect(), attempted))
 }
 
 fn distinct_by_ip(found: &[WgProbeResult]) -> Vec<WgProbeResult> {

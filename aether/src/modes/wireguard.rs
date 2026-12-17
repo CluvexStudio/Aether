@@ -87,7 +87,7 @@ fn wg_keepalive_secs() -> u16 {
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(5)
+        .unwrap_or_else(crate::efficiency::wireguard_keepalive_secs)
 }
 
 fn wg_profile_candidates() -> Vec<(String, aethernoize::AetherNoizeConfig)> {
@@ -119,7 +119,6 @@ async fn hunt_wg_peer_with_profile(
     profile: aethernoize::AetherNoizeConfig,
     excluded: &HashSet<SocketAddr>,
 ) -> Result<SocketAddr> {
-    let mode = wg_prober::WgScanMode::parse(mode_str);
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
 
@@ -134,7 +133,12 @@ async fn hunt_wg_peer_with_profile(
         excluded: excluded.clone(),
     };
 
-    let best = wg_prober::hunt_best_wg_endpoint(&probe, mode).await?;
+    let mode = wg_prober::WgScanMode::parse(mode_str);
+    let best = if crate::efficiency::enabled() {
+        wg_prober::hunt_best_wg_endpoint_efficient(&probe, mode).await?
+    } else {
+        wg_prober::hunt_best_wg_endpoint(&probe, mode).await?
+    };
     Ok(SocketAddr::new(best.ip, best.port))
 }
 
@@ -144,7 +148,7 @@ pub(crate) fn wg_reconnect_delay() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .map(|v| v.min(86_400))
-        .unwrap_or(2);
+        .unwrap_or_else(crate::efficiency::reconnect_delay_secs);
     std::time::Duration::from_secs(secs)
 }
 

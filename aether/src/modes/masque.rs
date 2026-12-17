@@ -42,7 +42,7 @@ pub(crate) fn masque_reconnect_delay() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .map(|v| v.min(86_400))
-        .unwrap_or(2);
+        .unwrap_or_else(crate::efficiency::reconnect_delay_secs);
     std::time::Duration::from_secs(secs)
 }
 
@@ -79,7 +79,11 @@ pub(crate) async fn hunt_masque_peer(
         local_ipv4: parse_local_v4(&identity.ipv4),
     };
 
-    let best = prober::hunt_best_gateway_avoiding(&probe, mode, avoid).await?;
+    let best = if crate::efficiency::enabled() {
+        prober::hunt_best_gateway_efficient(&probe, mode, avoid).await?
+    } else {
+        prober::hunt_best_gateway_avoiding(&probe, mode, avoid).await?
+    };
     let guise = &probe.guises[best.guise];
     if let Some(what) = guise.apart_from(&probe.guises[0]) {
         log::warn!("[-] the scan reached gateways only with {what}; switching to it");

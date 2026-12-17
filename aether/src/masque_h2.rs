@@ -9,7 +9,7 @@ use boring::x509::X509;
 use bytes::Bytes;
 use http::Method;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::consts;
 use crate::error::{AetherError, Result};
@@ -123,7 +123,7 @@ fn h2_keepalive_interval() -> Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .map(|v| v.min(86_400))
-        .unwrap_or(15);
+        .unwrap_or(crate::efficiency::masque_keepalive_secs(15));
     Duration::from_secs(secs)
 }
 
@@ -465,6 +465,7 @@ pub async fn run(
     let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
     let quiet = cfg.quiet;
     let data_check = masque::data_check_enabled();
+    let efficient = crate::efficiency::enabled();
     let mut ready_tx = ready_tx;
     let mut ready_fired = false;
     let mut validate_successes: u32 = 0;
@@ -496,9 +497,17 @@ pub async fn run(
     // to wait for the edge's window to open would stop poll_data from being
     // polled as well, so a busy upload would stall the download alongside it.
     let (sender_tx, sender_rx) = mpsc::channel::<SenderMsg>(16);
+    let (activity_tx, mut activity_rx) = if efficient {
+        let (tx, rx) = watch::channel(());
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let (outcome_tx, mut sender_outcome) = oneshot::channel::<Result<()>>();
     let sender_task = tokio::spawn(async move {
-        let _ = outcome_tx.send(pump_outbound(send_stream, outbound_rx, sender_rx).await);
+        let _ = outcome_tx.send(
+            pump_outbound(send_stream, outbound_rx, sender_rx, activity_tx).await,
+        );
     });
     let _sender_guard = AbortOnDrop(sender_task.abort_handle());
 
@@ -527,9 +536,17 @@ pub async fn run(
     probe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let keepalive_period = h2_keepalive_interval();
-    let mut keepalive_interval = tokio::time::interval(keepalive_period);
+    let mut keepalive_interval = if efficient {
+        tokio::time::interval_at(
+            tokio::time::Instant::now() + keepalive_period,
+            keepalive_period,
+        )
+    } else {
+        tokio::time::interval(keepalive_period)
+    };
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut awaiting_pong = false;
+    let mut activity_open = true;
     let mut pong_deadline: Option<Instant> = None;
     let keepalive_timeout = h2_keepalive_timeout();
 
@@ -573,11 +590,28 @@ pub async fn run(
                 }
             }
 
+            activity = async {
+                activity_rx
+                    .as_mut()
+                    .expect("activity receiver exists in efficient mode")
+                    .changed()
+                    .await
+            }, if efficient && activity_open => {
+                if activity.is_ok() {
+                    keepalive_interval.reset();
+                } else {
+                    activity_open = false;
+                }
+            }
+
             pong = std::future::poll_fn(|cx| ping_pong.poll_pong(cx)), if awaiting_pong => {
                 match pong {
                     Ok(_) => {
                         awaiting_pong = false;
                         pong_deadline = None;
+                        if efficient {
+                            keepalive_interval.reset();
+                        }
                         log::debug!("[h2] keepalive pong received");
                     }
                     Err(e) => {
@@ -624,6 +658,9 @@ pub async fn run(
             data = futures::future::poll_fn(|cx| recv_body.poll_data(cx)) => {
                 match data {
                     Some(Ok(chunk)) => {
+                        if efficient && !chunk.is_empty() {
+                            keepalive_interval.reset();
+                        }
                         let _ = recv_body.flow_control().release_capacity(chunk.len());
                         capsules.push(&chunk);
                         let got_data = drain_capsules(&mut capsules, &inbound_tx, &addr_tx);
@@ -681,6 +718,7 @@ async fn pump_outbound(
     mut send: h2::SendStream<Bytes>,
     mut outbound_rx: mpsc::Receiver<Vec<u8>>,
     mut control_rx: mpsc::Receiver<SenderMsg>,
+    activity_tx: Option<watch::Sender<()>>,
 ) -> Result<()> {
     let mut batch: Vec<u8> = Vec::with_capacity(H2_SEND_BATCH_BYTES);
 
@@ -718,6 +756,9 @@ async fn pump_outbound(
                 let framed = Bytes::copy_from_slice(&batch);
                 batch.clear();
                 send_capsule(&mut send, framed).await?;
+                if let Some(activity_tx) = &activity_tx {
+                    activity_tx.send_replace(());
+                }
             }
         }
     }

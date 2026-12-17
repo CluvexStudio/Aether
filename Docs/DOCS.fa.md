@@ -513,6 +513,7 @@ cargo build --release --bin aether   # فقط باینری
 | `AETHER_HTTP_PROXY` | نشانی لیسنر HTTP CONNECT |
 | `AETHER_PROTOCOL` | `masque`، `wg`، `gool` |
 | `AETHER_SCAN` | حالت اسکن |
+| `AETHER_EFFICIENT` | کاهش ترافیک شبکه هنگام بی‌کاری و تلاش‌های اتصال مجدد |
 | `AETHER_NOIZE` | پروفایل مبهم‌سازی |
 | `AETHER_IP` | `4`، `6`، `dual` |
 | `AETHER_PEER`، `AETHER_WG_PEER` | تحمیل یک نقطه‌ی اتصال |

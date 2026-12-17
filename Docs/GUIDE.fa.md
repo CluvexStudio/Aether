@@ -35,8 +35,9 @@ Aether رو می‌شه سه‌جوری کنترل کرد، و می‌تونی �
 --wiw-outer <ip:port>     تعیین دستی هاپ بیرونی gool کلاسیک (همونی که شبکه‌ت می‌بینه)
 --wiw-inner <ip:port>     تعیین دستی هاپ داخلی gool کلاسیک (از داخل هاپ بیرونی)
 --masque / --wg / --gool / --gool-classic  انتخاب پروتکل
---scan <mode>             turbo | balanced | thorough | stealth | ironclad
---turbo/--balanced/--thorough/--stealth/--ironclad  میانبر برای --scan
+--scan <mode>             quick | turbo | balanced | thorough | verified | ironclad
+--quick/--turbo/--balanced/--thorough/--stealth/--ironclad  میانبر برای --scan
+--efficient               کاهش ترافیک شبکه هنگام بی‌کاری و تلاش‌های اتصال مجدد
 --noize <profile>         پروفایل استتار
 --h2, --http2             استفاده از HTTP/2 به‌جای HTTP/3 برای MASQUE
 --fragment                فرگمنت کردن TLS ClientHello (MASQUE روی HTTP/2، و فراخوانی‌های WARP API)
@@ -205,7 +206,8 @@ Reconnect to it now without rescanning? [Y/n]:
 - `AETHER_PROTOCOL` — پروتکل: `masque`، `wg`، یا `gool`. `gool` یعنی gool روی MASQUE؛ برای gool کلاسیک `AETHER_GOOL_MODE=classic` رو هم بذار (یا `--gool-classic` بده).
 - `AETHER_SOCKS` — آدرس گوش‌دادن پراکسی. پیش‌فرض `127.0.0.1:1819`.
 - `AETHER_NOIZE` — پروفایل استتار (بالاتر توضیح داده شد).
-- `AETHER_SCAN` — حالت اسکن: `turbo`، `balanced`، `thorough`، `stealth`، `ironclad`.
+- `AETHER_SCAN` — حالت اسکن: `quick`، `turbo`، `balanced`، `thorough`، `verified` (نام مستعار `stealth`)، `ironclad`.
+- `AETHER_EFFICIENT` (`--efficient`) — کاهش ترافیک شبکه هنگام بی‌کاری و تلاش‌های اتصال مجدد؛ keepaliveها را دیرتر می‌فرستد، پروب سلامت WireGuard را هنگام بی‌کاری کنار می‌گذارد، اسکن را مرحله‌ای می‌کند و در صورت وجود، گیت‌وی ذخیره‌شده را خودکار امتحان می‌کند. بعضی شبکه‌های محدودکننده ممکن است تونل بی‌کار را زودتر قطع کنند.
 - `AETHER_IP` — نسخهٔ IP برای اسکن: IPv4، IPv6، یا هر دو.
 
 ### مخصوص MASQUE
