@@ -25,6 +25,7 @@ pub mod opener;
 pub mod prober;
 mod prompt;
 mod provision;
+pub mod proxy_guard;
 pub mod psiphon;
 pub mod quic;
 mod relay;
@@ -109,6 +110,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     upstream::check_setting()?;
     handoff::check_setting()?;
     nat64::check_setting()?;
+    proxy_guard::check_config()?;
     account::forget_api_ech();
     account::forget_answered_api_host();
 
