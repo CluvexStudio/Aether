@@ -1,9 +1,11 @@
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::error::{AetherError, Result};
 use crate::exitloc::Policy;
+use crate::{handoff, netstack};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Nat64Error {
@@ -200,4 +202,156 @@ fn order(
         prefixes.insert(0, first);
     }
     prefixes
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub edge: SocketAddr,
+    pub dial: SocketAddr,
+    pub nat64: Option<Prefix>,
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.nat64 {
+            Some(prefix) => write!(f, "{} through the NAT64 {prefix}", self.edge),
+            None => write!(f, "{}", self.edge),
+        }
+    }
+}
+
+const NAT64_ANSWER_WAIT: Duration = Duration::from_secs(4);
+
+pub async fn answers(outer: &netstack::StackHandle, prefix: &Prefix) -> bool {
+    let through = IpAddr::V6(prefix.embed(Ipv4Addr::new(1, 1, 1, 1)));
+    let dialled = outer.open_tcp(SocketAddr::new(through, 443));
+    matches!(
+        tokio::time::timeout(NAT64_ANSWER_WAIT, dialled).await,
+        Ok(Ok(_))
+    )
+}
+
+pub fn plan_routes(
+    edges: Vec<SocketAddr>,
+    prefixes: &[Prefix],
+    fall_back: bool,
+    nat64_v4_fallback: Option<SocketAddr>,
+) -> Vec<Route> {
+    let mut routes = Vec::new();
+    let target_v4 = edges
+        .iter()
+        .copied()
+        .chain(nat64_v4_fallback)
+        .find_map(|edge| match edge.ip() {
+            IpAddr::V4(ip) => Some((edge, ip)),
+            IpAddr::V6(_) => None,
+        });
+    if let Some((edge, ip)) = target_v4 {
+        routes.extend(prefixes.iter().map(|prefix| Route {
+            edge,
+            dial: SocketAddr::new(IpAddr::V6(prefix.embed(ip)), edge.port()),
+            nat64: Some(*prefix),
+        }));
+    }
+    if routes.is_empty() || fall_back {
+        routes.extend(edges.into_iter().map(|edge| Route {
+            edge,
+            dial: edge,
+            nat64: None,
+        }));
+    }
+    routes
+}
+
+pub async fn resolve_inner_routes(
+    outer: &netstack::StackHandle,
+    edges: Vec<SocketAddr>,
+    policy: Option<&Policy>,
+    seed: &str,
+    mode: &str,
+    hop: &str,
+    nat64_v4_fallback: Option<SocketAddr>,
+) -> Result<Vec<Route>> {
+    let setting = match setting()? {
+        Setting::Auto if handoff::via().is_some() => Setting::Off,
+        given => given,
+    };
+    let mut prefixes = prefixes(&setting, policy, seed);
+    let auto = setting == Setting::Auto;
+    let has_v4 = edges.iter().any(SocketAddr::is_ipv4)
+        || nat64_v4_fallback.is_some_and(|addr| addr.is_ipv4());
+    if auto && has_v4 {
+        if prefixes.is_empty() {
+            log::warn!(
+                "[-] {mode} knows no NAT64 in a country --exit-loc accepts, so it dials its {hop} hop directly; --handshake-via can reach other countries"
+            );
+        } else {
+            let checks = prefixes.iter().map(|prefix| answers(outer, prefix));
+            let mut checks = futures::future::join_all(checks).await.into_iter();
+            prefixes.retain(|prefix| {
+                let answered = checks.next().unwrap_or(false);
+                if !answered {
+                    log::info!("[-] the NAT64 {prefix} does not answer, leaving it out");
+                }
+                answered
+            });
+            if prefixes.is_empty() {
+                log::warn!(
+                    "[-] no NAT64 answers, so {mode} dials its {hop} hop directly and comes out where you connect from"
+                );
+            }
+        }
+    }
+    Ok(plan_routes(edges, &prefixes, auto, nat64_v4_fallback))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_routes_embeds_first_ipv4_and_controls_direct_fallback() {
+        let edges = vec![
+            "162.159.198.2:443".parse().unwrap(),
+            "162.159.199.2:443".parse().unwrap(),
+        ];
+        let nl = PUBLIC[0][0];
+
+        let with_fb = plan_routes(edges.clone(), &[nl], true, None);
+        assert_eq!(with_fb.len(), 3);
+        assert_eq!(with_fb[0].edge, edges[0]);
+        assert_eq!(
+            with_fb[0].dial,
+            "[2a00:1098:2b::1:a29f:c602]:443".parse().unwrap()
+        );
+        assert_eq!(with_fb[0].nat64, Some(nl));
+        assert_eq!(with_fb[1].dial, edges[0]);
+        assert_eq!(with_fb[1].nat64, None);
+
+        let no_fb = plan_routes(edges, &[nl], false, None);
+        assert_eq!(no_fb.len(), 1);
+        assert_eq!(no_fb[0].nat64, Some(nl));
+    }
+
+    #[test]
+    fn plan_routes_leaves_explicit_ipv6_untouched_without_fallback() {
+        let v6: SocketAddr = "[2606:4700:d0::a29f:c602]:443".parse().unwrap();
+        let nl = PUBLIC[0][0];
+
+        let direct = plan_routes(vec![v6], &[nl], false, None);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].dial, v6);
+        assert_eq!(direct[0].nat64, None);
+
+        let fallback_v4: SocketAddr = "162.159.198.2:443".parse().unwrap();
+        let via_nat64 = plan_routes(vec![v6], &[nl], true, Some(fallback_v4));
+        assert_eq!(via_nat64.len(), 2);
+        assert_eq!(
+            via_nat64[0].dial,
+            "[2a00:1098:2b::1:a29f:c602]:443".parse().unwrap()
+        );
+        assert_eq!(via_nat64[0].nat64, Some(nl));
+        assert_eq!(via_nat64[1].dial, v6);
+        assert_eq!(via_nat64[1].nat64, None);
+    }
 }
