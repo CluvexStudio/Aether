@@ -29,6 +29,7 @@ pub const AUTO_SNI_POOL: &[&str] = &[
 ];
 
 const IPV6_HAPPY_EYEBALLS_TIMEOUT: Duration = Duration::from_millis(300);
+const H3_UDP_PRECHECK_TIMEOUT: Duration = Duration::from_millis(1500);
 const HEALTHY_TUNNEL_SECS: u64 = 60;
 const WAVE_CONCURRENCY: usize = 4;
 const MAX_CACHED_RTT_MS: u64 = 500;
@@ -547,6 +548,27 @@ fn effective_noize_for_profile(
     ("firewall".to_string(), fallback.clone())
 }
 
+async fn consumer_h3_udp_reachable() -> bool {
+    let probes: [SocketAddr; 3] = [
+        SocketAddr::from(([162, 159, 198, 2], 4443)),
+        SocketAddr::from(([162, 159, 199, 2], 4443)),
+        SocketAddr::from(([162, 159, 198, 2], 8095)),
+    ];
+    let mut set = JoinSet::new();
+    for target in probes {
+        set.spawn(async move {
+            crate::quic::probe_quic_udp_open(target, H3_UDP_PRECHECK_TIMEOUT).await
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if matches!(res, Ok(true)) {
+            set.abort_all();
+            return true;
+        }
+    }
+    false
+}
+
 async fn discover_profile(
     identity: &account::Identity,
     ip_families: &[&str],
@@ -559,10 +581,26 @@ async fn discover_profile(
     if waves.is_empty() || ip_families.is_empty() {
         return None;
     }
+    let has_h2_fallback = waves.iter().any(|w| w.transport == "h2");
     for &ip_family in ip_families {
+        let skip_h3 = ip_family == "v4"
+            && has_h2_fallback
+            && forced_peer.is_none()
+            && !prober::zero_trust_mode()
+            && waves.iter().any(|w| w.transport == "h3")
+            && !consumer_h3_udp_reachable().await;
+        if skip_h3 {
+            log::info!(
+                "[*] auto: consumer UDP MASQUE path unreachable (0/3 QUIC replies in {}ms); skipping H3 waves to connect via H2",
+                H3_UDP_PRECHECK_TIMEOUT.as_millis()
+            );
+        }
         for offset in 0..waves.len() {
             let wave_idx = (start_wave + offset) % waves.len();
             let wave = &waves[wave_idx];
+            if skip_h3 && wave.transport == "h3" {
+                continue;
+            }
             let peers = candidate_peers(ip_family, &wave.ports, forced_peer);
             if peers.is_empty() {
                 continue;

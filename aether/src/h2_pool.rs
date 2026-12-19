@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -15,10 +15,13 @@ pub fn configured_pool_size() -> usize {
         .unwrap_or(1)
 }
 
+const RTT_WEIGHT_PER_ACTIVE_FLOW_MS: u64 = 100;
+
 struct PoolSlot {
-    stack: RwLock<StackHandle>,
+    stack: RwLock<Option<StackHandle>>,
     active: AtomicUsize,
     alive: AtomicBool,
+    ewma_rtt_ms: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -52,9 +55,27 @@ impl StackPool {
         let slots = stacks
             .into_iter()
             .map(|stack| PoolSlot {
-                stack: RwLock::new(stack),
+                stack: RwLock::new(Some(stack)),
                 active: AtomicUsize::new(0),
                 alive: AtomicBool::new(true),
+                ewma_rtt_ms: AtomicU64::new(0),
+            })
+            .collect();
+        Self {
+            slots: Arc::new(slots),
+            cursor: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Pre-allocates `cap` empty slots (`alive = false`) so traffic can start on the first
+    /// ready tunnel while remaining slots backfill asynchronously via `replace_slot`.
+    pub fn with_capacity(cap: usize) -> Self {
+        let slots = (0..cap)
+            .map(|_| PoolSlot {
+                stack: RwLock::new(None),
+                active: AtomicUsize::new(0),
+                alive: AtomicBool::new(false),
+                ewma_rtt_ms: AtomicU64::new(0),
             })
             .collect();
         Self {
@@ -74,14 +95,38 @@ impl StackPool {
     pub fn mark_dead(&self, index: usize) {
         if let Some(slot) = self.slots.get(index) {
             slot.alive.store(false, Ordering::Release);
+            *slot.stack.write() = None;
+            slot.ewma_rtt_ms.store(0, Ordering::Relaxed);
         }
     }
 
     pub fn replace_slot(&self, index: usize, stack: StackHandle) {
         if let Some(slot) = self.slots.get(index) {
-            *slot.stack.write() = stack;
+            *slot.stack.write() = Some(stack);
+            slot.ewma_rtt_ms.store(0, Ordering::Relaxed);
             slot.alive.store(true, Ordering::Release);
         }
+    }
+
+    pub fn record_rtt(&self, index: usize, sample_ms: u64) {
+        let sample = sample_ms.max(1);
+        if let Some(slot) = self.slots.get(index) {
+            let prev = slot.ewma_rtt_ms.load(Ordering::Relaxed);
+            let next = if prev == 0 {
+                sample
+            } else {
+                (prev * 7 + sample * 3) / 10
+            };
+            slot.ewma_rtt_ms.store(next.max(1), Ordering::Relaxed);
+        }
+    }
+
+    pub fn slot_stack(&self, index: usize) -> Option<StackHandle> {
+        let slot = self.slots.get(index)?;
+        if !slot.alive.load(Ordering::Acquire) {
+            return None;
+        }
+        slot.stack.read().clone()
     }
 
     pub fn alive_count(&self) -> usize {
@@ -92,11 +137,12 @@ impl StackPool {
     }
 
     pub fn first_alive(&self) -> Option<(usize, StackHandle)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.alive.load(Ordering::Acquire))
-            .map(|(i, s)| (i, s.stack.read().clone()))
+        self.slots.iter().enumerate().find_map(|(i, s)| {
+            if !s.alive.load(Ordering::Acquire) {
+                return None;
+            }
+            s.stack.read().clone().map(|stack| (i, stack))
+        })
     }
 
     #[cfg(test)]
@@ -113,24 +159,33 @@ impl StackPool {
             return None;
         }
         let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
-        let mut chosen: Option<(usize, usize)> = None;
+        let mut chosen: Option<(usize, u64, StackHandle)> = None;
         for offset in 0..n {
             let idx = (start + offset) % n;
             let slot = &self.slots[idx];
             if !slot.alive.load(Ordering::Acquire) {
                 continue;
             }
-            let load = slot.active.load(Ordering::Relaxed);
-            match chosen {
-                None => chosen = Some((idx, load)),
-                Some((_, best_load)) if load < best_load => chosen = Some((idx, load)),
+            let Some(stack) = slot.stack.read().clone() else {
+                continue;
+            };
+            let active = slot.active.load(Ordering::Relaxed) as u64;
+            let rtt = slot.ewma_rtt_ms.load(Ordering::Relaxed);
+            let score = active
+                .saturating_mul(RTT_WEIGHT_PER_ACTIVE_FLOW_MS)
+                .saturating_add(rtt);
+            match &chosen {
+                None => chosen = Some((idx, score, stack)),
+                Some((_, best_score, _)) if score < *best_score => {
+                    chosen = Some((idx, score, stack))
+                }
                 _ => {}
             }
         }
-        let (idx, _) = chosen?;
+        let (idx, _, stack) = chosen?;
         self.slots[idx].active.fetch_add(1, Ordering::Relaxed);
         Some((
-            self.slots[idx].stack.read().clone(),
+            stack,
             SlotGuard {
                 slots: Arc::clone(&self.slots),
                 index: idx,
@@ -240,6 +295,41 @@ mod tests {
         assert_eq!(pool.active_on(0), 0);
         assert_eq!(pool.active_on(1), 0);
         assert_eq!(pool.active_on(2), 0);
+    }
+
+    #[tokio::test]
+    async fn stack_pool_backfills_from_single_slot_and_prefers_lower_rtt() {
+        let pool = StackPool::with_capacity(4);
+        assert_eq!(pool.len(), 4);
+        assert_eq!(pool.alive_count(), 0);
+        assert!(pool.pick().is_none());
+
+        pool.replace_slot(2, dummy_stack());
+        assert_eq!(pool.alive_count(), 1);
+        let (_, g_only) = pool.pick().expect("slot 2 active");
+        assert_eq!(g_only.slot_index(), 2);
+        drop(g_only);
+
+        pool.replace_slot(0, dummy_stack());
+        pool.record_rtt(0, 95);
+        pool.record_rtt(2, 600);
+        for _ in 0..4 {
+            let (_, g) = pool.pick().expect("fast slot 0 wins");
+            assert_eq!(g.slot_index(), 0);
+            drop(g);
+        }
+
+        // With 1 active flow on slot 0 (score 195), slot 0 still beats degraded slot 2 (score 600).
+        let (_, hold0) = pool.pick().expect("hold slot 0");
+        assert_eq!(hold0.slot_index(), 0);
+        let (_, second) = pool.pick().expect("still prefer healthy slot 0 over 600ms slot 2");
+        assert_eq!(second.slot_index(), 0);
+        drop(hold0);
+        drop(second);
+
+        pool.replace_slot(1, dummy_stack());
+        pool.replace_slot(3, dummy_stack());
+        assert_eq!(pool.alive_count(), 4);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
