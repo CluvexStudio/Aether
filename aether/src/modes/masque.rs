@@ -599,6 +599,9 @@ pub(crate) async fn run_masque_tunnel(
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&hop.stack, &policy, "masque").await?;
+    if !h2 && !hop.exit.is_finished() {
+        crate::handoff::release_after_settle().await;
+    }
 
     let tunnel_result = tokio::select! {
         result = &mut hop.exit => result,
