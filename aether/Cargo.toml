@@ -71,3 +71,8 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+panic = "abort"

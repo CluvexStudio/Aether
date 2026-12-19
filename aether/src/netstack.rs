@@ -39,6 +39,7 @@ fn udp_buf() -> usize {
 
 fn udp_meta() -> usize {
     match crate::sysprofile::tuning().tier {
+        crate::sysprofile::Tier::UltraLow => 16,
         crate::sysprofile::Tier::Low => 32,
         crate::sysprofile::Tier::Medium => 64,
         crate::sysprofile::Tier::High => 128,
