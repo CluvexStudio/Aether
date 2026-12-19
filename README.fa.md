@@ -171,7 +171,7 @@ gool قدیمی: یک اتصال WireGuard که داخل یک اتصال WireGua
 مستندات کامل در فایل‌های زیر موجود است:
 
 - [Docs/GUIDE.fa.md](Docs/GUIDE.fa.md) — راهنمای فارسی
-- [Docs/GUIDE.en.md](Docs/GUIDE.en.md) — English guide
+- [Wiki](https://github.com/CluvexStudio/Aether/wiki) — English documentation
 
 ## سازندگان
 
