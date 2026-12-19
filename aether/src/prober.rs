@@ -417,6 +417,8 @@ pub const MASQUE_CIDRS_V6: &[&str] = &[
 
 pub const MASQUE_ZT_CIDRS_V4: &[&str] = &["162.159.197.0/24"];
 
+pub const MASQUE_ZT_SEEDS_V4: &[&str] = &["162.159.197.1", "162.159.197.2", "162.159.197.3"];
+
 pub const MASQUE_ZT_CIDRS_V6: &[&str] = &["2606:4700:102::/48"];
 
 pub fn zero_trust_mode() -> bool {
@@ -446,6 +448,10 @@ pub fn prioritize(all: &[&'static str], first: &[&'static str]) -> Vec<&'static 
 
 pub fn masque_cidrs_v4() -> Vec<&'static str> {
     prioritize(MASQUE_CIDRS_V4, MASQUE_ZT_CIDRS_V4)
+}
+
+pub fn masque_seeds_v4() -> Vec<&'static str> {
+    prioritize(MASQUE_SEEDS, MASQUE_ZT_SEEDS_V4)
 }
 
 pub fn masque_cidrs_v6() -> Vec<&'static str> {
@@ -1078,7 +1084,10 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
         };
         if ip.want_v4() {
             let stealth_ips: Vec<Ipv4Addr> = if team {
-                MASQUE_SEEDS.iter().filter_map(|s| s.parse().ok()).collect()
+                masque_seeds_v4()
+                    .iter()
+                    .filter_map(|s| s.parse().ok())
+                    .collect()
             } else {
                 MASQUE_STEALTH_GATEWAYS
                     .iter()
@@ -1121,9 +1130,9 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
 
     // Regular WARP's IPv4 scan is its gateways alone; a team's is the seeds, then the ranges.
     let (v4_seeds, ranges) = if team {
-        (MASQUE_SEEDS, masque_cidrs_v4())
+        (masque_seeds_v4(), masque_cidrs_v4())
     } else {
-        (MASQUE_GATEWAYS_V4, Vec::new())
+        (MASQUE_GATEWAYS_V4.to_vec(), Vec::new())
     };
     // Over IPv6, regular WARP's is its gateway, then its one range; a team's, the seeds, then
     // every range.
