@@ -195,12 +195,7 @@ pub fn from_profile(name: &str) -> AetherNoizeConfig {
         "ikev2" | "firewall" | "balanced" => AetherNoizeConfig::ikev2(),
         "aggressive" | "heavy" | "ikev2-grp14" => AetherNoizeConfig::aggressive(),
         "gfw" => AetherNoizeConfig::gfw(),
-        "dtls" | "webrtc" => {
-            log::warn!(
-                "[!] --noize dtls emits DTLS 1.2 (16 fe fd), which some ISP DPIs actively block; prefer 'stun', 'gfw', or 'ikev2' if handshakes stall"
-            );
-            AetherNoizeConfig::dtls()
-        }
+        "dtls" | "webrtc" => AetherNoizeConfig::dtls(),
         "quic" | "h3" => AetherNoizeConfig::quic(),
         "stun" => AetherNoizeConfig::stun(),
         "dns" => AetherNoizeConfig::dns(),
