@@ -3,13 +3,16 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use super::{
-    count_tunnel_end, env_value, exit_policy_guard, masque_tunnel_mtu, noize_config, spread_hops,
-    verified_scan_selected, Listeners, TunnelError, TunnelExit, INNER_MTU, TUNNEL_MTU,
+    count_tunnel_end, env_value, exit_policy_guard, gool_inner_mtu, masque_tunnel_mtu,
+    noize_config, spread_hops, verified_scan_selected, wg_tunnel_mtu, Listeners, TunnelError,
+    TunnelExit,
 };
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::{parse_endpoint, wiw_endpoints_with_fallback, WG_EXAMPLE_PORT};
 use crate::modes::masque::{establish_masque, masque_startup_timeout, Hop};
-use crate::modes::wireguard::{establish_wg, select_wg_peers, wg_reconnect_delay};
+use crate::modes::wireguard::{
+    establish_wg, select_wg_peers, wg_keepalive_secs, wg_reconnect_delay,
+};
 use crate::prompt::{select_ip_version, select_scan_mode_str, WIW_MANUAL_TIP};
 use crate::provision::provision_gool;
 use crate::relay::{join_outcome, spawn_udp_forwarder, TaskGuard};
@@ -164,9 +167,13 @@ async fn run_warp_in_warp(
 
     let mut tasks = TaskGuard::new();
 
+    let outer_mtu = wg_tunnel_mtu();
+    let inner_mtu = gool_inner_mtu(outer_mtu);
+    let keepalive = wg_keepalive_secs();
+
     log::info!("[*] establishing outer WARP tunnel to {peer}...");
     let (outer_stack, mut outer_exit) =
-        establish_wg(&primary, peer, TUNNEL_MTU, true, 5, "outer").await?;
+        establish_wg(&primary, peer, outer_mtu, true, keepalive, "outer").await?;
     tasks.push(outer_exit.abort_handle());
 
     let (forwarder, _forwarder_guard) = spawn_udp_forwarder(&outer_stack, inner_peer).await?;
@@ -174,7 +181,7 @@ async fn run_warp_in_warp(
 
     log::info!("[*] establishing inner WARP tunnel (warp-in-warp)...");
     let (inner_stack, mut inner_exit) =
-        establish_wg(&secondary, forwarder, INNER_MTU, false, 20, "inner").await?;
+        establish_wg(&secondary, forwarder, inner_mtu, false, keepalive, "inner").await?;
     tasks.push(inner_exit.abort_handle());
 
     let policy = exitloc::Policy::from_env();
@@ -374,6 +381,8 @@ async fn establish_inner(
     outer: &netstack::StackHandle,
     identity: &account::Identity,
     policy: &Option<exitloc::Policy>,
+    inner_mtu: usize,
+    inner_keepalive: u16,
 ) -> Result<InnerHop> {
     let mut last_error = AetherError::from(TunnelError::NoWireGuardEndpoint);
     let mut through_nat64 = false;
@@ -383,15 +392,25 @@ async fn establish_inner(
         }
         through_nat64 = route.nat64.is_some();
         let (forwarder, guard) = spawn_udp_forwarder(outer, route.dial).await?;
-        log::info!("[*] wireguard to {route} rides inside the masque tunnel via {forwarder}");
+        log::info!(
+            "[*] wireguard to {route} rides inside the masque tunnel via {forwarder} (mtu {inner_mtu})"
+        );
         let attempts = if through_nat64 {
             1
         } else {
             GOOL_INNER_ATTEMPTS
         };
         for attempt in 1..=attempts {
-            let (stack, exit) =
-                match establish_wg(identity, forwarder, INNER_MTU, false, 25, "inner").await {
+            let (stack, exit) = match establish_wg(
+                identity,
+                forwarder,
+                inner_mtu,
+                false,
+                inner_keepalive,
+                "inner",
+            )
+            .await
+            {
                     Ok(hop) => hop,
                     Err(e) => {
                         log::warn!("[-] inner wireguard {route} attempt {attempt} failed: {e}");
@@ -433,6 +452,10 @@ pub(crate) async fn run_gool_tunnel(
     let h2 = masque_h2::enabled();
     let dial = if h2 { masque_h2::h2_peer(peer) } else { peer };
 
+    let outer_mtu = masque_tunnel_mtu();
+    let inner_mtu = gool_inner_mtu(outer_mtu);
+    let inner_keepalive = wg_keepalive_secs();
+
     let mut outer = establish_masque(
         identity,
         Hop {
@@ -440,7 +463,7 @@ pub(crate) async fn run_gool_tunnel(
             ech,
             noize: noize_config(),
             h2,
-            mtu: masque_tunnel_mtu(),
+            mtu: outer_mtu,
             datagram: quic::MAX_DATAGRAM_SIZE,
             outer: true,
             startup: masque_startup_timeout(),
@@ -456,7 +479,14 @@ pub(crate) async fn run_gool_tunnel(
         stack: inner_stack,
         exit: mut inner_exit,
         _forwarder: _forwarder_guard,
-    } = establish_inner(&outer.stack, &inner_identity, &policy).await?;
+    } = establish_inner(
+        &outer.stack,
+        &inner_identity,
+        &policy,
+        inner_mtu,
+        inner_keepalive,
+    )
+    .await?;
     if let Some(prefix) = &route.nat64 {
         nat64::remember(prefix);
     }
