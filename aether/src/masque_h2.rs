@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use boring::pkey::PKey;
@@ -47,17 +47,32 @@ const H2_SEND_BATCH_BYTES: usize = 32 * 1024;
 const SENDER_CLOSE_GRACE: Duration = Duration::from_millis(250);
 
 /// Per-stage TCP dial and TLS handshake bounds so a DPI silent drop advances
-/// to the next fragmentation stage instead of waiting for OS SYN/TLS timeouts.
-const H2_STAGE_DIAL_TIMEOUT: Duration = Duration::from_secs(4);
-const H2_STAGE_TLS_TIMEOUT: Duration = Duration::from_secs(5);
+/// promptly instead of waiting for OS SYN/TLS timeouts.
+const H2_STAGE_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+const H2_STAGE_TLS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Remembers the last TLS fragmentation fallback stage that bypassed on-path DPI
 /// so subsequent connections, pool slots, and reconnects skip repeated stage-0 RSTs.
 static LEARNED_FRAGMENT_STAGE: AtomicU8 = AtomicU8::new(0);
+/// Set once an unfragmented (`stage 0`) TLS handshake succeeds in this process so
+/// transient packet drops on anti-fragment ISPs retry raw once before escalating.
+static RAW_HANDSHAKE_CONFIRMED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 pub(crate) fn reset_learned_fragment_stage() {
     LEARNED_FRAGMENT_STAGE.store(0, Ordering::Relaxed);
+    RAW_HANDSHAKE_CONFIRMED.store(false, Ordering::Relaxed);
+}
+
+fn fragment_explicitly_disabled() -> bool {
+    std::env::var("AETHER_MASQUE_H2_FRAGMENT")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off" | "never"
+            )
+        })
+        .unwrap_or(false)
 }
 
 /// Whether a handshake that failed with `message` was turned down for its
@@ -250,6 +265,22 @@ fn stage_plan(start: u8, max_stage: u8) -> Vec<u8> {
     stages
 }
 
+fn connect_stage_plan(
+    start: u8,
+    max_stage: u8,
+    explicit_raw: bool,
+    raw_confirmed: bool,
+) -> Vec<u8> {
+    if explicit_raw {
+        return vec![0, 0];
+    }
+    let mut stages = stage_plan(start, max_stage);
+    if raw_confirmed && start == 0 {
+        stages.insert(1, 0);
+    }
+    stages
+}
+
 /// Opens the TLS connection the HTTP/2 carrier runs on: dials the peer and shakes
 /// hands, offering the ECHConfigList of `cfg` when it has one. A server that turns that
 /// config down hands back the one it holds now; the handshake is made once more with
@@ -263,13 +294,15 @@ async fn connect_tls(
     let is_local = cfg.peer.ip().is_loopback();
     let allow_oob = crate::upstream::configured().is_none() && !is_local;
     let use_sticky = !is_local && ech.is_none() && !fragment.enabled;
+    let explicit_raw = use_sticky && fragment_explicitly_disabled();
     let max_stage: u8 = if allow_oob && ech.is_none() { 4 } else { 2 };
-    let initial_stage = if use_sticky {
+    let initial_stage = if use_sticky && !explicit_raw {
         LEARNED_FRAGMENT_STAGE.load(Ordering::Relaxed).min(max_stage)
     } else {
         0
     };
-    let stages = stage_plan(initial_stage, max_stage);
+    let raw_confirmed = use_sticky && RAW_HANDSHAKE_CONFIRMED.load(Ordering::Relaxed);
+    let stages = connect_stage_plan(initial_stage, max_stage, explicit_raw, raw_confirmed);
     let mut stage_idx: usize = 0;
 
     loop {
@@ -311,6 +344,9 @@ async fn connect_tls(
                 }
                 if use_sticky {
                     LEARNED_FRAGMENT_STAGE.store(fallback_stage, Ordering::Relaxed);
+                    if fallback_stage == 0 {
+                        RAW_HANDSHAKE_CONFIRMED.store(true, Ordering::Relaxed);
+                    }
                 }
                 return Ok(tls);
             }
@@ -958,5 +994,10 @@ mod tests {
         let sni = stage_fragment_config(1, false, FragmentConfig::disabled());
         assert_eq!(sni.mode, FragmentMode::Tcp);
         assert!(sni.sni_split);
+
+        assert_eq!(connect_stage_plan(0, 4, true, false), vec![0, 0]);
+        assert_eq!(connect_stage_plan(2, 4, true, true), vec![0, 0]);
+        assert_eq!(connect_stage_plan(0, 3, false, true), vec![0, 0, 1, 2, 3]);
+        assert_eq!(connect_stage_plan(0, 3, false, false), vec![0, 1, 2, 3]);
     }
 }
