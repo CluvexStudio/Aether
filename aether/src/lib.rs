@@ -105,6 +105,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     tls::check_tls_options()?;
     sni::current()?;
     opener::current()?;
+    sni::check_sni_options()?;
     account::check_api_settings()?;
     upstream::check_setting()?;
     handoff::check_setting()?;

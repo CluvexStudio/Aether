@@ -252,38 +252,53 @@ pub(crate) async fn run_wireguard(
 
     if forced.is_none() && quick.is_none() {
         if let Some(cached) = lastconn::load(&lastconn_path) {
-            let ring = lastconn::usable_peers(&cached, lastconn::CARRIER_WIREGUARD);
-            if !ring.is_empty() && want_quick_reconnect(&cached).await {
-                let profile = aethernoize::from_profile(&cached.profile);
-                for peer in ring {
-                    log::info!("[*] verifying cached WireGuard endpoint {peer} before reuse");
-                    match wireguard::verify_endpoint(
-                        &wireguard::Probe {
-                            peer,
-                            private_key,
-                            peer_public,
-                            client_id: identity.client_id,
-                            local_ipv4: ipv4,
-                            aethernoize: &profile,
-                            keepalive: None,
-                        },
-                        std::time::Duration::from_secs(6),
-                    )
-                    .await
-                    {
-                        Ok(rtt) => {
+            let ip_filter = crate::settings::var("AETHER_IP")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| prober::IpScan::parse(&v))
+                .unwrap_or(prober::IpScan::V4);
+            let ring =
+                lastconn::usable_peers_for_family(&cached, lastconn::CARRIER_WIREGUARD, ip_filter);
+            if !ring.is_empty() && want_quick_reconnect(&cached, lastconn::CARRIER_WIREGUARD).await {
+                let prof_name = lastconn::profile_for(&cached, lastconn::CARRIER_WIREGUARD);
+                let profile = aethernoize::from_profile(&prof_name);
+                let mut race_set = tokio::task::JoinSet::new();
+                for peer in ring.into_iter().take(4) {
+                    let prof_clone = profile.clone();
+                    let cid = identity.client_id;
+                    race_set.spawn(async move {
+                        log::info!("[*] verifying cached WireGuard endpoint {peer} before reuse");
+                        let r = wireguard::verify_endpoint(
+                            &wireguard::Probe {
+                                peer,
+                                private_key,
+                                peer_public,
+                                client_id: cid,
+                                local_ipv4: ipv4,
+                                aethernoize: &prof_clone,
+                                keepalive: None,
+                            },
+                            std::time::Duration::from_secs(6),
+                        )
+                        .await;
+                        (peer, r)
+                    });
+                }
+                while let Some(joined) = race_set.join_next().await {
+                    match joined {
+                        Ok((peer, Ok(rtt))) => {
                             log::info!(
                                 "[+] cached endpoint {peer} still works (rtt {:?}); skipping scan",
                                 rtt
                             );
-                            quick = Some((peer, profile.clone(), cached.profile.clone()));
+                            quick = Some((peer, profile.clone(), prof_name.clone()));
+                            race_set.abort_all();
                             break;
                         }
-                        Err(e) => {
-                            log::warn!(
-                                "[-] cached endpoint {peer} no longer answers ({e}); trying the next one"
-                            );
+                        Ok((peer, Err(e))) => {
+                            log::warn!("[-] cached endpoint {peer} no longer answers ({e})");
                         }
+                        Err(_) => {}
                     }
                 }
                 if quick.is_none() {
@@ -423,35 +438,41 @@ pub(crate) async fn run_wireguard(
 
         log::info!("[+] using cloudflare edge {peer}");
 
-        if forced.is_none() {
-            lastconn::save(
-                &lastconn_path,
-                &peer.to_string(),
-                &profile_name,
-                lastconn::CARRIER_WIREGUARD,
-            );
-        }
-
         let is_same_peer_as_before = last_good.as_ref().map(|(p, _, _)| *p) == Some(peer);
         if !is_same_peer_as_before {
             consecutive_fails_on_peer = 0;
         }
+        let save_target = if forced.is_none() {
+            Some((lastconn_path.clone(), profile_name.clone()))
+        } else {
+            None
+        };
         last_good = Some((peer, profile.clone(), profile_name));
 
         let started = Instant::now();
-        match run_wireguard_tunnel(
+        match run_wireguard_tunnel_saving(
             identity.clone(),
             peer,
             profile,
             wg_keepalive_secs(),
             &listeners,
+            save_target.as_ref(),
         )
         .await
         {
             Ok(()) => log::warn!("[-] WireGuard tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] WireGuard tunnel ended: {e}; reconnecting"),
         }
-        consecutive_fails_on_peer = count_tunnel_end(consecutive_fails_on_peer, started.elapsed());
+        let lasted = started.elapsed();
+        consecutive_fails_on_peer = count_tunnel_end(consecutive_fails_on_peer, lasted);
+        if consecutive_fails_on_peer >= MAX_CONSECUTIVE_FAILS && forced.is_none() {
+            lastconn::record_failure(
+                &lastconn_path,
+                &peer.to_string(),
+                lastconn::CARRIER_WIREGUARD,
+                wg_endpoint_cooldown().as_secs(),
+            );
+        }
 
         tokio::time::sleep(wg_reconnect_delay()).await;
     }
@@ -474,12 +495,23 @@ pub(crate) async fn run_wireguard_tunnel(
     keepalive: u16,
     listeners: &Listeners,
 ) -> Result<()> {
+    run_wireguard_tunnel_saving(identity, peer, aethernoize, keepalive, listeners, None).await
+}
+
+async fn run_wireguard_tunnel_saving(
+    identity: account::Identity,
+    peer: SocketAddr,
+    aethernoize: aethernoize::AetherNoizeConfig,
+    keepalive: u16,
+    listeners: &Listeners,
+    save_target: Option<&(String, String)>,
+) -> Result<()> {
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
     let ipv4 = identity.local_ipv4()?;
 
     log::info!("[*] validating WireGuard tunnel with {peer} (handshake + data-plane) before serving socks5...");
-    let (_, session) = wireguard::verify_endpoint_keep_session(
+    let (rtt, session) = wireguard::verify_endpoint_keep_session(
         &wireguard::Probe {
             peer,
             private_key,
@@ -515,6 +547,16 @@ pub(crate) async fn run_wireguard_tunnel(
 
     let policy = exitloc::Policy::from_env();
     exitloc::settle(&stack, &policy, "wireguard").await?;
+
+    if let Some((path, prof_name)) = save_target {
+        lastconn::save_with_rtt(
+            path,
+            &peer.to_string(),
+            prof_name,
+            lastconn::CARRIER_WIREGUARD,
+            Some(rtt.as_millis() as u64),
+        );
+    }
 
     let tunnel_result = tokio::select! {
         result = tunnel.run(outbound_rx) => result,

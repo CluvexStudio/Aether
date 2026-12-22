@@ -159,7 +159,8 @@ fn connect(
 ) -> Result<quiche::Connection> {
     let scid_bytes = random_scid();
     let scid = quiche::ConnectionId::from_ref(&scid_bytes);
-    let mut conn = quiche::connect(Some(sni), &scid, local, peer, config)?;
+    let wire_sni = (!sni.is_empty()).then_some(sni);
+    let mut conn = quiche::connect(wire_sni, &scid, local, peer, config)?;
     tls::prepare_quic(&mut conn)?;
     if let Some(ech) = ech {
         tls::inject_ech(&mut conn, ech)?;
@@ -833,7 +834,7 @@ pub fn default_sni() -> &'static str {
 }
 
 pub fn masque_sni() -> Result<String> {
-    crate::sni::current()
+    crate::sni::primary_wire_sni()
 }
 
 /// The server name `value`, given to --masque-sni, makes the MASQUE handshakes send: none
