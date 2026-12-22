@@ -280,6 +280,7 @@ impl Protocol {
 pub(crate) async fn select_masque_transport() {
     if crate::settings::var("AETHER_MASQUE_HTTP2").is_ok()
         || crate::settings::var("AETHER_PEER").is_ok()
+        || crate::h2_pool::configured_pool_size() > 1
     {
         return;
     }

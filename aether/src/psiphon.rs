@@ -713,7 +713,11 @@ fn build_config_in(
         }
     }
 
-    if let Some(code) = egress.map(str::to_string).or_else(region) {
+    let chosen_region = egress
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .or_else(region);
+    if let Some(code) = chosen_region {
         log::info!("[*] psiphon is asked to leave from {code}");
         map.insert("EgressRegion".into(), serde_json::Value::from(code));
     }

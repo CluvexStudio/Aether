@@ -207,6 +207,29 @@ fn build_version_bait() -> Vec<u8> {
     pkt
 }
 
+/// Sends a single QUIC Version Negotiation bait packet over UDP and returns `true` if any
+/// UDP reply arrives within `timeout`. Used by `--auto` to detect hard L3/L4 UDP ACL drops
+/// before spending time on H3 strategy waves.
+pub(crate) async fn probe_quic_udp_open(target: SocketAddr, timeout: Duration) -> bool {
+    let bind_addr: SocketAddr = if target.is_ipv6() {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0u8; 4], 0))
+    };
+    let Ok(sock) = crate::egress::udp_bind(bind_addr) else {
+        return false;
+    };
+    let bait = build_version_bait();
+    if sock.send_to(&bait, target).await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 2048];
+    matches!(
+        tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await,
+        Ok(Ok((n, _))) if n > 0
+    )
+}
+
 pub(crate) async fn send_version_bait(
     sock: &UdpSocket,
     target: SocketAddr,

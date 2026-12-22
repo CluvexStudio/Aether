@@ -126,6 +126,26 @@ impl Listeners {
             }));
         std::future::pending().await
     }
+
+    async fn serve_pool(&self, pool: &crate::h2_pool::StackPool) -> std::convert::Infallible {
+        let http = async {
+            match &self.http {
+                Some(listener) => socks::serve_http_pool(listener, pool.clone()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let (what, stopped) = tokio::select! {
+            stopped = socks::serve_pool(&self.socks, pool.clone()) => ("socks5 server", stopped),
+            stopped = http => ("http proxy", stopped),
+        };
+        let _ = self
+            .broken
+            .send(AetherError::from(TunnelError::ServerStopped {
+                what,
+                reason: stopped.err().map(|e| format!(": {e}")).unwrap_or_default(),
+            }));
+        std::future::pending().await
+    }
 }
 
 pub(crate) fn env_value(key: &str) -> Option<String> {
