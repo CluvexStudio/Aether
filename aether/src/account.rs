@@ -576,13 +576,18 @@ fn api_routes_of(
         .collect();
     if address.is_none() {
         let name = names[0];
-        routes.extend(consts::API_FRONT_ADDRESSES.map(|edge| ApiRoute {
-            host: name.to_string(),
-            sni: name.to_string(),
-            address: edge.to_string(),
-            port: 443,
-            front: true,
-        }));
+        routes.extend(
+            consts::API_FRONT_ADDRESSES
+                .into_iter()
+                .chain(consts::API_FRONT_ADDRESSES_V6)
+                .map(|edge| ApiRoute {
+                    host: name.to_string(),
+                    sni: name.to_string(),
+                    address: edge.to_string(),
+                    port: 443,
+                    front: true,
+                }),
+        );
     }
     routes
 }
@@ -1547,8 +1552,13 @@ mod tests {
         assert!(retry_after(&headers).is_none());
     }
 
-    /// The variables of --api-address, --api-sni and --api-host.
-    const API_SETTINGS: [&str; 3] = ["AETHER_API_ADDRESS", "AETHER_API_SNI", "AETHER_API_HOST"];
+    /// The variables of --api-address, --api-sni, --api-host, and API TLS verification.
+    const API_SETTINGS: [&str; 4] = [
+        "AETHER_API_ADDRESS",
+        "AETHER_API_SNI",
+        "AETHER_API_HOST",
+        "AETHER_TLS_VERIFY_API",
+    ];
 
     /// A hold on --api-address, --api-sni and --api-host, which the whole process shares, for a
     /// test that sets them: they start out clear, and are cleared again as it ends.
@@ -1570,6 +1580,7 @@ mod tests {
         for variable in API_SETTINGS {
             crate::settings::remove(variable);
         }
+        crate::settings::set("AETHER_TLS_VERIFY_API", "0");
         ApiSettingsHeld(held)
     }
 
@@ -1719,11 +1730,15 @@ mod tests {
     #[test]
     fn a_marked_call_keeps_the_edges_and_leaves_the_names_out() {
         let kept = routes_by_address(&api_routes_of(None, None, None, None));
+        let expected_fronts: Vec<&str> = consts::API_FRONT_ADDRESSES
+            .into_iter()
+            .chain(consts::API_FRONT_ADDRESSES_V6)
+            .collect();
         assert_eq!(
             kept.iter()
                 .map(|route| route.address.as_str())
                 .collect::<Vec<_>>(),
-            consts::API_FRONT_ADDRESSES.to_vec()
+            expected_fronts
         );
         assert!(kept.iter().all(|route| route.front));
 
@@ -1759,8 +1774,10 @@ mod tests {
         };
         let edges = |name: &str| {
             consts::API_FRONT_ADDRESSES
+                .into_iter()
+                .chain(consts::API_FRONT_ADDRESSES_V6)
                 .map(|address| edge(name, address))
-                .to_vec()
+                .collect::<Vec<_>>()
         };
         let named = |value: &str| Some(value.to_string());
         let (new, old) = (consts::API_HOST, consts::API_FALLBACK_HOST);
@@ -1854,7 +1871,10 @@ mod tests {
         let edge = consts::API_FRONT_ADDRESSES[1];
         remember_answered_api_edge(Some(edge));
         let routes = ways();
-        assert_eq!(routes.len(), 4);
+        assert_eq!(
+            routes.len(),
+            2 + consts::API_FRONT_ADDRESSES.len() + consts::API_FRONT_ADDRESSES_V6.len()
+        );
         assert!(routes[0].front);
         assert_eq!(routes[0].address, edge);
         assert_eq!(routes[0].host, consts::API_HOST);
