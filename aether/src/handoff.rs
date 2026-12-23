@@ -699,7 +699,7 @@ fn poll_h3(
                     if n == 0 {
                         break;
                     }
-                    capsules.push(&body[..n]);
+                    capsules.push(&body[..n])?;
                 }
                 quic::drain_capsules(capsules, addr_tx);
             }
