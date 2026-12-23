@@ -358,7 +358,7 @@ where
     tls.flush().await.map_err(failed)?;
 
     let mut answer = Http1Answer::default();
-    let mut chunk = [0u8; 8192];
+    let mut chunk = vec![0u8; 8192];
     loop {
         match tls.read(&mut chunk).await {
             // The connection ended, with a close_notify or without one, which BoringSSL tells
@@ -1251,7 +1251,7 @@ mod tests {
             chunked.extend_from_slice(b"1\r\na\r\n");
         }
         chunked.extend_from_slice(b"0\r\n\r\n");
-        let endless_head = [b'x'; 200 * 1024];
+        let endless_head = vec![b'x'; 200 * 1024];
         let started = std::time::Instant::now();
         for raw in [&chunked[..], &endless_head[..]] {
             let mut answer = Http1Answer::default();
