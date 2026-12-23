@@ -103,12 +103,27 @@ pub fn spawn_reporter() -> Option<tokio::task::AbortHandle> {
         loop {
             tokio::time::sleep(every).await;
             let counters = snapshot();
-            log::info!(
-                "[=] up {} down {} uptime {}",
-                format_bytes(counters.up),
-                format_bytes(counters.down),
-                format_uptime(counters.uptime)
-            );
+            let dns = crate::resolver::stats_snapshot();
+            if dns.total() > 0 {
+                log::info!(
+                    "[=] up {} down {} uptime {} | dns hit={} miss={} stale={} fail={} avg={}ms",
+                    format_bytes(counters.up),
+                    format_bytes(counters.down),
+                    format_uptime(counters.uptime),
+                    dns.hits,
+                    dns.misses,
+                    dns.stale_hits,
+                    dns.failovers,
+                    dns.avg_rtt_ms
+                );
+            } else {
+                log::info!(
+                    "[=] up {} down {} uptime {}",
+                    format_bytes(counters.up),
+                    format_bytes(counters.down),
+                    format_uptime(counters.uptime)
+                );
+            }
         }
     });
     Some(reporter.abort_handle())

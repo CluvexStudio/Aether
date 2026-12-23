@@ -410,6 +410,7 @@ async fn query_https(
 /// `msg` as it goes over TCP: behind its length, in two bytes in network order (RFC
 /// 1035, 4.2.2).
 fn tcp_message(msg: &[u8]) -> Vec<u8> {
+    let msg = &msg[..msg.len().min(u16::MAX as usize)];
     let mut framed = Vec::with_capacity(msg.len() + 2);
     framed.extend_from_slice(&(msg.len() as u16).to_be_bytes());
     framed.extend_from_slice(msg);
@@ -514,8 +515,10 @@ pub(crate) fn build_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
         if label.is_empty() {
             continue;
         }
-        q.push(label.len() as u8);
-        q.extend_from_slice(label.as_bytes());
+        // RFC 1035 §2.3.4 caps DNS labels at 63 octets; clamp instead of wrapping `as u8`.
+        let bytes = &label.as_bytes()[..label.len().min(63)];
+        q.push(bytes.len() as u8);
+        q.extend_from_slice(bytes);
     }
     q.push(0x00);
     q.extend_from_slice(&qtype.to_be_bytes());
@@ -831,6 +834,13 @@ mod tests {
     fn build_query_reports_the_id_it_wrote() {
         let (query, id) = build_query("cloudflare-ech.com", RR_HTTPS);
         assert_eq!(u16::from_be_bytes([query[0], query[1]]), id);
+
+        let long_label = "a".repeat(260);
+        let (clamped, _) = build_query(&format!("{long_label}.com"), 1);
+        assert_eq!(clamped[12], 63);
+        let huge = vec![0u8; 70_000];
+        let framed = tcp_message(&huge);
+        assert_eq!(u16::from_be_bytes([framed[0], framed[1]]), u16::MAX);
     }
 
     #[test]
