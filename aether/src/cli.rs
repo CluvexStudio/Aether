@@ -279,12 +279,18 @@ TLS:
   --enable-ech-grease      send a GREASE ECH extension when no ECH key is
                            offered, as Chrome and Firefox do (off by default)
   --disable-ocsp-stapling  leave out status_request (OCSP), which Chrome sends
+  --insecure               disable TLS certificate checks on Zero Trust sign-in,
+                           bridge fetches, and verified API calls
   --disable-sct            leave out signed_certificate_timestamp, which Chrome
                            sends
   --disable-session-ticket leave out session_ticket, which Chrome sends
   --disable-extension-permutation
                            keep BoringSSL's one order of the extensions, where
                            Chrome's change on each handshake
+  --tls-chrome-pq          enable Chrome 131+ PQ defaults (X25519MLKEM768,
+                           brotli cert compression, ALPS new, ECH GREASE)
+  --tls-profile <name>     TLS fingerprint profile: chrome (default), chrome-chacha20,
+                           chrome-legacy, firefox, safari, semi-go, semi-python, or random
 
 WireGuard:
   --keepalive <n>          persistent keepalive interval in seconds (default 5)
@@ -553,9 +559,12 @@ Environment variables:
   AETHER_TLS_TRUST_ANCHORS         --tls-trust-anchors
   AETHER_TLS_SERVER_PADDING        --tls-server-padding
   AETHER_ENABLE_ECH_GREASE         --enable-ech-grease
+  AETHER_TLS_CHROME_PQ             1 for --tls-chrome-pq
+  AETHER_TLS_PROFILE               --tls-profile
   AETHER_DISABLE_OCSP_STAPLING     --disable-ocsp-stapling
   AETHER_DISABLE_SCT               --disable-sct
   AETHER_DISABLE_SESSION_TICKET    --disable-session-ticket
+  AETHER_INSECURE                  1 for --insecure
   AETHER_DISABLE_EXTENSION_PERMUTATION
                                    --disable-extension-permutation
   AETHER_WG_KEEPALIVE              --keepalive
@@ -803,12 +812,14 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--tls-trust-anchors" => set("AETHER_TLS_TRUST_ANCHORS", next_value!()),
             "--tls-server-padding" => set("AETHER_TLS_SERVER_PADDING", next_value!()),
             "--enable-ech-grease" => set("AETHER_ENABLE_ECH_GREASE", "1"),
+            "--tls-chrome-pq" => set("AETHER_TLS_CHROME_PQ", "1"),
+            "--tls-profile" => set("AETHER_TLS_PROFILE", next_value!()),
             "--disable-ocsp-stapling" => set("AETHER_DISABLE_OCSP_STAPLING", "1"),
             "--disable-sct" => set("AETHER_DISABLE_SCT", "1"),
             "--disable-session-ticket" => set("AETHER_DISABLE_SESSION_TICKET", "1"),
+            "--insecure" => set("AETHER_INSECURE", "1"),
             "--disable-extension-permutation" => set("AETHER_DISABLE_EXTENSION_PERMUTATION", "1"),
             "--tls-verify" => set("AETHER_TLS_VERIFY", "1"),
-            "--insecure" => set("AETHER_INSECURE", "1"),
             "--perf" => set("AETHER_PERF_PROFILE", next_value!()),
             "--log-level" => set("AETHER_LOG_LEVEL", next_value!()),
             "--verbose" => set("AETHER_LOG_LEVEL", "debug"),

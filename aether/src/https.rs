@@ -93,6 +93,8 @@ pub async fn send_fragmented(
     .await
 }
 
+/// Like `send_fragmented`, with explicit control over OS-root CA and hostname verification
+/// (used by Zero Trust sign-in so certificate checks stay on by default unless `--insecure`).
 pub async fn send_with_verify(
     request: &Request<'_>,
     fingerprint: &Fingerprint,
@@ -1279,5 +1281,114 @@ mod tests {
         assert_eq!(authority("1.1.1.1", 8443), "1.1.1.1:8443");
         assert_eq!(authority("2606:4700::1111", 443), "[2606:4700::1111]");
         assert_eq!(authority("::1", 853), "[::1]:853");
+    }
+
+    #[tokio::test]
+    async fn tls_verify_rejects_self_signed_cert_and_chrome_pq_populates_configured_fingerprint() {
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for key in [
+                    "AETHER_TLS_CHROME_PQ",
+                    "AETHER_TEAM",
+                    "AETHER_TLS_VERIFY",
+                    "AETHER_INSECURE",
+                ] {
+                    crate::settings::remove(key);
+                }
+            }
+        }
+
+        let _setting = crate::upstream::hold_setting().await;
+        let _options = crate::tls::hold_options().await;
+        let _cleanup = EnvGuard;
+        for key in [
+            "AETHER_TLS_CHROME_PQ",
+            "AETHER_TEAM",
+            "AETHER_TLS_VERIFY",
+            "AETHER_INSECURE",
+        ] {
+            crate::settings::remove(key);
+        }
+
+        crate::settings::set("AETHER_TLS_CHROME_PQ", "1");
+        let pq_fp = Fingerprint::configured();
+        assert!(pq_fp.groups.contains("X25519MLKEM768"), "{}", pq_fp.groups);
+        assert_eq!(pq_fp.cert_compression.as_deref(), Some("brotli"));
+        assert_eq!(pq_fp.alps.as_deref(), Some("new"));
+        assert!(pq_fp.ech_grease);
+        assert!(pq_fp.grease_sigalgs);
+        crate::settings::remove("AETHER_TLS_CHROME_PQ");
+
+        // AETHER_TLS_VERIFY=0 must override --team default verification.
+        crate::settings::set("AETHER_TEAM", "acme");
+        assert!(crate::tls::verify_enabled());
+        crate::settings::set("AETHER_TLS_VERIFY", "0");
+        assert!(!crate::tls::verify_enabled());
+        crate::settings::remove("AETHER_TEAM");
+
+        // AETHER_TLS_VERIFY=1 must reject a self-signed loopback server certificate.
+        crate::settings::set("AETHER_TLS_VERIFY", "1");
+        let (addr, listener, acceptor) = test_server(b"\x02h2").await;
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, tcp).await;
+            }
+        });
+        let hdrs = headers();
+        let req = Request {
+            method: "GET",
+            host: "api.example.test",
+            port: addr.port(),
+            address: Some(("127.0.0.1", addr.port())),
+            sni: None,
+            path: "/",
+            headers: &hdrs,
+            body: None,
+        };
+        let err = send(&req, &Fingerprint::default(), None, Duration::from_secs(5))
+            .await
+            .expect_err("self-signed cert must be rejected when AETHER_TLS_VERIFY=1");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CERTIFICATE_VERIFY_FAILED") || msg.contains("verify"),
+            "unexpected error: {msg}"
+        );
+        let _ = server.await;
+    }
+
+    #[test]
+    fn http1_request_validation_rejects_crlf_and_framing_rejects_conflicting_lengths() {
+        let bad_headers = vec![("X-Test".to_string(), "ok\r\nEvil: 1".to_string())];
+        let req = Request {
+            method: "GET",
+            host: "example.com",
+            port: 443,
+            address: None,
+            sni: None,
+            path: "/",
+            headers: &bad_headers,
+            body: None,
+        };
+        assert!(validate_http1_request(&req).is_err());
+
+        let bad_path = Request {
+            path: "/ok HTTP/1.1\r\nHost: evil",
+            headers: &[],
+            ..req
+        };
+        assert!(validate_http1_request(&bad_path).is_err());
+
+        let same = vec![
+            ("Content-Length".to_string(), "5".to_string()),
+            ("content-length".to_string(), "5, 5".to_string()),
+        ];
+        assert!(matches!(framing(200, &same), Ok(Framing::Length(5))));
+
+        let conflicting = vec![
+            ("Content-Length".to_string(), "5".to_string()),
+            ("Content-Length".to_string(), "10".to_string()),
+        ];
+        assert!(framing(200, &conflicting).is_err());
     }
 }

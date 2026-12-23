@@ -96,9 +96,22 @@ impl Listeners {
         listen: SocketAddr,
         broken: tokio::sync::mpsc::UnboundedSender<AetherError>,
     ) -> Result<Self> {
+        Self::bind_with_http(listen, http_proxy_listen(), broken).await
+    }
+
+    pub(crate) async fn bind_with_http(
+        listen: SocketAddr,
+        http: Option<SocketAddr>,
+        broken: tokio::sync::mpsc::UnboundedSender<AetherError>,
+    ) -> Result<Self> {
+        let socks = socks::bind_listener("socks5", listen, "--bind").await?;
+        let http = match http {
+            Some(addr) => Some(socks::bind_listener("http proxy", addr, "--http-proxy").await?),
+            None => None,
+        };
         Ok(Self {
-            socks: socks::bind_listener("socks5", listen, "--bind").await?,
-            http: bind_http_proxy().await?,
+            socks,
+            http,
             broken,
         })
     }
@@ -240,15 +253,6 @@ fn http_proxy_listen() -> Option<SocketAddr> {
             log::warn!("[-] ignoring an unparsable http proxy address: {trimmed}");
             None
         }
-    }
-}
-
-async fn bind_http_proxy() -> Result<Option<tokio::net::TcpListener>> {
-    match http_proxy_listen() {
-        Some(listen) => Ok(Some(
-            socks::bind_listener("http proxy", listen, "--http-proxy").await?,
-        )),
-        None => Ok(None),
     }
 }
 
