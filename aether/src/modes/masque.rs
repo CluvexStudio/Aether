@@ -142,6 +142,7 @@ pub(crate) async fn quick_verify_masque_peer(
             pin_endpoint: true,
             expected_pins: consts::MASQUE_PINS,
             ech_config_list: ech,
+            fragment: true,
         };
         return masque_h2::verify_h2(&cfg, std::time::Duration::from_secs(5))
             .await
@@ -418,6 +419,7 @@ pub(crate) struct Hop<'a> {
     pub(crate) mtu: usize,
     pub(crate) datagram: usize,
     pub(crate) outer: bool,
+    pub(crate) fragment: bool,
     pub(crate) startup: std::time::Duration,
     pub(crate) label: &'a str,
 }
@@ -434,6 +436,7 @@ pub(crate) async fn establish_masque(
         mtu,
         datagram,
         outer,
+        fragment,
         startup,
         label,
     } = hop;
@@ -479,6 +482,7 @@ pub(crate) async fn establish_masque(
             pin_endpoint: true,
             expected_pins: consts::MASQUE_PINS,
             ech_config_list: ech,
+            fragment,
         };
         log::info!("[+] [{label}] MASQUE transport: HTTP/2 (TCP) to {peer} (inner mtu {mtu})");
         tokio::spawn(masque_h2::run(
@@ -591,6 +595,7 @@ pub(crate) async fn run_masque_tunnel(
             mtu: masque_tunnel_mtu(),
             datagram: quic::MAX_DATAGRAM_SIZE,
             outer: true,
+            fragment: true,
             startup: masque_startup_timeout(),
             label: "masque",
         },
@@ -829,6 +834,7 @@ mod tests {
                                     mtu,
                                     datagram,
                                     outer: false,
+                                    fragment: true,
                                     startup,
                                     label: "test",
                                 },
@@ -944,6 +950,7 @@ mod tests {
                     mtu,
                     datagram,
                     outer: false,
+                    fragment: true,
                     startup,
                     label: "test",
                 },

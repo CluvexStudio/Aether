@@ -899,6 +899,7 @@ async fn verify_one(
             pin_endpoint: true,
             expected_pins: crate::consts::MASQUE_PINS,
             ech_config_list: probe.ech_config_list.as_ref().map(|a| a.to_vec()),
+            fragment: true,
         };
         return match crate::masque_h2::verify_h2(&cfg, timeout).await {
             Ok(rtt) => Some(answered(rtt)),
