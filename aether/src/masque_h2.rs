@@ -336,7 +336,7 @@ async fn try_connect_ip(cfg: &H2TunnelConfig, fragment: FragmentConfig) -> Resul
         .ping_pong()
         .ok_or_else(|| AetherError::Masque("h2 connection does not support ping".into()))?;
 
-    let driver = tokio::spawn(async move {
+    let driver = crate::context::spawn(async move {
         if let Err(e) = connection.await {
             log::debug!("[h2] connection driver ended: {e}");
         }
@@ -462,6 +462,7 @@ pub async fn run(
     addr_tx: Option<mpsc::Sender<AssignedAddr>>,
     ready_tx: Option<oneshot::Sender<()>>,
 ) -> Result<()> {
+    let h2_connect_started = Instant::now();
     let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
     let quiet = cfg.quiet;
     let data_check = masque::data_check_enabled();
@@ -497,7 +498,7 @@ pub async fn run(
     // polled as well, so a busy upload would stall the download alongside it.
     let (sender_tx, sender_rx) = mpsc::channel::<SenderMsg>(16);
     let (outcome_tx, mut sender_outcome) = oneshot::channel::<Result<()>>();
-    let sender_task = tokio::spawn(async move {
+    let sender_task = crate::context::spawn(async move {
         let _ = outcome_tx.send(pump_outbound(send_stream, outbound_rx, sender_rx).await);
     });
     let _sender_guard = AbortOnDrop(sender_task.abort_handle());
@@ -518,6 +519,12 @@ pub async fn run(
         );
     } else if !ready_fired {
         ready_fired = true;
+        crate::context::set_active_endpoint(
+            "masque-h2",
+            Some(cfg.peer.to_string()),
+            Some(h2_connect_started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+        );
+        crate::context::set_ready(true);
         if let Some(tx) = ready_tx.take() {
             let _ = tx.send(());
         }
@@ -636,6 +643,18 @@ pub async fn run(
                             if validate_successes >= masque::DATA_PROBE_REQUIRED_SUCCESSES {
                                 ready_fired = true;
                                 validate_deadline = None;
+                                crate::context::set_active_endpoint(
+                                    "masque-h2",
+                                    Some(cfg.peer.to_string()),
+                                    Some(
+                                        h2_connect_started
+                                            .elapsed()
+                                            .as_millis()
+                                            .min(u32::MAX as u128)
+                                            as u32,
+                                    ),
+                                );
+                                crate::context::set_ready(true);
                                 if let Some(tx) = ready_tx.take() {
                                     let _ = tx.send(());
                                 }

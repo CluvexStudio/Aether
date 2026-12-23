@@ -6,6 +6,7 @@ mod carrier;
 pub mod cli;
 pub mod config;
 pub mod consts;
+pub mod context;
 pub mod dns;
 pub mod egress;
 pub mod error;
@@ -29,6 +30,7 @@ pub mod psiphon;
 pub mod quic;
 mod relay;
 pub mod routing;
+pub mod schema;
 pub mod settings;
 pub mod sni;
 pub mod sniff;
@@ -79,6 +81,24 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
     }
+    if let Ok(path) = crate::settings::var("AETHER_CONFIG_JSON_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            let parsed = schema::AetherConfig::parse_file(trimmed)?;
+            let issues = parsed.validate();
+            if !issues.is_empty() {
+                let msg = issues
+                    .iter()
+                    .map(|i| format!("{}: {}", i.field, i.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(AetherError::Other(format!(
+                    "invalid --config-json {trimmed}: {msg}"
+                )));
+            }
+            let _ = parsed.apply_to_current(false);
+        }
+    }
 
     let level = crate::settings::var("AETHER_LOG_LEVEL")
         .ok()
@@ -112,8 +132,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     account::forget_api_ech();
     account::forget_answered_api_host();
 
-    let base_config =
-        crate::settings::var("AETHER_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG.to_string());
+    let base_config = schema::resolve_base_config_path(DEFAULT_CONFIG);
 
     if let Some(wanted) = register_request()? {
         return register_identities(wanted, &base_config).await;
@@ -196,7 +215,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         tor::Mode::Chain => {
             let through = held;
             let state = tor::state_dir(&base_config);
-            let chain = tokio::spawn(tor::run_chain(through, state));
+            let chain = crate::context::spawn(tor::run_chain(through, state));
             watch_chain(
                 "tor",
                 INSIDE_THE_TUNNEL,
@@ -231,7 +250,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         psiphon::Mode::Chain => {
             let through = held;
             let state = psiphon::state_dir(&base_config);
-            let chain = tokio::spawn(psiphon::run_chain(through, state));
+            let chain = crate::context::spawn(psiphon::run_chain(through, state));
             watch_chain(
                 "psiphon",
                 INSIDE_THE_TUNNEL,

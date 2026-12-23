@@ -38,7 +38,7 @@ pub(crate) fn watch_chain(
     guard: &mut TaskGuard,
 ) {
     let chain_task = chain.abort_handle();
-    let watch = tokio::spawn(async move {
+    let watch = crate::context::spawn(async move {
         let e = match chain.await {
             Ok(Err(e)) => e,
             Ok(Ok(())) => AetherError::from(CarrierError::Stopped {

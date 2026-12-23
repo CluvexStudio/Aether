@@ -138,13 +138,22 @@ fn detect_tier(cpus: usize, mem_mb: Option<u64>) -> Tier {
     let mem_low = mem_mb.map(|m| m <= 384).unwrap_or(false);
     let mem_medium = mem_mb.map(|m| m <= 1536).unwrap_or(false);
 
-    if cpus <= 2 || mem_low {
+    let raw = if cpus <= 2 || mem_low {
         Tier::Low
     } else if cpus <= 4 || mem_medium {
         Tier::Medium
     } else {
         Tier::High
+    };
+    #[cfg(target_os = "android")]
+    {
+        // Cap Android VPN extensions at Medium unless explicitly overridden via AETHER_PERF_PROFILE
+        // so background memory pressure stays well below OEM LMK thresholds.
+        if matches!(raw, Tier::High) {
+            return Tier::Medium;
+        }
     }
+    raw
 }
 
 /// Reads a buffer size in bytes from the environment, ignoring anything

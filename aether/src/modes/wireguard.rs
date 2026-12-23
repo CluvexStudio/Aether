@@ -572,6 +572,8 @@ pub(crate) async fn establish_wg(
         })
     })?;
     log::info!("[+] [{label}] wireguard tunnel validated (end-to-end data confirmed)");
+    crate::context::set_active_endpoint("wireguard", Some(peer.to_string()), None);
+    crate::context::set_ready(true);
 
     let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
     let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
@@ -584,7 +586,7 @@ pub(crate) async fn establish_wg(
     );
     let stack = netstack::spawn(&identity.ipv4, &identity.ipv6, mtu, inbound_rx, outbound_tx)?;
 
-    let exit = tokio::spawn(async move {
+    let exit = crate::context::spawn(async move {
         match tunnel.run(outbound_rx).await {
             Ok(()) => {
                 log::warn!("[-] [{label}] wireguard tunnel closed");
