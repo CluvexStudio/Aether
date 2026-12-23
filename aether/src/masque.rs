@@ -87,6 +87,24 @@ pub fn encode_ip_datagram(stream_id: u64, ip_packet: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn decode_ip_datagram(datagram: &[u8], expect_stream_id: u64) -> Result<Option<Vec<u8>>> {
+    let Some(offset) = ip_datagram_payload_offset(datagram, expect_stream_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(datagram[offset..].to_vec()))
+}
+
+pub fn decode_ip_datagram_owned(
+    mut datagram: Vec<u8>,
+    expect_stream_id: u64,
+) -> Result<Option<Vec<u8>>> {
+    let Some(offset) = ip_datagram_payload_offset(&datagram, expect_stream_id)? else {
+        return Ok(None);
+    };
+    datagram.drain(0..offset);
+    Ok(Some(datagram))
+}
+
+fn ip_datagram_payload_offset(datagram: &[u8], expect_stream_id: u64) -> Result<Option<usize>> {
     let mut b = Octets::with_slice(datagram);
 
     let qsid = b.get_varint().map_err(oct)?;
@@ -99,9 +117,122 @@ pub fn decode_ip_datagram(datagram: &[u8], expect_stream_id: u64) -> Result<Opti
         return Ok(None);
     }
 
-    let rest = b.cap();
-    let payload = b.get_bytes(rest).map_err(oct)?;
-    Ok(Some(payload.to_vec()))
+    Ok(Some(datagram.len() - b.cap()))
+}
+
+fn internet_checksum_sum(mut sum: u32, data: &[u8]) -> u32 {
+    let (chunks, rem) = data.as_chunks::<2>();
+    for c in chunks {
+        sum += u16::from_be_bytes(*c) as u32;
+    }
+    if let Some(&last) = rem.first() {
+        sum += (last as u32) << 8;
+    }
+    sum
+}
+
+fn finish_checksum(mut sum: u32) -> u16 {
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Synthesizes an RFC 1191 ICMPv4 Fragmentation Needed (Type 3 Code 4) or RFC 4443 ICMPv6
+/// Packet Too Big (Type 2 Code 0) message for an oversized IP packet rejected by QUIC PMTU.
+pub fn synthesize_icmp_ptb(orig_pkt: &[u8], next_hop_mtu: u16) -> Option<Vec<u8>> {
+    let version = orig_pkt.first()? >> 4;
+    match version {
+        4 => {
+            if orig_pkt.len() < 20 || next_hop_mtu < 68 || (next_hop_mtu as usize) >= orig_pkt.len()
+            {
+                return None;
+            }
+            let ihl = ((orig_pkt[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || ihl > orig_pkt.len() {
+                return None;
+            }
+            // RFC 1122: never send ICMP errors for ICMP, non-initial fragments, unspecified,
+            // multicast, or broadcast packets.
+            let proto = orig_pkt[9];
+            let frag_offset = u16::from_be_bytes([orig_pkt[6], orig_pkt[7]]) & 0x1fff;
+            if proto == 1 || frag_offset != 0 {
+                return None;
+            }
+            let src = &orig_pkt[12..16];
+            let dst = &orig_pkt[16..20];
+            if src == [0, 0, 0, 0]
+                || dst == [0, 0, 0, 0]
+                || (src[0] & 0xf0) == 0xe0
+                || (dst[0] & 0xf0) == 0xe0
+                || dst == [255, 255, 255, 255]
+            {
+                return None;
+            }
+            // RFC 1812: quote as much of the original packet as fits in the 576B min IPv4 MTU.
+            let quote_len = orig_pkt.len().min(576 - 28);
+            let total_len = 20 + 8 + quote_len;
+            let mut out = vec![0u8; total_len];
+            // IPv4 header
+            out[0] = 0x45;
+            out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            out[6] = 0x40; // DF
+            out[8] = 64; // TTL
+            out[9] = 1; // ICMP
+            out[12..16].copy_from_slice(dst);
+            out[16..20].copy_from_slice(src);
+            let ip_csum = finish_checksum(internet_checksum_sum(0, &out[..20]));
+            out[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+            // ICMPv4 Type 3 (Destination Unreachable), Code 4 (Fragmentation Needed)
+            out[20] = 3;
+            out[21] = 4;
+            out[26..28].copy_from_slice(&next_hop_mtu.to_be_bytes());
+            out[28..].copy_from_slice(&orig_pkt[..quote_len]);
+            let icmp_csum = finish_checksum(internet_checksum_sum(0, &out[20..]));
+            out[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
+            Some(out)
+        }
+        6 => {
+            // RFC 8200 / RFC 9484: IPv6 minimum link MTU is 1280.
+            let v6_mtu = next_hop_mtu.max(1280);
+            if orig_pkt.len() < 40 || (v6_mtu as usize) >= orig_pkt.len() {
+                return None;
+            }
+            let next_hdr = orig_pkt[6];
+            if next_hdr == 58 {
+                return None;
+            }
+            let src = &orig_pkt[8..24];
+            let dst = &orig_pkt[24..40];
+            if src == [0u8; 16] || dst == [0u8; 16] || src[0] == 0xff || dst[0] == 0xff {
+                return None;
+            }
+            let quote_len = orig_pkt.len().min(1280 - 48);
+            let icmp_len = 8 + quote_len;
+            let mut out = vec![0u8; 40 + icmp_len];
+            // IPv6 header
+            out[0] = 0x60;
+            out[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+            out[6] = 58; // ICMPv6
+            out[7] = 64; // Hop limit
+            out[8..24].copy_from_slice(dst);
+            out[24..40].copy_from_slice(src);
+            // ICMPv6 Type 2 (Packet Too Big), Code 0
+            out[40] = 2;
+            out[41] = 0;
+            out[44..48].copy_from_slice(&(v6_mtu as u32).to_be_bytes());
+            out[48..].copy_from_slice(&orig_pkt[..quote_len]);
+
+            let mut sum = internet_checksum_sum(0, &out[8..40]);
+            sum = internet_checksum_sum(sum, &(icmp_len as u32).to_be_bytes());
+            sum = internet_checksum_sum(sum, &[0, 0, 0, 58]);
+            sum = internet_checksum_sum(sum, &out[40..]);
+            let icmp_csum = finish_checksum(sum);
+            out[42..44].copy_from_slice(&icmp_csum.to_be_bytes());
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 pub fn encode_capsule(kind: u64, value: &[u8]) -> Vec<u8> {
@@ -447,5 +578,57 @@ mod tests {
             .expect("h3 decoding")
             .expect("payload");
         assert_eq!(decoded, packet);
+        let decoded_owned = decode_ip_datagram_owned(h3, 8)
+            .expect("h3 owned decoding")
+            .expect("payload");
+        assert_eq!(decoded_owned, packet);
+    }
+
+    #[test]
+    fn synthesize_icmp_ptb_produces_valid_ipv4_and_ipv6_packets_and_skips_icmp() {
+        let mut v4 = vec![0u8; 1400];
+        v4[0] = 0x45;
+        v4[2..4].copy_from_slice(&1400u16.to_be_bytes());
+        v4[9] = 6; // TCP
+        v4[12..16].copy_from_slice(&[172, 16, 0, 2]);
+        v4[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        let ptb4 = synthesize_icmp_ptb(&v4, 1240).expect("valid v4 PTB");
+        assert_eq!(ptb4[0], 0x45);
+        assert_eq!(ptb4[9], 1);
+        assert!(ptb4.len() <= 576);
+        assert_eq!(&ptb4[12..16], &[1, 1, 1, 1]);
+        assert_eq!(&ptb4[16..20], &[172, 16, 0, 2]);
+        assert_eq!(ptb4[20], 3);
+        assert_eq!(ptb4[21], 4);
+        assert_eq!(u16::from_be_bytes([ptb4[26], ptb4[27]]), 1240);
+        assert_eq!(finish_checksum(internet_checksum_sum(0, &ptb4[..20])), 0);
+        assert_eq!(finish_checksum(internet_checksum_sum(0, &ptb4[20..])), 0);
+        assert!(synthesize_icmp_ptb(&ptb4, 576).is_none(), "no ICMP-in-ICMP loop");
+        assert!(synthesize_icmp_ptb(&v4, 1400).is_none(), "mtu >= packet len must not emit PTB");
+        let mut v4_frag = v4.clone();
+        v4_frag[7] = 1; // non-zero fragment offset
+        assert!(synthesize_icmp_ptb(&v4_frag, 1240).is_none(), "no PTB for non-initial fragment");
+
+        let mut v6 = vec![0u8; 1400];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&1360u16.to_be_bytes());
+        v6[6] = 6; // TCP
+        v6[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        v6[24..40].copy_from_slice(&[0x26, 0x06, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]);
+        let ptb6 = synthesize_icmp_ptb(&v6, 1240).expect("valid v6 PTB");
+        assert_eq!(ptb6[0] >> 4, 6);
+        assert_eq!(ptb6[6], 58);
+        assert!(ptb6.len() <= 1280);
+        assert_eq!(ptb6[40], 2);
+        assert_eq!(ptb6[41], 0);
+        assert_eq!(u32::from_be_bytes([ptb6[44], ptb6[45], ptb6[46], ptb6[47]]), 1280);
+        let icmp6_len = (ptb6.len() - 40) as u32;
+        let mut sum6 = internet_checksum_sum(0, &ptb6[8..40]);
+        sum6 = internet_checksum_sum(sum6, &icmp6_len.to_be_bytes());
+        sum6 = internet_checksum_sum(sum6, &[0, 0, 0, 58]);
+        sum6 = internet_checksum_sum(sum6, &ptb6[40..]);
+        assert_eq!(finish_checksum(sum6), 0);
+        assert!(synthesize_icmp_ptb(&ptb6, 1280).is_none(), "no ICMPv6-in-ICMPv6 loop");
+        assert!(synthesize_icmp_ptb(&v6[..1280], 1200).is_none(), "v6 <= 1280B must not emit PTB");
     }
 }
