@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -17,9 +18,362 @@ pub enum EgressError {
     NotAMark(String),
     #[error("cannot mark sockets with {mark:#x}: {error}; marking needs root or CAP_NET_ADMIN")]
     CannotMark { mark: u32, error: io::Error },
+    #[error("cannot bind sockets to egress interface '{iface}': {error}")]
+    CannotBindInterface { iface: String, error: io::Error },
+}
+
+#[derive(Debug, Clone)]
+struct EgressIface {
+    name: String,
+    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+    index: u32,
 }
 
 static MARK: AtomicU32 = AtomicU32::new(0);
+static EGRESS_IFACE: OnceLock<RwLock<Option<EgressIface>>> = OnceLock::new();
+static PROTECT_FD_CB: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Platform FFI callback invoked on each Unix egress socket fd before connect or bind.
+/// Contract: return `0` on success (e.g. Android `VpnService.protect(fd)` returned `true`),
+/// and a non-zero value on failure.
+pub type ProtectFdCallback = extern "C" fn(i32) -> i32;
+
+fn egress_iface_slot() -> &'static RwLock<Option<EgressIface>> {
+    EGRESS_IFACE.get_or_init(|| RwLock::new(None))
+}
+
+fn resolve_egress_iface(iface: &str) -> io::Result<EgressIface> {
+    if iface.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interface name must not contain NUL bytes",
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if iface.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("interface name '{iface}' exceeds IFNAMSIZ"),
+        ));
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let index = resolve_apple_if_index(iface)?;
+    #[cfg(windows)]
+    let index = resolve_windows_if_index(iface)?;
+    Ok(EgressIface {
+        name: iface.to_string(),
+        #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+        index,
+    })
+}
+
+pub fn set_egress_iface(iface: Option<String>) -> io::Result<()> {
+    let cleaned = iface
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resolved = match cleaned {
+        Some(name) => Some(resolve_egress_iface(&name)?),
+        None => None,
+    };
+    *egress_iface_slot()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved;
+    Ok(())
+}
+
+pub fn egress_iface() -> Option<String> {
+    egress_iface_slot()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|entry| entry.name.clone())
+}
+
+pub fn iface_configured() -> bool {
+    egress_iface_slot()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+}
+
+fn current_egress_iface() -> Option<EgressIface> {
+    egress_iface_slot()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+pub fn register_protect_fd_callback(cb: Option<ProtectFdCallback>) {
+    let ptr = match cb {
+        Some(f) => f as *mut (),
+        None => std::ptr::null_mut(),
+    };
+    PROTECT_FD_CB.store(ptr, Ordering::Release);
+}
+
+/// Registers or clears the C callback invoked to protect newly opened Unix egress sockets.
+/// The callback must return `0` on success and non-zero on failure.
+#[no_mangle]
+pub extern "C" fn aether_register_protect_fd_cb(cb: Option<ProtectFdCallback>) {
+    register_protect_fd_callback(cb);
+}
+
+fn apply_egress_protection(socket: &SockRef<'_>) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let cb_ptr = PROTECT_FD_CB.load(Ordering::Acquire);
+        if !cb_ptr.is_null() {
+            use std::os::unix::io::AsRawFd;
+            let cb: ProtectFdCallback = unsafe { std::mem::transmute(cb_ptr) };
+            let rc = cb(socket.as_raw_fd());
+            if rc != 0 {
+                return Err(io::Error::other(format!(
+                    "protect_fd callback rejected socket fd (rc={rc})"
+                )));
+            }
+        }
+    }
+
+    let Some(target) = current_egress_iface() else {
+        return Ok(());
+    };
+    bind_socket_to_interface(socket, &target)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::Result<()> {
+    socket.bind_device(Some(target.name.as_bytes()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn resolve_apple_if_index(iface: &str) -> io::Result<u32> {
+    use std::ffi::CString;
+
+    if let Ok(num) = iface.parse::<u32>() {
+        if num == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "interface index must be non-zero",
+            ));
+        }
+        return Ok(num);
+    }
+    let cname = CString::new(iface)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+    let raw = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+    if raw == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("interface '{iface}' not found"),
+        ));
+    }
+    Ok(raw)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let idx = target.index;
+    let fd = socket.as_raw_fd();
+
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let rc_name = unsafe {
+        libc::getsockname(
+            fd,
+            (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr>(),
+            &mut len,
+        )
+    };
+    if rc_name != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let set_v4 = || -> io::Result<()> {
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_BOUND_IF,
+                (&idx as *const u32).cast::<libc::c_void>(),
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+
+    let set_v6 = || -> io::Result<()> {
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_BOUND_IF,
+                (&idx as *const u32).cast::<libc::c_void>(),
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+
+    match storage.ss_family as i32 {
+        libc::AF_INET => set_v4()?,
+        libc::AF_INET6 => {
+            set_v6()?;
+            if !socket.only_v6().unwrap_or(true) {
+                set_v4()?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn resolve_windows_if_index(iface: &str) -> io::Result<u32> {
+    if let Ok(num) = iface.parse::<u32>() {
+        if num == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "interface index must be non-zero",
+            ));
+        }
+        return Ok(num);
+    }
+
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn ConvertInterfaceAliasToLuid(alias: *const u16, luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToIndex(luid: *const u64, index: *mut u32) -> u32;
+    }
+
+    let wide: Vec<u16> = OsStr::new(iface).encode_wide().chain(Some(0)).collect();
+    let mut luid: u64 = 0;
+    let rc = unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) };
+    if rc != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("windows interface '{iface}' not found (err={rc})"),
+        ));
+    }
+    let mut index: u32 = 0;
+    let rc2 = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+    if rc2 != 0 || index == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("windows interface '{iface}' index lookup failed (err={rc2})"),
+        ));
+    }
+    Ok(index)
+}
+
+#[cfg(windows)]
+fn bind_socket_to_interface(socket: &SockRef<'_>, target: &EgressIface) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_PROTOCOL_INFOW: i32 = 0x2005;
+    const AF_INET: i32 = 2;
+    const AF_INET6: i32 = 23;
+    const IPPROTO_IP: i32 = 0;
+    const IPPROTO_IPV6: i32 = 41;
+    const IP_UNICAST_IF: i32 = 31;
+    const IPV6_UNICAST_IF: i32 = 31;
+
+    #[repr(C)]
+    struct WsaProtocolInfoW {
+        dw_service_flags: [u32; 4],
+        dw_provider_flags: u32,
+        provider_id: [u8; 16],
+        dw_catalog_entry_id: u32,
+        chain_len: i32,
+        chain_entries: [u32; 7],
+        i_version: i32,
+        i_address_family: i32,
+        _rest: [u32; 9],
+        _sz_protocol: [u16; 256],
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn getsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *mut u8,
+            optlen: *mut i32,
+        ) -> i32;
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+
+    let idx = target.index;
+    let raw = socket.as_raw_socket() as usize;
+
+    let mut info: WsaProtocolInfoW = unsafe { std::mem::zeroed() };
+    let mut info_len = std::mem::size_of::<WsaProtocolInfoW>() as i32;
+    let rc_info = unsafe {
+        getsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_PROTOCOL_INFOW,
+            (&mut info as *mut WsaProtocolInfoW).cast::<u8>(),
+            &mut info_len,
+        )
+    };
+    if rc_info != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let set_v4 = || -> io::Result<()> {
+        let v4_val = idx.to_be_bytes();
+        let rc = unsafe { setsockopt(raw, IPPROTO_IP, IP_UNICAST_IF, v4_val.as_ptr(), 4) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+
+    let set_v6 = || -> io::Result<()> {
+        let v6_val = idx.to_ne_bytes();
+        let rc = unsafe { setsockopt(raw, IPPROTO_IPV6, IPV6_UNICAST_IF, v6_val.as_ptr(), 4) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+
+    match info.i_address_family {
+        AF_INET => set_v4()?,
+        AF_INET6 => {
+            set_v6()?;
+            if !socket.only_v6().unwrap_or(true) {
+                set_v4()?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    windows
+)))]
+fn bind_socket_to_interface(_socket: &SockRef<'_>, _target: &EgressIface) -> io::Result<()> {
+    Ok(())
+}
 
 pub(crate) const MAX_TRANSIENT_RECV_ERRORS: u32 = 64;
 pub(crate) const TRANSIENT_RECV_BACKOFF: Duration = Duration::from_millis(50);
@@ -41,6 +395,35 @@ pub fn is_transient_socket_error(error: &io::Error) -> bool {
 }
 
 pub fn init() -> Result<()> {
+    let iface = crate::settings::var("AETHER_EGRESS_IFACE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    match iface {
+        Some(name) => {
+            let target = resolve_egress_iface(&name).map_err(|error| {
+                EgressError::CannotBindInterface {
+                    iface: name.clone(),
+                    error,
+                }
+            })?;
+            let probe = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+            bind_socket_to_interface(&SockRef::from(&probe), &target).map_err(|error| {
+                EgressError::CannotBindInterface {
+                    iface: name.clone(),
+                    error,
+                }
+            })?;
+            *egress_iface_slot()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+            log::info!("[+] outgoing sockets bound to egress interface '{name}'");
+        }
+        None => {
+            let _ = set_egress_iface(None);
+        }
+    }
+
     let raw = match crate::settings::var("AETHER_MARK") {
         Ok(value) if !value.trim().is_empty() => value,
         _ => {
@@ -85,6 +468,7 @@ pub fn mark() -> u32 {
 }
 
 pub fn apply(socket: SockRef<'_>) -> io::Result<()> {
+    apply_egress_protection(&socket)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mark = MARK.load(Ordering::Relaxed);
@@ -103,7 +487,9 @@ pub async fn tcp_connect(address: SocketAddr) -> io::Result<TcpStream> {
     } else {
         TcpSocket::new_v6()?
     };
-    apply(SockRef::from(&socket))?;
+    if !address.ip().is_loopback() {
+        apply(SockRef::from(&socket))?;
+    }
     socket.connect(address).await
 }
 
@@ -191,7 +577,9 @@ pub fn udp_bind(address: SocketAddr) -> io::Result<UdpSocket> {
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
-    apply(SockRef::from(&socket))?;
+    if !address.ip().is_loopback() {
+        apply(SockRef::from(&socket))?;
+    }
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     UdpSocket::from_std(socket.into())
@@ -334,5 +722,75 @@ mod tests {
             none.expect_err("nothing to try").kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn egress_iface_rejects_zero_nul_and_missing_names() {
+        let nul = resolve_egress_iface("eth0\0evil").expect_err("NUL byte must fail");
+        assert_eq!(nul.kind(), io::ErrorKind::InvalidInput);
+        #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+        {
+            let err = resolve_egress_iface("0").expect_err("zero index must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let missing = resolve_egress_iface("__aether_missing_iface_9999__")
+                .expect_err("unknown interface must fail");
+            assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        }
+        assert!(set_egress_iface(None).is_ok());
+        assert!(!iface_configured());
+        aether_register_protect_fd_cb(None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn loopback_sockets_bypass_egress_interface_binding() {
+        let _guard = crate::tls::hold_options().await;
+        #[link(name = "iphlpapi")]
+        extern "system" {
+            fn GetBestInterface(dest_addr: u32, best_if_index: *mut u32) -> u32;
+        }
+        let mut best_idx: u32 = 0;
+        let rc = unsafe { GetBestInterface(u32::from_ne_bytes([1, 1, 1, 1]), &mut best_idx) };
+        assert_eq!(rc, 0);
+        set_egress_iface(Some(best_idx.to_string())).expect("set egress iface");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let client = tcp_connect(addr).await;
+        let udp = udp_bind("127.0.0.1:0".parse().unwrap());
+        set_egress_iface(None).expect("clear egress iface");
+
+        assert!(client.is_ok(), "loopback tcp_connect must bypass egress iface: {client:?}");
+        assert!(udp.is_ok(), "loopback udp_bind must bypass egress iface: {udp:?}");
+        assert!(accept.await.unwrap().is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_interface_binding_supports_ipv4_ipv6_and_dual_stack_sockets() {
+        #[link(name = "iphlpapi")]
+        extern "system" {
+            fn GetBestInterface(dest_addr: u32, best_if_index: *mut u32) -> u32;
+        }
+        let mut best_idx: u32 = 0;
+        let dest = u32::from_ne_bytes([1, 1, 1, 1]);
+        let rc = unsafe { GetBestInterface(dest, &mut best_idx) };
+        assert_eq!(rc, 0, "GetBestInterface failed with {rc}");
+        assert!(best_idx > 0);
+
+        let target = resolve_egress_iface(&best_idx.to_string()).expect("numeric interface index");
+        assert_eq!(target.index, best_idx);
+
+        let v4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        bind_socket_to_interface(&SockRef::from(&v4), &target).expect("bind ipv4 socket");
+
+        let v6_only = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        v6_only.set_only_v6(true).unwrap();
+        bind_socket_to_interface(&SockRef::from(&v6_only), &target).expect("bind ipv6-only socket");
+
+        let dual = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        dual.set_only_v6(false).unwrap();
+        bind_socket_to_interface(&SockRef::from(&dual), &target).expect("bind dual-stack socket");
     }
 }

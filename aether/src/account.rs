@@ -689,14 +689,16 @@ async fn api_call_by(
     jwt: Option<&str>,
 ) -> Result<AccountData> {
     let marked;
-    let routes = if crate::egress::mark() != 0 && crate::upstream::configured().is_none() {
+    let routes = if (crate::egress::mark() != 0 || crate::egress::iface_configured())
+        && crate::upstream::configured().is_none()
+    {
         marked = routes_by_address(routes);
         if marked.is_empty() {
             let named = routes
                 .first()
                 .map_or(consts::API_HOST, |route| route.address.as_str());
             return Err(AetherError::Api(format!(
-                "{label}: {named} would be looked up outside the socket mark, so the call would loop back into the tunnel; give --api-address an IP address"
+                "{label}: {named} would be looked up outside the socket mark or egress interface, so the call would loop back into the tunnel; give --api-address an IP address"
             )));
         }
         marked.as_slice()
