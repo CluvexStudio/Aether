@@ -307,6 +307,51 @@ fn spawn_reader(
     })
 }
 
+/// How often a tunnel asks its edge for an acknowledgement.
+const KEEPALIVE_PERIOD: Duration = Duration::from_secs(15);
+/// How long one may go unanswered before the tunnel counts as dead, as over HTTP/2. QUIC's
+/// own idle timeout takes two minutes to say so.
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A gateway can let a connection up and stop carrying it seconds later, so a new one is
+/// asked more often, and given less time, until it has shown that it lasts.
+const NEW_FOR: Duration = Duration::from_secs(30);
+const NEW_KEEPALIVE_PERIOD: Duration = Duration::from_secs(3);
+const NEW_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether the edge still answers: how much it had acknowledged when a ping went out, and by
+/// when that has to have grown. What it sends by itself is no answer: it goes on repeating
+/// packets on a path that no longer carries ours.
+#[derive(Default)]
+struct Liveness {
+    waiting: Option<(u64, Instant)>,
+}
+
+impl Liveness {
+    /// A ping was sent. One still waiting keeps its deadline.
+    fn pinged(&mut self, acked: u64, now: Instant, timeout: Duration) {
+        self.waiting
+            .get_or_insert((acked, now + timeout));
+    }
+
+    /// True once a ping went unanswered for too long. Anything acknowledged since is an answer.
+    fn is_dead(&mut self, acked: u64, now: Instant) -> bool {
+        match self.waiting {
+            Some((before, _)) if acked != before => {
+                self.waiting = None;
+                false
+            }
+            Some((_, deadline)) => now >= deadline,
+            None => false,
+        }
+    }
+
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        self.waiting
+            .map(|(_, deadline)| deadline.saturating_duration_since(now))
+    }
+}
+
 pub async fn run(
     cfg: TunnelConfig,
     mut internals: Internals,
@@ -371,7 +416,9 @@ pub async fn run(
     flush(&mut conn, &sockets, datagram, &mut kept).await?;
 
     let mut out_buf = vec![0u8; 65535];
-    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
+    let started = Instant::now();
+    let mut keepalive_interval = tokio::time::interval(NEW_KEEPALIVE_PERIOD);
+    let mut liveness = Liveness::default();
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut probe_interval = tokio::time::interval(Duration::from_millis(700));
@@ -395,18 +442,40 @@ pub async fn run(
             }
         }
 
+        if liveness.is_dead(conn.stats().acked_bytes, Instant::now()) {
+            log::warn!("no answer from the edge; connection is stalled");
+            return Err(AetherError::Stalled("h3"));
+        }
+
         let timeout = conn.timeout();
 
         tokio::select! {
             biased;
 
             _ = keepalive_interval.tick() => {
+                let is_new = started.elapsed() < NEW_FOR;
+                if !is_new && keepalive_interval.period() != KEEPALIVE_PERIOD {
+                    keepalive_interval = tokio::time::interval_at(
+                        tokio::time::Instant::now() + KEEPALIVE_PERIOD,
+                        KEEPALIVE_PERIOD,
+                    );
+                    keepalive_interval
+                        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                }
+                let timeout = if is_new {
+                    NEW_KEEPALIVE_TIMEOUT
+                } else {
+                    KEEPALIVE_TIMEOUT
+                };
                 if conn.is_established() {
-                    if let Err(e) = conn.send_ack_eliciting() {
-                        log::debug!("keepalive ping failed: {e}");
+                    match conn.send_ack_eliciting() {
+                        Ok(()) => liveness.pinged(conn.stats().acked_bytes, Instant::now(), timeout),
+                        Err(e) => log::debug!("keepalive ping failed: {e}"),
                     }
                 }
             }
+
+            _ = sleep_opt(liveness.wait(Instant::now())) => {}
 
             _ = probe_interval.tick(), if data_check && !ready_fired => {
                 if let Some(sid) = req_stream {
@@ -1100,6 +1169,27 @@ pub(crate) async fn hears_a_client_hello(peer: &UdpSocket, wait: Duration) -> bo
 #[cfg(test)]
 mod v2_bait_tests {
     use super::*;
+
+    #[test]
+    fn a_tunnel_is_dead_once_a_ping_goes_unanswered() {
+        let start = Instant::now();
+        let late = start + KEEPALIVE_TIMEOUT;
+        let mut liveness = Liveness::default();
+        assert!(!liveness.is_dead(5, late), "nothing was asked");
+
+        liveness.pinged(5, start, KEEPALIVE_TIMEOUT);
+        assert!(!liveness.is_dead(5, start + KEEPALIVE_PERIOD));
+        // The next ping does not push the deadline of the one still waiting.
+        liveness.pinged(5, start + KEEPALIVE_PERIOD, KEEPALIVE_TIMEOUT);
+        assert!(liveness.is_dead(5, late));
+
+        // Anything acknowledged since is an answer, and the next ping starts afresh.
+        assert!(!liveness.is_dead(6, late));
+        assert_eq!(liveness.wait(late), None);
+        liveness.pinged(6, late, KEEPALIVE_TIMEOUT);
+        assert!(!liveness.is_dead(6, late + KEEPALIVE_PERIOD));
+        assert!(liveness.is_dead(6, late + KEEPALIVE_TIMEOUT));
+    }
 
     #[test]
     fn the_bait_is_a_v2_versioned_long_header_of_the_minimum_size() {

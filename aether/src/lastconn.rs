@@ -65,7 +65,27 @@ pub fn save_masque(path: &str, peer: &str, profile: &str, carrier: &str, sni: &s
         opener: opener.to_string(),
     };
 
-    match toml::to_string_pretty(&conn) {
+    write(path, &conn);
+}
+
+/// Forgets a gateway that did not work here, so the next start does not try it first.
+pub fn forget(path: &str, peer: &str) {
+    let Some(mut conn) = load(path) else { return };
+    conn.recent.retain(|entry| entry != peer);
+    if conn.peer == peer {
+        match conn.recent.first() {
+            Some(next) => conn.peer = next.clone(),
+            None => {
+                let _ = std::fs::remove_file(path);
+                return;
+            }
+        }
+    }
+    write(path, &conn);
+}
+
+fn write(path: &str, conn: &LastConnection) {
+    match toml::to_string_pretty(conn) {
         Ok(text) => {
             if let Err(e) = std::fs::write(path, text) {
                 log::debug!("[lastconn] failed to save {path}: {e}");
@@ -105,6 +125,22 @@ mod tests {
         path.push(format!("aether-lastconn-{tag}-{}.toml", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn a_forgotten_gateway_gives_way_to_the_one_before_it() {
+        let path = scratch("forget");
+        let (good, bad) = ("192.0.2.1:443", "192.0.2.2:443");
+        save(&path, good, "firewall", CARRIER_MASQUE_H3);
+        save(&path, bad, "firewall", CARRIER_MASQUE_H3);
+
+        forget(&path, bad);
+        let kept = load(&path).expect("the other gateway");
+        assert_eq!(kept.peer, good);
+        assert_eq!(kept.recent, [good]);
+
+        forget(&path, good);
+        assert!(load(&path).is_none());
     }
 
     #[test]

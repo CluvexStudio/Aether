@@ -20,6 +20,9 @@ pub enum AetherError {
     #[error("masque: {0}")]
     Masque(String),
 
+    #[error("masque: {0} keepalive timeout")]
+    Stalled(&'static str),
+
     #[error("prober: no clean endpoint found")]
     NoCleanEndpoint,
 

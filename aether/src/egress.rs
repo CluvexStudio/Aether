@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -23,6 +23,53 @@ static MARK: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) const MAX_TRANSIENT_RECV_ERRORS: u32 = 64;
 pub(crate) const TRANSIENT_RECV_BACKOFF: Duration = Duration::from_millis(50);
+
+const NETWORK_CHECK_PERIOD: Duration = Duration::from_secs(2);
+
+/// The address this device would reach `peer` from now. Nothing is sent.
+fn source_towards(peer: SocketAddr) -> Option<IpAddr> {
+    let any = if peer.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let socket = std::net::UdpSocket::bind((any, 0)).ok()?;
+    apply(SockRef::from(&socket)).ok()?;
+    socket.connect(peer).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// Returns once this device reaches `peer` over another network than when it was called.
+/// Android keeps an open socket on the network it started on, so a tunnel opened over mobile
+/// data stays there after Wi-Fi is back. Elsewhere an open socket follows the routes itself.
+pub(crate) fn network_moved(peer: SocketAddr) -> impl Future<Output = ()> {
+    // Asked now, not once awaited: by then a tunnel has taken seconds to come up.
+    let first = source_towards(peer);
+    async move {
+        if cfg!(target_os = "android") {
+            moved(first, || source_towards(peer), NETWORK_CHECK_PERIOD).await
+        } else {
+            std::future::pending().await
+        }
+    }
+}
+
+/// Waits until `source` answers something else than `first`. No answer is no network at
+/// all, which the tunnel finds out by itself.
+async fn moved(
+    mut first: Option<IpAddr>,
+    mut source: impl FnMut() -> Option<IpAddr>,
+    every: Duration,
+) {
+    loop {
+        tokio::time::sleep(every).await;
+        match (first, source()) {
+            (Some(then), Some(now)) if then != now => return,
+            (None, now) => first = now,
+            _ => {}
+        }
+    }
+}
 
 pub fn is_transient_socket_error(error: &io::Error) -> bool {
     use std::io::ErrorKind;
@@ -200,6 +247,25 @@ pub fn udp_bind(address: SocketAddr) -> io::Result<UdpSocket> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_another_network_counts_as_a_move() {
+        let wifi = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        let mobile = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+        // Offline at first, then on mobile data with a gap in it, then on Wi-Fi.
+        let mut answers = [mobile, None, mobile, wifi].into_iter();
+        let mut asked = 0;
+        moved(
+            None,
+            || {
+                asked += 1;
+                answers.next().expect("stops at the first move")
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(asked, 4);
+    }
     use std::io::{Error, ErrorKind};
 
     #[test]

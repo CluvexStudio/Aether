@@ -26,6 +26,14 @@ pub enum TunnelError {
     },
     #[error("tunnel exited: {0}")]
     Exited(String),
+    /// This device lost its network: nothing the gateway did.
+    #[error("tunnel exited: {0}")]
+    NetworkLost(String),
+    #[error("this device moved to another network")]
+    NetworkMoved,
+    /// The gateway stopped answering a tunnel that had come up.
+    #[error("tunnel exited: {0}")]
+    Stalled(String),
     #[error("tunnel task join error: {0}")]
     Join(String),
     #[error("tunnel failed validation: {0}")]

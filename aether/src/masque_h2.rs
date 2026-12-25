@@ -555,7 +555,7 @@ pub async fn run(
                     keepalive_timeout
                 );
                 close_sender(&sender_tx, &mut sender_outcome).await;
-                return Err(AetherError::Masque("h2 keepalive timeout".into()));
+                return Err(AetherError::Stalled("h2"));
             }
         }
 

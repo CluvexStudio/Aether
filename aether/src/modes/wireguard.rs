@@ -439,19 +439,25 @@ pub(crate) async fn run_wireguard(
         last_good = Some((peer, profile.clone(), profile_name));
 
         let started = Instant::now();
-        match run_wireguard_tunnel(
+        let ended = run_wireguard_tunnel(
             identity.clone(),
             peer,
             profile,
             wg_keepalive_secs(),
             &listeners,
         )
-        .await
-        {
+        .await;
+        match &ended {
             Ok(()) => log::warn!("[-] WireGuard tunnel closed; reconnecting"),
             Err(e) => log::warn!("[-] WireGuard tunnel ended: {e}; reconnecting"),
         }
-        consecutive_fails_on_peer = count_tunnel_end(consecutive_fails_on_peer, started.elapsed());
+        if !matches!(
+            ended,
+            Err(AetherError::Tunnel(TunnelError::NetworkMoved))
+        ) {
+            consecutive_fails_on_peer =
+                count_tunnel_end(consecutive_fails_on_peer, started.elapsed());
+        }
 
         tokio::time::sleep(wg_reconnect_delay()).await;
     }
@@ -474,6 +480,7 @@ pub(crate) async fn run_wireguard_tunnel(
     keepalive: u16,
     listeners: &Listeners,
 ) -> Result<()> {
+    let moved = std::pin::pin!(crate::egress::network_moved(peer));
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
     let ipv4 = identity.local_ipv4()?;
@@ -519,6 +526,7 @@ pub(crate) async fn run_wireguard_tunnel(
     let tunnel_result = tokio::select! {
         result = tunnel.run(outbound_rx) => result,
         reason = exit_policy_guard(&stack, &policy) => return Err(reason),
+        _ = moved => return Err(AetherError::from(TunnelError::NetworkMoved)),
         never = listeners.serve(&stack) => match never {},
     };
 

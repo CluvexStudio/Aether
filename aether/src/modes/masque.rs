@@ -5,6 +5,7 @@ use std::time::Instant;
 use super::{
     count_tunnel_end, exit_policy_guard, masque_tunnel_mtu, noize_config, noize_profile,
     parse_local_v4, scan_settings_from_env, team_endpoint, Listeners, TunnelError, TunnelExit,
+    TUNNEL_STAYED_UP,
 };
 use crate::error::{AetherError, Result};
 use crate::modes::gool::run_gool_tunnel;
@@ -224,10 +225,11 @@ pub(crate) async fn run_masque(
         if forced.is_none() {
             if let Some(peer) = strikes.give_up(Instant::now(), MASQUE_GATEWAY_REST) {
                 log::warn!(
-                    "[-] gateway {peer} failed {MASQUE_GATEWAY_STRIKES} times in a row; leaving it out of the scans for {:?}",
+                    "[-] gateway {peer} keeps failing; leaving it out of the scans for {:?}",
                     MASQUE_GATEWAY_REST
                 );
-                last_good_peer = None;
+                last_good_peer = strikes.proven;
+                lastconn::forget(&lastconn_path, &peer.to_string());
                 crate::sni::forget();
                 crate::opener::forget();
             }
@@ -320,7 +322,7 @@ pub(crate) async fn run_masque(
                 .await
             }
         };
-        strikes.ended(started.elapsed());
+        strikes.ended(started.elapsed(), &ended);
         if forced.is_some() {
             reconsider_opener(&ended, started.elapsed());
         }
@@ -364,9 +366,14 @@ const MASQUE_GATEWAY_STRIKES: u32 = 2;
 
 const MASQUE_GATEWAY_REST: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How long a tunnel carries traffic before its gateway counts as one that works here.
+const GATEWAY_PROVEN_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Debug, Default)]
 struct GatewayStrikes {
     current: Option<SocketAddr>,
+    /// The last gateway that carried a tunnel for a while: the one to go back to.
+    proven: Option<SocketAddr>,
     in_a_row: u32,
     resting: HashMap<IpAddr, Instant>,
 }
@@ -379,8 +386,27 @@ impl GatewayStrikes {
         }
     }
 
-    fn ended(&mut self, lasted: std::time::Duration) {
-        self.in_a_row = count_tunnel_end(self.in_a_row, lasted);
+    /// A lost network is not the gateway's doing. A gateway can pass the short check and
+    /// then fall silent, so one that does before it ever proved itself gets no second try.
+    fn ended(&mut self, lasted: std::time::Duration, how: &Result<()>) {
+        let stalled = matches!(how, Err(AetherError::Tunnel(TunnelError::Stalled(_))));
+        let lost = matches!(
+            how,
+            Err(AetherError::Tunnel(
+                TunnelError::NetworkLost(_) | TunnelError::NetworkMoved
+            ))
+        );
+        if lasted >= TUNNEL_STAYED_UP || (!stalled && lasted >= GATEWAY_PROVEN_AFTER) {
+            self.proven = self.current;
+        }
+        if lost {
+            return;
+        }
+        self.in_a_row = if stalled && self.proven != self.current {
+            MASQUE_GATEWAY_STRIKES
+        } else {
+            count_tunnel_end(self.in_a_row, lasted)
+        };
     }
 
     fn give_up(&mut self, now: Instant, rest: std::time::Duration) -> Option<SocketAddr> {
@@ -389,6 +415,7 @@ impl GatewayStrikes {
         }
         self.in_a_row = 0;
         let peer = self.current.take()?;
+        self.proven = self.proven.filter(|proven| *proven != peer);
         self.resting.insert(peer.ip(), now + rest);
         Some(peer)
     }
@@ -580,6 +607,7 @@ pub(crate) async fn run_masque_tunnel(
 ) -> Result<()> {
     let h2 = masque_h2::enabled();
     let dial = if h2 { masque_h2::h2_peer(peer) } else { peer };
+    let moved = std::pin::pin!(crate::egress::network_moved(dial));
 
     let mut hop = establish_masque(
         identity,
@@ -603,23 +631,85 @@ pub(crate) async fn run_masque_tunnel(
     let tunnel_result = tokio::select! {
         result = &mut hop.exit => result,
         reason = exit_policy_guard(&hop.stack, &policy) => return Err(reason),
+        _ = moved => return Err(AetherError::from(TunnelError::NetworkMoved)),
         never = listeners.serve(&hop.stack) => match never {},
     };
 
     match tunnel_result {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(AetherError::from(TunnelError::Exited(e.to_string()))),
+        Ok(Err(e)) => Err(AetherError::from(why_it_ended(e))),
         Err(e) => Err(AetherError::from(TunnelError::Join(e.to_string()))),
+    }
+}
+
+fn why_it_ended(e: AetherError) -> TunnelError {
+    use std::io::ErrorKind::{AddrNotAvailable, NetworkDown, NetworkUnreachable};
+    let said = e.to_string();
+    match e {
+        AetherError::Io(io)
+            if matches!(
+                io.kind(),
+                AddrNotAvailable | NetworkDown | NetworkUnreachable
+            ) =>
+        {
+            TunnelError::NetworkLost(said)
+        }
+        AetherError::Stalled(_) => TunnelError::Stalled(said),
+        _ => TunnelError::Exited(said),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modes::{H2_TUNNEL_MTU, TUNNEL_MTU, TUNNEL_STAYED_UP};
+    use crate::modes::{H2_TUNNEL_MTU, TUNNEL_MTU};
     use crate::upstream;
 
     const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn closed() -> Result<()> {
+        Err(AetherError::from(TunnelError::Exited("closed".into())))
+    }
+
+    #[test]
+    fn a_lost_network_is_not_held_against_the_gateway() {
+        let gateway: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let lost = || {
+            let io = std::io::Error::from(std::io::ErrorKind::NetworkUnreachable);
+            Err(AetherError::from(why_it_ended(AetherError::Io(io))))
+        };
+        let mut strikes = GatewayStrikes::default();
+        for _ in 0..3 {
+            strikes.using(gateway);
+            strikes.ended(SOON, &lost());
+            assert_eq!(strikes.give_up(Instant::now(), MASQUE_GATEWAY_REST), None);
+        }
+    }
+
+    #[test]
+    fn a_silent_gateway_is_left_at_once_for_the_one_that_worked() {
+        let good: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let silent: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let stalled = || Err(AetherError::from(why_it_ended(AetherError::Stalled("h3"))));
+        let now = Instant::now();
+        let mut strikes = GatewayStrikes::default();
+
+        strikes.using(good);
+        strikes.ended(GATEWAY_PROVEN_AFTER, &closed());
+        strikes.using(silent);
+        strikes.ended(GATEWAY_PROVEN_AFTER * 2, &stalled());
+        assert_eq!(strikes.give_up(now, MASQUE_GATEWAY_REST), Some(silent));
+        assert_eq!(strikes.proven, Some(good));
+
+        // One that has worked is tried once more before it is left too.
+        strikes.using(good);
+        strikes.ended(SOON, &stalled());
+        assert_eq!(strikes.give_up(now, MASQUE_GATEWAY_REST), None);
+        strikes.using(good);
+        strikes.ended(SOON, &stalled());
+        assert_eq!(strikes.give_up(now, MASQUE_GATEWAY_REST), Some(good));
+        assert_eq!(strikes.proven, None);
+    }
 
     #[test]
     fn a_masque_gateway_is_left_once_its_tunnel_ended_twice_in_a_row() {
@@ -629,10 +719,10 @@ mod tests {
         let mut strikes = GatewayStrikes::default();
 
         strikes.using(gateway);
-        strikes.ended(SOON);
+        strikes.ended(SOON, &closed());
         assert_eq!(strikes.give_up(now, rest), None);
         strikes.using(gateway);
-        strikes.ended(SOON);
+        strikes.ended(SOON, &closed());
         assert_eq!(strikes.give_up(now, rest), Some(gateway));
         assert!(strikes.left_out(now).contains(&gateway.ip()));
         assert_eq!(strikes.give_up(now, rest), None);
@@ -648,9 +738,9 @@ mod tests {
         let mut strikes = GatewayStrikes::default();
 
         strikes.using(first);
-        strikes.ended(SOON);
+        strikes.ended(SOON, &closed());
         strikes.using(second);
-        strikes.ended(SOON);
+        strikes.ended(SOON, &closed());
         assert_eq!(strikes.give_up(now, rest), None);
         assert!(strikes.left_out(now).is_empty());
         strikes.using(second);
@@ -665,20 +755,20 @@ mod tests {
         let mut strikes = GatewayStrikes::default();
 
         strikes.using(gateway);
-        strikes.ended(TUNNEL_STAYED_UP * 36);
+        strikes.ended(TUNNEL_STAYED_UP * 36, &closed());
         strikes.using(gateway);
-        strikes.ended(TUNNEL_STAYED_UP * 24);
+        strikes.ended(TUNNEL_STAYED_UP * 24, &closed());
         assert_eq!(strikes.give_up(now, rest), None);
         strikes.using(gateway);
-        strikes.ended(SOON);
+        strikes.ended(SOON, &closed());
         strikes.using(gateway);
-        strikes.ended(TUNNEL_STAYED_UP);
+        strikes.ended(TUNNEL_STAYED_UP, &closed());
         assert_eq!(strikes.give_up(now, rest), None);
         strikes.using(gateway);
-        strikes.ended(SOON);
+        strikes.ended(SOON, &closed());
         assert_eq!(strikes.give_up(now, rest), None);
         strikes.using(gateway);
-        strikes.ended(SOON);
+        strikes.ended(SOON, &closed());
         assert_eq!(strikes.give_up(now, rest), Some(gateway));
     }
 
