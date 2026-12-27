@@ -57,6 +57,7 @@ dependencies = [
  "log",
  "octets",
  "parking_lot",
+ "portable-atomic",
  "quiche",
  "rand 0.10.2",
  "regex",
