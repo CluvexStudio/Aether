@@ -20,6 +20,8 @@ quiche = { path = "../quiche/quiche", default-features = false, features = ["bor
 boring = "5.3"
 foreign-types-shared = "0.3"
 libc = "0.2"
+# AtomicU64 on 32-bit targets without 64-bit atomics (mipsel / OpenWrt).
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies", "socks", "http2"] }
 serde = { version = "1", features = ["derive"] }
