@@ -394,10 +394,15 @@ jobs:
   #
   # link-self-contained=no hands crt1.o and libc back to gcc: tier-3
   # targets have no self-contained directory and -Z build-std does not
-  # produce one. The musl 1.2.x headers typedef time_t as 64-bit, so
-  # libc gets libc_unstable_musl_v1_2_3 like the other musl jobs. gcc
-  # carries the unwinder as libgcc_eh.a while rustc asks the linker
-  # for -lunwind, so the two are aliased in the toolchain's libgcc dir.
+  # produce one. relocation-model=static keeps the build a plain static
+  # executable: musl targets default to static-PIE (-static-pie, which
+  # pulls in rcrt1.o's self-relocating start), and with this GCC/binutils
+  # that links as ET_EXEC with _DYNAMIC=0, so rcrt1's _start_c dereferences
+  # null at startup. -static selects crt1.o instead. The musl 1.2.x headers
+  # typedef time_t as 64-bit, so libc gets libc_unstable_musl_v1_2_3 like
+  # the other musl jobs. gcc carries the unwinder as libgcc_eh.a while
+  # rustc asks the linker for -lunwind, so the two are aliased in the
+  # toolchain's libgcc dir.
   # ------------------------------------------------------------------
   linux-mipsel-musl:
     name: Build aether-linux-mipsel-musl.tar.gz
@@ -408,7 +413,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: nightly
       RUST_LIBC_UNSTABLE_MUSL_V1_2_3: "1"
-      RUSTFLAGS: -C link-self-contained=no -C target-feature=+crt-static --cfg libc_unstable_musl_v1_2_3 -C link-arg=-msoft-float
+      RUSTFLAGS: -C link-self-contained=no -C target-feature=+crt-static -C relocation-model=static --cfg libc_unstable_musl_v1_2_3 -C link-arg=-msoft-float
       TC: /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl
       CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER: /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl/bin/mipsel-openwrt-linux-musl-gcc
       CC_mipsel_unknown_linux_musl: /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl/bin/mipsel-openwrt-linux-musl-gcc
