@@ -71,3 +71,9 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+# coarsetime 0.1.37 imports std::sync::atomic::AtomicU64 unconditionally,
+# which does not exist on 32-bit targets without 64-bit atomics (mipsel /
+# OpenWrt ramips). The vendored copy falls back to portable-atomic there.
+[patch.crates-io]
+coarsetime = { path = "../patches/coarsetime" }
