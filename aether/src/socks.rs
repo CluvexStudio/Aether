@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -595,8 +595,8 @@ fn forget_detour(client: SocketAddr, id: u64) {
 }
 
 fn next_detour_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    static NEXT: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, portable_atomic::Ordering::Relaxed)
 }
 
 fn detours() -> &'static std::sync::Mutex<std::collections::HashMap<SocketAddr, Detour>> {

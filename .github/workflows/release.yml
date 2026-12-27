@@ -384,6 +384,114 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
+  # 32-bit MIPS little-endian musl, fully static (OpenWrt on
+  # ramips/mt7621 such as the Linksys EA7500 v2 / EA8100, mipsel_24kc).
+  # mipsel-unknown-linux-musl is a tier-3 Rust target: rustup ships no
+  # prebuilt std for it, so this job runs nightly with -Z build-std.
+  # The C toolchain is the OpenWrt 25.12.5 ramips/mt7621 toolchain
+  # (gcc 14.3.0, musl 1.2.5, soft-float), whose sysroot carries the
+  # static libc.a and kernel headers Rust links against.
+  #
+  # link-self-contained=no hands crt1.o and libc back to gcc: tier-3
+  # targets have no self-contained directory and -Z build-std does not
+  # produce one. relocation-model=static keeps the build a plain static
+  # executable: musl targets default to static-PIE (-static-pie, which
+  # pulls in rcrt1.o's self-relocating start), and with this GCC/binutils
+  # that links as ET_EXEC with _DYNAMIC=0, so rcrt1's _start_c dereferences
+  # null at startup. -static selects crt1.o instead. The musl 1.2.x headers
+  # typedef time_t as 64-bit, so libc gets libc_unstable_musl_v1_2_3 like
+  # the other musl jobs. gcc carries the unwinder as libgcc_eh.a while
+  # rustc asks the linker for -lunwind, so the two are aliased in the
+  # toolchain's libgcc dir.
+  # ------------------------------------------------------------------
+  linux-mipsel-musl:
+    name: Build aether-linux-mipsel-musl.tar.gz
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aether
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+      RUST_LIBC_UNSTABLE_MUSL_V1_2_3: "1"
+      RUSTFLAGS: -C link-self-contained=no -C target-feature=+crt-static -C relocation-model=static --cfg libc_unstable_musl_v1_2_3 -C link-arg=-msoft-float
+      TC: /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl
+      CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER: /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl/bin/mipsel-openwrt-linux-musl-gcc
+      CC_mipsel_unknown_linux_musl: /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl/bin/mipsel-openwrt-linux-musl-gcc
+      CXX_mipsel_unknown_linux_musl: /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl/bin/mipsel-openwrt-linux-musl-g++
+      AR_mipsel_unknown_linux_musl: /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl/bin/mipsel-openwrt-linux-musl-ar
+      CFLAGS_mipsel_unknown_linux_musl: -march=24kc -msoft-float
+      CXXFLAGS_mipsel_unknown_linux_musl: -march=24kc -msoft-float
+      BINDGEN_EXTRA_CLANG_ARGS_mipsel_unknown_linux_musl: --target=mipsel-unknown-linux-musl -march=mips32r2 -msoft-float -isystem /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl/include
+      CMAKE_TOOLCHAIN_FILE_mipsel_unknown_linux_musl: ${{ github.workspace }}/.github/openwrt-mipsel-toolchain.cmake
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust nightly toolchain (tier-3 std is built from source)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Install CMake and Ninja
+        uses: lukka/get-cmake@latest
+
+      - name: Install clang (bindgen) and zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev zstd
+
+      - name: Install OpenWrt mipsel_24kc musl toolchain
+        run: |
+          curl -fsSL https://downloads.openwrt.org/releases/25.12.5/targets/ramips/mt7621/openwrt-toolchain-25.12.5-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst -o /tmp/openwrt-toolchain.tar.zst
+          sudo mkdir -p /opt/openwrt-toolchain
+          sudo tar --zstd -C /opt/openwrt-toolchain --strip-components=1 --no-same-owner -xf /tmp/openwrt-toolchain.tar.zst
+          sudo ln -sf "$TC/lib/gcc/mipsel-openwrt-linux-musl/14.3.0/libgcc_eh.a" "$TC/lib/gcc/mipsel-openwrt-linux-musl/14.3.0/libunwind.a"
+          "$TC/bin/mipsel-openwrt-linux-musl-gcc" --version | head -n 1
+          ls -l "$TC/lib/libc.a" "$TC/lib/crt1.o" "$TC/lib/gcc/mipsel-openwrt-linux-musl/14.3.0/libunwind.a"
+
+      - name: Build pluggable transports
+        env:
+          GOMIPS: softfloat
+        run: bash ../pt-build.sh linux mipsle "$PWD/pt" "" "$PWD/LICENSES"
+
+      - name: Build psiphon
+        env:
+          GOMIPS: softfloat
+        run: bash ../psiphon-build.sh linux mipsle "$PWD/pt" "" "$PWD/LICENSES"
+
+      - name: Build release binary
+        run: cargo build --release --locked --features tor --target mipsel-unknown-linux-musl -Z build-std=std,panic_abort
+
+      - name: Collect licenses
+        run: |
+          cp ../LICENSE LICENSES/aether-LICENSE.txt
+          python3 ../third-party-notices.py --target mipsel-unknown-linux-musl --features tor --output LICENSES/THIRD-PARTY-NOTICES.txt
+
+      - name: Package archive
+        run: |
+          bin=target/mipsel-unknown-linux-musl/release/aether
+          file "$bin"
+          if readelf -d "$bin" | grep -q NEEDED; then echo "ERROR: aether is dynamically linked"; readelf -d "$bin"; exit 1; fi
+          cp -R pt target/mipsel-unknown-linux-musl/release/pt
+          cp -R LICENSES target/mipsel-unknown-linux-musl/release/LICENSES
+          cd target/mipsel-unknown-linux-musl/release
+          tar -czf ../../../aether-linux-mipsel-musl.tar.gz aether pt LICENSES
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-linux-mipsel-musl.tar.gz
+          path: aether/aether-linux-mipsel-musl.tar.gz
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
   # 64-bit x86 and arm64 musl, fully static. x86_64 covers OpenWrt on
   # x86_64 routers/boxes and any generic musl-based x86_64 Linux.
   # aarch64 covers OpenWrt on arm64 routers and Raspberry Pi 4/5 running
@@ -622,7 +730,7 @@ jobs:
   # ------------------------------------------------------------------
   release:
     name: Draft release
-    needs: [desktop, linux, linux-armv7, linux-armv7-musl, linux-musl, android]
+    needs: [desktop, linux, linux-armv7, linux-armv7-musl, linux-musl, linux-mipsel-musl, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

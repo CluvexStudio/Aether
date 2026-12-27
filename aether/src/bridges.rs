@@ -320,7 +320,7 @@ fn methods_in(output: &str) -> Vec<String> {
 fn ask(path: &Path) -> Option<Vec<String>> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use portable_atomic::{AtomicU64, Ordering};
 
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {

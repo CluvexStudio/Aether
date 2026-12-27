@@ -484,7 +484,7 @@ mod with_tor {
     fn watch_progress(
         client: Client,
         label: &'static str,
-        seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        seen: std::sync::Arc<portable_atomic::AtomicU64>,
         started: std::time::Instant,
     ) -> AbortOnDrop {
         let task = tokio::spawn(async move {
@@ -524,7 +524,7 @@ mod with_tor {
         label: &'static str,
         stall: Option<Duration>,
     ) -> Result<Client> {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use portable_atomic::{AtomicU64, Ordering};
 
         let client = TorClient::builder()
             .config(config)
