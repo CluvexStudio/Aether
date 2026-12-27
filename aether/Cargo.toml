@@ -81,3 +81,4 @@ tor-proto = { path = "../patches/tor-proto" }
 tor-chanmgr = { path = "../patches/tor-chanmgr" }
 tor-circmgr = { path = "../patches/tor-circmgr" }
 tor-guardmgr = { path = "../patches/tor-guardmgr" }
+rustix = { path = "../patches/rustix" }
