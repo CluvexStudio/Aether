@@ -417,6 +417,7 @@ jobs:
       CFLAGS_mipsel_unknown_linux_musl: -march=24kc -msoft-float
       CXXFLAGS_mipsel_unknown_linux_musl: -march=24kc -msoft-float
       BINDGEN_EXTRA_CLANG_ARGS_mipsel_unknown_linux_musl: --target=mipsel-unknown-linux-musl -march=mips32r2 -msoft-float -isystem /opt/openwrt-toolchain/toolchain-mipsel_24kc_gcc-14.3.0_musl/include
+      CMAKE_TOOLCHAIN_FILE_mipsel_unknown_linux_musl: ${{ github.workspace }}/.github/openwrt-mipsel-toolchain.cmake
     steps:
       - name: Checkout
         uses: actions/checkout@v4
