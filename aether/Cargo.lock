@@ -1176,7 +1176,7 @@ checksum = "ba91f619216e76a5eb2515783f7ec2e271938b51aadac592f4930517f4626863"
 dependencies = [
  "heck",
  "indexmap 2.14.1",
- "itertools 0.15.0",
+ "itertools 0.13.0",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
@@ -4749,8 +4749,6 @@ dependencies = [
 [[package]]
 name = "tor-chanmgr"
 version = "0.46.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cef673b170f10790ff81d2f190e0a8150e5c9683c2c8f4c09652a6954c0e5ab"
 dependencies = [
  "async-trait",
  "base64ct",
@@ -4763,6 +4761,7 @@ dependencies = [
  "httparse",
  "oneshot-fused-workaround",
  "percent-encoding",
+ "portable-atomic",
  "postage",
  "rand 0.10.2",
  "safelog",
@@ -4806,8 +4805,6 @@ dependencies = [
 [[package]]
 name = "tor-circmgr"
 version = "0.46.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf1eb6c2e3184c9e51c746df81f1a890ba7b663ac418debe2dac3756d840c8a"
 dependencies = [
  "amplify",
  "async-trait",
@@ -4824,6 +4821,7 @@ dependencies = [
  "once_cell",
  "oneshot-fused-workaround",
  "pin-project",
+ "portable-atomic",
  "rand 0.10.2",
  "retry-error",
  "safelog",
@@ -5057,8 +5055,6 @@ dependencies = [
 [[package]]
 name = "tor-guardmgr"
 version = "0.46.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e84beedbf276ce4ea170206b38ca01c995dbf1b9f678e9708f50e2e71dbfef4"
 dependencies = [
  "amplify",
  "base64ct",
@@ -5074,6 +5070,7 @@ dependencies = [
  "num_enum",
  "oneshot-fused-workaround",
  "pin-project",
+ "portable-atomic",
  "postage",
  "rand 0.10.2",
  "safelog",
@@ -5433,8 +5430,6 @@ dependencies = [
 [[package]]
 name = "tor-proto"
 version = "0.46.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ddf767335ae2e255025536d48384b92c6b4b8557e5b345be600e7ca2de1c880"
 dependencies = [
  "aes",
  "amplify",
@@ -5462,6 +5457,7 @@ dependencies = [
  "oneshot-fused-workaround",
  "pin-project",
  "polyval",
+ "portable-atomic",
  "postage",
  "rand 0.10.2",
  "rand_core 0.10.1",

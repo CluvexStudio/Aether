@@ -77,3 +77,7 @@ strip = true
 # OpenWrt ramips). The vendored copy falls back to portable-atomic there.
 [patch.crates-io]
 coarsetime = { path = "../patches/coarsetime" }
+tor-proto = { path = "../patches/tor-proto" }
+tor-chanmgr = { path = "../patches/tor-chanmgr" }
+tor-circmgr = { path = "../patches/tor-circmgr" }
+tor-guardmgr = { path = "../patches/tor-guardmgr" }

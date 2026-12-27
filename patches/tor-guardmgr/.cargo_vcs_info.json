@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "a71097fdf7b141b56d1eb3709628ee38d232c9d1"
+  },
+  "path_in_vcs": "crates/tor-guardmgr"
+}
