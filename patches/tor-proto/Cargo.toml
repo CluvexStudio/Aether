@@ -132,54 +132,6 @@ tokio = [
 name = "tor_proto"
 path = "src/lib.rs"
 
-[[bench]]
-name = "client_decrypt"
-path = "benches/client_decrypt.rs"
-harness = false
-required-features = ["bench"]
-
-[[bench]]
-name = "client_encrypt"
-path = "benches/client_encrypt.rs"
-harness = false
-required-features = ["bench"]
-
-[[bench]]
-name = "exit_decrypt"
-path = "benches/exit_decrypt.rs"
-harness = false
-required-features = ["bench"]
-
-[[bench]]
-name = "exit_encrypt"
-path = "benches/exit_encrypt.rs"
-harness = false
-required-features = ["bench"]
-
-[[bench]]
-name = "relay_decrypt"
-path = "benches/relay_decrypt.rs"
-harness = false
-required-features = ["bench"]
-
-[[bench]]
-name = "relay_encrypt"
-path = "benches/relay_encrypt.rs"
-harness = false
-required-features = ["bench"]
-
-[[bench]]
-name = "tor1_is_recognized"
-path = "benches/tor1_is_recognized.rs"
-harness = false
-required-features = ["bench"]
-
-[[bench]]
-name = "tor1_set_digest"
-path = "benches/tor1_set_digest.rs"
-harness = false
-required-features = ["bench"]
-
 [dependencies.aes]
 version = "0.9"
 

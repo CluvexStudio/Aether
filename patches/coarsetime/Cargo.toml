@@ -43,11 +43,6 @@ wasi-abi2 = ["dep:wasi-abi2"]
 name = "coarsetime"
 path = "src/lib.rs"
 
-[[bench]]
-name = "benchmark"
-path = "benches/benchmark.rs"
-harness = false
-
 [dev-dependencies.benchmark-simple]
 version = "0.1.10"
 
