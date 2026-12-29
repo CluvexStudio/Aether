@@ -97,6 +97,7 @@ class AetherVpnService : VpnService() {
             val builder = Builder()
                 .setSession("Aether VPN")
                 .setMtu(1280)
+                .setBlocking(true)
                 .addAddress("198.18.0.1", 15)
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer("1.1.1.1")
@@ -125,7 +126,7 @@ class AetherVpnService : VpnService() {
                   log-level: warn
                 """.trimIndent()
             )
-            check(TProxyService.TProxyStartService(config.absolutePath, descriptor.fd)) {
+            if (!TProxyService.TProxyStartService(config.absolutePath, descriptor.fd)) {
                 throw IllegalStateException("موتور TUN-to-SOCKS نتوانست راه‌اندازی شود")
             }
             tunnelStarted = true
@@ -216,7 +217,7 @@ class AetherVpnService : VpnService() {
     private fun startForegroundCompat() {
         val notification = buildNotification("در حال اتصال")
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
