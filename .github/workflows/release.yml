@@ -641,6 +641,7 @@ jobs:
             archive: aether-compact-linux-armv7-musl.tar.gz
     env:
       RUST_LIBC_UNSTABLE_MUSL_V1_2_3: "1"
+      RUSTFLAGS: --cfg libc_unstable_musl_v1_2_3
     steps:
       - name: Checkout
         uses: actions/checkout@v4
