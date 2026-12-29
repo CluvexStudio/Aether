@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(aether_jni C)
+add_library(aether SHARED IMPORTED)
+set_target_properties(aether PROPERTIES IMPORTED_LOCATION "${CMAKE_CURRENT_LIST_DIR}/../jniLibs/${ANDROID_ABI}/libaether.so")
+add_library(aether_jni SHARED aether_jni.c)
+target_compile_features(aether_jni PRIVATE c_std_11)
+target_link_options(aether_jni PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_libraries(aether_jni PRIVATE aether log)
