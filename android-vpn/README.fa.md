@@ -1,25 +1,40 @@
-# برنامه اندرویدی Aether VPN
+# Aether VPN برای Android
 
-این پوشه، ماژول اولیه اندروید مبتنی بر Kotlin و Jetpack Compose است.
+کلاینت اندرویدی مبتنی بر هسته Rust خود Aether و سرویس استاندارد Android VPN است.
 
-## معماری هدف
+## معماری
 
-1. رابط کاربری Compose
-2. سرویس Android `VpnService` و تأیید مجوز توسط سیستم
-3. اجرای هسته Rust پروژه Aether از طریق JNI/FFI
-4. اتصال رابط TUN اندروید به پراکسی SOCKS5 محلی Aether با یک موتور TUN-to-SOCKS5
-5. اعلان foreground، مدیریت چرخه عمر سرویس، قطع اضطراری و بازیابی اتصال
+- Kotlin و Jetpack Compose برای رابط کاربری
+- `VpnService` با تأیید مجوز توسط Android
+- FFI هسته Rust از طریق JNI؛ SOCKS5 روی `127.0.0.1:1819`
+- `hev-socks5-tunnel` برای تبدیل TUN به SOCKS5 (TCP و UDP)
+- مسیر پیش‌فرض IPv4 و IPv6 به رابط TUN؛ خود برنامه از VPN مستثنا می‌شود تا اتصال هسته به اینترنت وارد حلقه نشود
+- پیش‌بررسی اتصال SOCKS5 قبل از ایجاد رابط VPN برای جلوگیری از قطع اینترنت در صورت آماده‌نشدن تونل
 
-## وضعیت فعلی
+## ساخت
 
-این commit فقط پوسته UI، تعریف سرویس VPN و درخواست مجوز سیستمی را اضافه می‌کند. هنوز هیچ تونل داده‌ای ایجاد نمی‌شود و ترافیک برنامه‌ها عبور نمی‌کند. عمداً از ایجاد رابط TUN بدون packet engine خودداری شده تا اتصال ظاهری باعث قطع اینترنت دستگاه نشود.
+نیازمندی‌ها: JDK 17، Android SDK 35، NDK 27.2.12479018، CMake 3.22.1، Rust stable و `cargo-ndk`.
 
-## مرحله‌های باقی‌مانده
+```bash
+cargo install cargo-ndk --locked
+export ANDROID_HOME="$HOME/Android/Sdk"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+bash android-vpn/scripts/build-native.sh
+cd android-vpn
+gradle assembleDebug
+```
 
-- انتخاب و یکپارچه‌سازی موتور TUN-to-SOCKS5 سازگار با Android/ABIها
-- ساخت کتابخانه Rust هسته Aether برای Android و بسته‌بندی JNI
-- مدیریت DNS، IPv4/IPv6، MTU، جلوگیری از loop و protect کردن سوکت upstream
-- foreground notification، reconnect و تست نشت ترافیک
-- ساخت APKهای arm64-v8a و در صورت نیاز armeabi-v7a
+خروجی برای ABI برابر `arm64-v8a` ساخته می‌شود. منبع TUN-to-SOCKS از مخزن رسمی hev در commit ثابت `7e0a318bb157b25f660fdf5477b8e89a13097065` دریافت می‌شود.
 
-برای ساخت نسخه اولیه UI، پروژه را از این پوشه در Android Studio باز کنید.
+## نکته‌های عملیاتی
+
+- در اولین اتصال، Android مجوز VPN را نمایش می‌دهد.
+- سرویس VPN به‌صورت foreground اجرا می‌شود و اعلان دائمی دارد.
+- ابتدا هسته Aether راه‌اندازی و از طریق SOCKS5 آزمایش می‌شود؛ پس از موفقیت، TUN و موتور hev فعال می‌شوند.
+- اگر هسته در مهلت راه‌اندازی قابل استفاده نشود، رابط VPN ایجاد نمی‌شود تا اینترنت دستگاه بی‌دلیل مسدود نشود.
+- این build فعلاً فقط arm64-v8a را بسته‌بندی می‌کند.
+- این APK با کلید debug اندروید امضا می‌شود؛ برای انتشار عمومی باید کلید release اختصاصی و سیاست نگهداری امن آن تعریف شود.
+
+## وضعیت آزمون
+
+ساخت APK در GitHub Actions انجام می‌شود. موفقیت کامپایل به‌تنهایی جایگزین آزمون روی دستگاه واقعی و شبکه‌های مختلف نیست؛ DNS، UDP/QUIC، IPv6، قطع و وصل شبکه و مصرف باتری باید روی دستگاه بررسی شوند.
