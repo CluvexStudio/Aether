@@ -38,3 +38,7 @@ gradle assembleDebug
 ## وضعیت آزمون
 
 ساخت APK در GitHub Actions انجام می‌شود. موفقیت کامپایل به‌تنهایی جایگزین آزمون روی دستگاه واقعی و شبکه‌های مختلف نیست؛ DNS، UDP/QUIC، IPv6، قطع و وصل شبکه و مصرف باتری باید روی دستگاه بررسی شوند.
+
+## اعتبارسنجی آخرین ساخت
+
+Workflow باید روی آخرین commit شاخه `android-vpn-app` اجرا شود. اعتبار APK فقط زمانی تأیید می‌شود که هر سه کتابخانه `libaether.so`، `libaether_jni.so` و `libhev-socks5-tunnel.so` در APK با ABI برابر `arm64-v8a` موجود باشند.
