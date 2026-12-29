@@ -1,34 +1,58 @@
 name: Android VPN app
-
 on:
   push:
+    branches: [android-vpn-app]
     paths:
       - "android-vpn/**"
+      - "aether/**"
+      - "quiche/**"
       - ".github/workflows/android-vpn.yml"
   workflow_dispatch:
-
 permissions:
-  contents: read
-
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: android-vpn
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: android-vpn-app
+          submodules: recursive
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build Aether and TUN native libraries
+        run: bash android-vpn/scripts/build-native.sh
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-      - name: Build debug APK
-        run: gradle assembleDebug
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
+      - name: Assemble installable APK
+        working-directory: android-vpn
+        run: gradle --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v4
         with:
-          name: aether-vpn-debug
+          name: aether-vpn-arm64-debug
           path: android-vpn/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Publish APK release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-vpn-latest
+          name: Aether VPN Android (latest build)
+          target_commitish: android-vpn-app
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          files: android-vpn/app/build/outputs/apk/debug/app-debug.apk
