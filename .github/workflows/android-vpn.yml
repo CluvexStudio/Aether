@@ -49,12 +49,21 @@ jobs:
       - name: Assemble installable APK
         working-directory: android-vpn
         run: gradle --no-daemon assembleDebug
+      - name: Verify APK and packaged native libraries
+        run: |
+          APK="android-vpn/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | grep -q "package: name='com.aether.vpn'"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libaether.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libaether_jni.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libhev-socks5-tunnel.so"
       - uses: actions/upload-artifact@v4
         with:
           name: aether-vpn-arm64-debug
           path: android-vpn/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
       - name: Publish APK release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: android-vpn-latest
