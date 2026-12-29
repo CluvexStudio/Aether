@@ -98,7 +98,6 @@ class AetherVpnService : VpnService() {
             val builder = Builder()
                 .setSession("Aether VPN")
                 .setMtu(1280)
-                .setBlocking(true)
                 .addAddress("198.18.0.1", 15)
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer("1.1.1.1")
