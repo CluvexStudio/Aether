@@ -9,6 +9,7 @@ HEV_DIR="$ROOT/.build/hev-socks5-tunnel"
 mkdir -p "$JNI_LIBS/$ABI" "$ROOT/.build"
 export ANDROID_NDK_HOME="$NDK"
 export NDK_HOME="$NDK"
+export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
 cargo ndk -t "$ABI" -o "$JNI_LIBS" build --manifest-path "$ROOT/aether/Cargo.toml" --release --lib
 if [[ ! -d "$HEV_DIR/.git" ]]; then git clone https://github.com/heiher/hev-socks5-tunnel.git "$HEV_DIR"; fi
 git -C "$HEV_DIR" fetch --depth 1 origin 7e0a318bb157b25f660fdf5477b8e89a13097065
