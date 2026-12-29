@@ -1,0 +1,32 @@
+name: Android VPN app
+
+on:
+  push:
+    paths:
+      - "android-vpn/**"
+      - ".github/workflows/android-vpn.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android-vpn
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build debug APK
+        run: gradle assembleDebug
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-vpn-debug
+          path: android-vpn/app/build/outputs/apk/debug/app-debug.apk
