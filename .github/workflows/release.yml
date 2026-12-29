@@ -616,13 +616,103 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
+  # Compact static musl builds (no `tor` feature, no bundled `pt/`).
+  # Intended for routers / OpenWrt with limited overlay storage where
+  # users bring their own `--handshake-via` proxy or plain MASQUE/WG.
+  # ------------------------------------------------------------------
+  linux-musl-compact:
+    name: Build ${{ matrix.archive }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            cross_prefix: x86_64-unknown-linux-musl
+            karch: x86
+            archive: aether-compact-linux-x86_64-musl.tar.gz
+          - target: aarch64-unknown-linux-musl
+            cross_prefix: aarch64-unknown-linux-musl
+            karch: arm64
+            archive: aether-compact-linux-aarch64-musl.tar.gz
+          - target: armv7-unknown-linux-musleabihf
+            cross_prefix: armv7-unknown-linux-musleabihf
+            karch: arm
+            archive: aether-compact-linux-armv7-musl.tar.gz
+    env:
+      RUST_LIBC_UNSTABLE_MUSL_V1_2_3: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install CMake and Ninja
+        uses: lukka/get-cmake@latest
+
+      - name: Install musl cross toolchain
+        run: |
+          curl -fsSL https://github.com/AmanoTeam/musl-gcc-cross/releases/download/gcc-15/x86_64-unknown-linux-gnu.tar.xz -o /tmp/musl-cross.tar.xz
+          sudo mkdir -p /opt/musl-cross
+          sudo tar -C /opt/musl-cross --strip-components=1 -xJf /tmp/musl-cross.tar.xz
+
+      - name: Install kernel uapi headers into the musl sysroot
+        run: |
+          sudo apt-get update && sudo apt-get install -y rsync
+          curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.tar.xz -o /tmp/linux.tar.xz
+          mkdir -p /tmp/ksrc && tar -C /tmp/ksrc --strip-components=1 -xf /tmp/linux.tar.xz
+          rm -rf /tmp/hdr-${{ matrix.karch }}
+          make -s -C /tmp/ksrc ARCH=${{ matrix.karch }} INSTALL_HDR_PATH=/tmp/hdr-${{ matrix.karch }} headers_install
+          sudo cp -rn /tmp/hdr-${{ matrix.karch }}/include/. "/opt/musl-cross/${{ matrix.cross_prefix }}/include/"
+
+      - name: Set up cross env vars
+        run: |
+          triple=$(echo "${{ matrix.target }}" | tr '-' '_')
+          prefix=/opt/musl-cross/bin/${{ matrix.cross_prefix }}
+          echo "CARGO_TARGET_${triple^^}_LINKER=${prefix}-gcc" >> "$GITHUB_ENV"
+          echo "CC_${triple}=${prefix}-gcc" >> "$GITHUB_ENV"
+          echo "CXX_${triple}=${prefix}-g++" >> "$GITHUB_ENV"
+          echo "AR_${triple}=${prefix}-ar" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_${triple}=--target=${{ matrix.target }} --sysroot=/opt/musl-cross/${{ matrix.cross_prefix }}" >> "$GITHUB_ENV"
+
+      - name: Build compact release binary
+        working-directory: aether
+        run: cargo build --profile release-compact --locked --bin aether --target ${{ matrix.target }}
+
+      - name: Collect licenses
+        working-directory: aether
+        run: |
+          mkdir -p LICENSES
+          cp ../LICENSE LICENSES/aether-LICENSE.txt
+          python3 ../third-party-notices.py --target ${{ matrix.target }} --output LICENSES/THIRD-PARTY-NOTICES.txt
+
+      - name: Package archive
+        working-directory: aether
+        run: |
+          cp -R LICENSES target/${{ matrix.target }}/release-compact/LICENSES
+          cd target/${{ matrix.target }}/release-compact
+          tar -czf ../../../${{ matrix.archive }} aether LICENSES
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: aether/${{ matrix.archive }}
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
   # Collect every artifact, generate SHA-256 checksums and publish.
   # Runs even if some build legs failed, so one broken target never
   # blocks shipping the ones that succeeded.
   # ------------------------------------------------------------------
   release:
     name: Draft release
-    needs: [desktop, linux, linux-armv7, linux-armv7-musl, linux-musl, android]
+    needs: [desktop, linux, linux-armv7, linux-armv7-musl, linux-musl, linux-musl-compact, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
