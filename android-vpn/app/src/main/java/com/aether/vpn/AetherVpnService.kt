@@ -67,6 +67,7 @@ class AetherVpnService : VpnService() {
 
     private fun runPipeline() {
         try {
+            check(!stopping.get()) { "اتصال لغو شد" }
             val configDir = File(filesDir, "aether").apply { mkdirs() }
             val args = "[\"--masque\",\"--balanced\",\"-4\",\"--quick-reconnect\"]"
             val start = JSONObject(AetherNative.startCore(args, configDir.absolutePath))
