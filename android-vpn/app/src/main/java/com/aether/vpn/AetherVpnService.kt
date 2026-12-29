@@ -130,6 +130,7 @@ class AetherVpnService : VpnService() {
                 throw IllegalStateException("موتور TUN-to-SOCKS نتوانست راه‌اندازی شود")
             }
             tunnelStarted = true
+            promoteActiveVpnForeground()
             publish("متصل", "تمام ترافیک IPv4 و IPv6 از تونل Aether عبور می‌کند")
 
             while (!stopping.get()) {
@@ -217,9 +218,15 @@ class AetherVpnService : VpnService() {
     private fun startForegroundCompat() {
         val notification = buildNotification("در حال اتصال")
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun promoteActiveVpnForeground() {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, buildNotification("VPN فعال است"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
         }
     }
 
