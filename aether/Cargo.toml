@@ -71,3 +71,11 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+# Size-optimized profile for constrained targets (OpenWrt, embedded Linux).
+# Build without `--features tor` and without bundled `pt/` binaries:
+#   cargo build --profile release-compact --locked --bin aether --target <triple>
+[profile.release-compact]
+inherits = "release"
+opt-level = "z"
+panic = "abort"
